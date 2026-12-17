@@ -1226,6 +1226,24 @@ mod tests {
     }
 
     #[test]
+    fn cross_origin_fetch_is_rejected_before_host() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        match eval_with(
+            &mut engine,
+            &state,
+            "fetch('https://evil.test/data').catch(() => { \
+             document.querySelector('p').textContent = 'blocked'; });",
+        ) {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        assert_eq!(p_text(&state), "blocked");
+    }
+
+    #[test]
     fn cancel_then_reset() {
         let Some(mut engine) = make_engine() else {
             return;
