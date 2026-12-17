@@ -641,16 +641,16 @@ fn make_document<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, event_type: String, callback: Function<'js>| {
+                let saved = Persistent::save(&ctx, callback);
                 let mut guard = lock_shared(&shared_add);
                 let root = match guard.shadow.as_ref() {
                     Some(shadow) => shadow.root(),
                     None => 0,
                 };
-                guard
-                    .listeners
-                    .entry((root, event_type))
-                    .or_default()
-                    .push(Persistent::save(&ctx, callback));
+                let listeners = guard.listeners.entry((root, event_type)).or_default();
+                if listeners.len() < MAX_LISTENERS_PER_TARGET {
+                    listeners.push(saved);
+                }
             },
         )?,
     )?;

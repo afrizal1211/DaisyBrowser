@@ -20,6 +20,9 @@ pub(crate) const NO_HANDLE: Handle = 0;
 pub(crate) const MAX_TAG_BYTES: usize = 128;
 pub(crate) const MAX_ATTRIBUTE_NAME_BYTES: usize = 256;
 pub(crate) const MAX_ATTRIBUTE_VALUE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_TEXT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_ATTRIBUTE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ShadowNode {
@@ -69,6 +72,8 @@ pub(crate) struct ShadowDom {
     mutations: Vec<DomMutation>,
     mutation_cap: usize,
     mutation_limit_hit: bool,
+    attribute_bytes: usize,
+    text_bytes: usize,
 }
 
 impl ShadowDom {
@@ -77,6 +82,7 @@ impl ShadowDom {
         let root = host.root_node().get();
         let mut nodes: BTreeMap<Handle, ShadowNode> = BTreeMap::new();
         let mut seen: BTreeSet<Handle> = BTreeSet::new();
+        let mut text_bytes = 0usize;
         let mut stack = vec![host.root_node()];
         while let Some(id) = stack.pop() {
             let handle = id.get();
@@ -95,6 +101,7 @@ impl ShadowDom {
             } else {
                 String::new()
             };
+            text_bytes = text_bytes.saturating_add(text.len());
             let attributes = host.node_attributes(id).into_iter().collect();
             let child_ids = host.node_children(id);
             let children: Vec<Handle> = child_ids.iter().map(|child| child.get()).collect();
@@ -121,6 +128,8 @@ impl ShadowDom {
             mutations: Vec::new(),
             mutation_cap: usize::MAX,
             mutation_limit_hit: false,
+            attribute_bytes: 0,
+            text_bytes,
         }
     }
 
@@ -148,6 +157,8 @@ impl ShadowDom {
             mutations: Vec::new(),
             mutation_cap: usize::MAX,
             mutation_limit_hit: false,
+            attribute_bytes: 0,
+            text_bytes: 0,
         }
     }
 
@@ -278,7 +289,7 @@ impl ShadowDom {
     }
 
     pub(crate) fn create_element(&mut self, tag: &str) -> Handle {
-        if tag.is_empty() || tag.len() > MAX_TAG_BYTES {
+        if self.mutation_limit_hit || tag.is_empty() || tag.len() > MAX_TAG_BYTES {
             return NO_HANDLE;
         }
         let handle = self.alloc_handle();
@@ -303,15 +314,29 @@ impl ShadowDom {
     }
 
     pub(crate) fn set_text(&mut self, handle: Handle, text: &str) -> bool {
+        if self.mutation_limit_hit || text.len() > MAX_TEXT_BYTES {
+            return false;
+        }
         let kind = match self.nodes.get(&handle) {
             Some(node) => node.kind,
             None => return false,
         };
         if kind == NodeKind::Text {
-            match self.nodes.get_mut(&handle) {
-                Some(node) => node.text = text.to_owned(),
+            let old_len = match self.nodes.get(&handle) {
+                Some(node) => node.text.len(),
                 None => return false,
+            };
+            let new_total = self
+                .text_bytes
+                .saturating_sub(old_len)
+                .saturating_add(text.len());
+            if new_total > MAX_DOCUMENT_TEXT_BYTES {
+                return false;
             }
+            if let Some(node) = self.nodes.get_mut(&handle) {
+                node.text = text.to_owned();
+            }
+            self.text_bytes = new_total;
             self.record_mutation(DomMutation::SetText {
                 handle,
                 text: text.to_owned(),
@@ -319,6 +344,23 @@ impl ShadowDom {
             return true;
         }
         if kind != NodeKind::Element {
+            return false;
+        }
+        let old_children = match self.nodes.get(&handle) {
+            Some(node) => node.children.clone(),
+            None => return false,
+        };
+        let old_text_bytes: usize = old_children
+            .iter()
+            .filter_map(|child| self.nodes.get(child))
+            .filter(|node| node.kind == NodeKind::Text)
+            .map(|node| node.text.len())
+            .sum();
+        let new_total = self
+            .text_bytes
+            .saturating_sub(old_text_bytes)
+            .saturating_add(text.len());
+        if new_total > MAX_DOCUMENT_TEXT_BYTES {
             return false;
         }
         let text_handle = if text.is_empty() {
@@ -339,22 +381,28 @@ impl ShadowDom {
             );
             Some(text_handle)
         };
-        let old_children = {
+        {
             let Some(node) = self.nodes.get_mut(&handle) else {
                 return false;
             };
-            let old_children = std::mem::take(&mut node.children);
+            node.children.clear();
             node.text.clear();
             if let Some(text_handle) = text_handle {
                 node.children.push(text_handle);
             }
-            old_children
-        };
+        }
         for child in old_children {
-            if let Some(child) = self.nodes.get_mut(&child) {
-                child.parent = None;
+            let is_text = self
+                .nodes
+                .get(&child)
+                .is_some_and(|node| node.kind == NodeKind::Text);
+            if is_text {
+                self.nodes.remove(&child);
+            } else if let Some(child_node) = self.nodes.get_mut(&child) {
+                child_node.parent = None;
             }
         }
+        self.text_bytes = new_total;
         self.record_mutation(DomMutation::SetText {
             handle,
             text: text.to_owned(),
@@ -363,24 +411,39 @@ impl ShadowDom {
     }
 
     pub(crate) fn set_attribute(&mut self, handle: Handle, name: &str, value: &str) -> bool {
-        if name.is_empty()
+        if self.mutation_limit_hit
+            || name.is_empty()
             || name.len() > MAX_ATTRIBUTE_NAME_BYTES
             || value.len() > MAX_ATTRIBUTE_VALUE_BYTES
         {
             return false;
         }
+        let key = name.to_ascii_lowercase();
+        let old_len = self
+            .nodes
+            .get(&handle)
+            .and_then(|node| node.attributes.get(&key))
+            .map(String::len)
+            .unwrap_or(0);
+        let new_total = self
+            .attribute_bytes
+            .saturating_sub(old_len)
+            .saturating_add(value.len());
+        if new_total > MAX_DOCUMENT_ATTRIBUTE_BYTES {
+            return false;
+        }
         let ok = match self.nodes.get_mut(&handle) {
             Some(node) => {
-                node.attributes
-                    .insert(name.to_ascii_lowercase(), value.to_owned());
+                node.attributes.insert(key.clone(), value.to_owned());
                 true
             }
             None => false,
         };
         if ok {
+            self.attribute_bytes = new_total;
             self.record_mutation(DomMutation::SetAttribute {
                 handle,
-                name: name.to_ascii_lowercase(),
+                name: key,
                 value: value.to_owned(),
             });
         }
@@ -388,23 +451,28 @@ impl ShadowDom {
     }
 
     pub(crate) fn remove_attribute(&mut self, handle: Handle, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        let old_len = self
+            .nodes
+            .get(&handle)
+            .and_then(|node| node.attributes.get(&key))
+            .map(String::len)
+            .unwrap_or(0);
         let ok = match self.nodes.get_mut(&handle) {
-            Some(node) => {
-                node.attributes.remove(&name.to_ascii_lowercase());
-                true
-            }
+            Some(node) => node.attributes.remove(&key).is_some(),
             None => false,
         };
         if ok {
-            self.record_mutation(DomMutation::RemoveAttribute {
-                handle,
-                name: name.to_ascii_lowercase(),
-            });
+            self.attribute_bytes = self.attribute_bytes.saturating_sub(old_len);
+            self.record_mutation(DomMutation::RemoveAttribute { handle, name: key });
         }
         ok
     }
 
     pub(crate) fn append_child(&mut self, parent: Handle, child: Handle) -> bool {
+        if self.mutation_limit_hit {
+            return false;
+        }
         if parent == child || !self.nodes.contains_key(&parent) || !self.nodes.contains_key(&child)
         {
             return false;
@@ -430,6 +498,9 @@ impl ShadowDom {
     }
 
     pub(crate) fn remove_child(&mut self, parent: Handle, child: Handle) -> bool {
+        if self.mutation_limit_hit {
+            return false;
+        }
         let has_child = self
             .nodes
             .get(&parent)
@@ -556,4 +627,32 @@ pub(crate) fn resolve_handle(
         }
     }
     Err(JsError::Host(format!("unresolved DOM handle {handle}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_text_and_attributes_are_rejected() {
+        let mut shadow = ShadowDom::new_empty(NodeId::new(1));
+        let element = shadow.create_element("div");
+        assert!(shadow.set_text(element, "ok"));
+        let huge_text = "x".repeat(MAX_TEXT_BYTES + 1);
+        assert!(!shadow.set_text(element, &huge_text));
+        let huge_value = "y".repeat(MAX_ATTRIBUTE_VALUE_BYTES + 1);
+        assert!(!shadow.set_attribute(element, "data-x", &huge_value));
+    }
+
+    #[test]
+    fn repeated_set_text_does_not_grow_the_node_map() {
+        let mut shadow = ShadowDom::new_empty(NodeId::new(1));
+        let element = shadow.create_element("p");
+        assert!(shadow.set_text(element, "one"));
+        let after_first = shadow.nodes.len();
+        assert!(shadow.set_text(element, "two"));
+        assert!(shadow.set_text(element, "three"));
+        assert_eq!(shadow.nodes.len(), after_first);
+        assert_eq!(shadow.text_content(element), "three");
+    }
 }
