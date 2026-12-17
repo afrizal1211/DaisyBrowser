@@ -461,7 +461,7 @@ impl Worker {
         let mut total_bytes: usize = 0;
         let mut stack: Vec<NodeId> = vec![doc.root_id()];
         while let Some(id) = stack.pop() {
-            if sources.len() >= MAX_SCRIPTS {
+            if sources.len() >= MAX_SCRIPTS || token.is_cancelled() {
                 break;
             }
             if let Some(node) = doc.node(id) {
@@ -549,6 +549,9 @@ impl Worker {
         let mutated = Arc::new(AtomicBool::new(false));
         let mut ran_any = false;
         for (source, _script_origin) in &scripts {
+            if token.is_cancelled() {
+                break;
+            }
             ran_any = true;
             let host = AppJsHost {
                 client: Arc::clone(&self.client),
