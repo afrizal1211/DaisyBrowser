@@ -337,8 +337,11 @@ Phase 0 is contracts and stubs, not a working browser:
   integration is deferred until a clean re-audit.
   Still open:
   cache `Vary`/`Authorization` separation, directory fsync after
-  rename, and the private-address guard for page-initiated fetching
-  (see Security notes).
+  rename, the private-address guard for page-initiated fetching
+  (see Security notes), selector re-parsing per element during
+  resolution (performance), and mid-load `Stop` cancellation
+  (worker loads are synchronous between commands; per-hop timeouts
+  plus 60s stage deadlines bound the worst case).
 
 ## Security notes
 

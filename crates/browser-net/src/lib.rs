@@ -271,7 +271,13 @@ impl CookieJar {
                 let suffix_match =
                     request_host == domain || request_host.ends_with(&format!(".{domain}"));
                 let label_count = domain.split('.').filter(|part| !part.is_empty()).count();
-                if !suffix_match || (label_count < 2 && request_host != domain) {
+                // IP hosts accept only an exact Domain match (no partial
+                // suffixes like Domain=0.1 for 127.0.0.1).
+                let host_is_ip = request_host.parse::<std::net::IpAddr>().is_ok();
+                if !suffix_match
+                    || (label_count < 2 && request_host != domain)
+                    || (host_is_ip && domain != request_host)
+                {
                     return;
                 }
                 cookie.domain = domain;
@@ -306,7 +312,7 @@ impl CookieJar {
     /// `Cookie` header value for a URL (empty string when nothing matches).
     #[must_use]
     pub fn header_for(&self, url: &Url) -> String {
-        let host = url.host_str().unwrap_or_default();
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let path = if url.path().is_empty() {
             "/"
         } else {
@@ -831,6 +837,20 @@ mod tests {
         assert!(jar.header_for(&page).contains("host=gone"));
         jar.set_from_header("host=; Max-Age=0; Path=/", &origin);
         assert!(!jar.header_for(&page).contains("host=gone"));
+
+        // Send-side host matching lowercases (uppercase URL host still
+        // matches the stored domain cookie).
+        if let Some(upper) = parse_url("https://EXAMPLE.COM/foo/bar") {
+            assert!(jar.header_for(&upper).contains("dom=shared"));
+        }
+        // IP hosts: partial-suffix Domain rejected, exact match allowed.
+        if let Some(ip_origin) = parse_url("http://127.0.0.1/login") {
+            let mut ip_jar = CookieJar::new();
+            ip_jar.set_from_header("a=1; Domain=0.1; Path=/", &ip_origin);
+            assert_eq!(ip_jar.header_for(&ip_origin), "");
+            ip_jar.set_from_header("b=1; Domain=127.0.0.1; Path=/", &ip_origin);
+            assert!(ip_jar.header_for(&ip_origin).contains("b=1"));
+        }
     }
 
     #[test]
