@@ -1,0 +1,76 @@
+/* Fixture stylesheet: exercises the frozen browser-css property enums. */
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 16px;
+  font-weight: 400;
+  color: #222222;
+  background-color: #ffffff;
+  text-align: left;
+}
+
+.site-header {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  position: relative;
+  width: 100%;
+  height: 64px;
+  padding: 8px;
+  margin: 0 0 16px 0;
+  background-color: #eeeeee;
+}
+
+h1 {
+  font-weight: bold;
+  text-align: center;
+}
+
+h2 {
+  font-weight: 700;
+}
+
+nav ul {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: stretch;
+  margin: 0;
+  padding: 0;
+}
+
+main {
+  width: 90%;
+  margin: 0 auto;
+  padding: 12px;
+}
+
+article {
+  position: static;
+  box-sizing: border-box;
+  /* Nesting-depth test: the single nested rule in this fixture (cap 64). */
+  p {
+    text-align: justify;
+    margin: 8px 0;
+  }
+}
+
+img {
+  width: 200px;
+  height: 120px;
+  opacity: 0.9;
+}
+
+@media (min-width: 700px) {
+  main {
+    width: 70%;
+  }
+  .site-header {
+    height: 80px;
+  }
+}

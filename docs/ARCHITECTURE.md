@@ -1,0 +1,286 @@
+# Architecture
+
+## Overview
+
+This workspace is a Rust desktop browser developed in phases. Phase 0 freezes
+crate boundaries, value types, object-safe traits, limits, and build hygiene
+before real parsers, layout, networking, and rendering engines are filled in.
+
+The rendering pipeline is intentionally separated:
+
+1. `browser-dom` parses and owns the DOM tree.
+2. `browser-css` parses stylesheets and resolves computed styles without
+   depending on the DOM crate.
+3. `browser-layout` joins DOM and CSS concepts: it takes a DOM tree, a
+   computed-style map, and a viewport, and produces layout boxes plus a
+   display list.
+4. `browser-paint` consumes the display list and presents frames with either
+   a CPU (`tiny-skia`) or GPU (`wgpu`) backend.
+5. `browser-ui` owns browser chrome (tabs, navigation affordances, theme,
+   focus, scroll state) and talks to the page through backend-neutral
+   traits. It does not depend on `wgpu` or on `browser-layout`.
+6. `browser-net` fetches resources over HTTP(S), with cookie, cache, and
+   image-decoding support.
+7. `browser-storage` persists preferences, bookmarks, history, and session
+   state behind a `StorageBackend` trait.
+8. `browser-js` is a stub script-engine trait in Phase 0; a null engine is
+   provided and a real engine arrives in a later phase.
+9. `apps/browser` is the binary crate (Phase 0: CLI stub only; the
+   windowing layer arrives in a later phase). Target environment:
+   Bazzite KDE Plasma 6 on Wayland, 1920x1080 up to 165 Hz, Intel UHD
+   via ANV and RTX 3050 Ti via the NVIDIA open driver; Windows x86_64 is
+   a portability target.
+
+## Crate DAG
+
+Dependencies, bottom to top. `browser-core` is the shared vocabulary crate:
+identifiers (`TabId`, `NodeId`, `ResourceId`), geometry and colour types
+(`Color`, `Size`, `Rect`, `EdgeSizes`), `ResourceLimits`, `CoreError`, the
+fetch request/response and decoded-image types, bookmarks, history entries,
+UI preferences, the `StorageStore` trait, navigation commands/events, DOM
+node kinds, and the object-safe `DomTree` trait. It has no workspace
+dependencies; `tokio` is an optional dependency behind the `async-rt`
+feature.
+
+| Crate | Workspace dependencies | Notes |
+| --- | --- | --- |
+| `browser-core` | none (`thiserror`, `url`; optional `tokio` under `async-rt`) | Shared types, limits, error enum, `DomTree` trait. |
+| `browser-net` | `browser-core` (`async-rt`) | `BoxFuture`, `NetError`, `validate_http_url`, `RawHttpResponse`, `CacheEntry`, `HttpTransport`, `CookieJar`, `ResponseCache`, `ImageDecoder`, `NetClient`; test doubles under `cfg(test)` / feature `test-support`. |
+| `browser-storage` | `browser-core` (default features off), `serde` (derive) | Schema envelope v1, sanitized DTOs, `StorageBackend`, `InMemoryStorage`. |
+| `browser-dom` | `browser-core` | `DomError`, arena-backed `Document` implementing `DomTree`, `HtmlParser` trait. |
+| `browser-css` | `browser-core` only | `CssError`, `Specificity`, typed property enums, `ComputedStyle`, `StyleMap`, `CssParser` and `StyleResolver` traits. Must not depend on `browser-dom`. |
+| `browser-layout` | `browser-core`, `browser-css`, `browser-paint` (default features off) | `LayoutInput`, `LayoutBox`, `LayoutTree`, `LayoutFrame`, `LayoutEngine` trait over `&dyn DomTree`. |
+| `browser-paint` | `browser-core`, `thiserror` | `DisplayList`, `DisplayCommand`, `FrameStatus`, `PaintError`; `cpu` and `gpu` modules behind features. No `winit` dependency. |
+| `browser-js` | (stub) | `ScriptEngine` trait, `JsValue`, `JsError`, `NullScriptEngine`. |
+| `browser-ui` | `browser-core`, `browser-paint` (default features off) | `UiError`, `ChromeTheme`, `ChromeLayout`, `UiState`, `UiAction`, transport/presenter/clock traits. No `wgpu`, no `browser-layout` dependency. |
+| `browser` (app bin) | `browser-core`, `browser-paint`, `browser-ui` | Application entry point. |
+
+Forbidden edges, enforced by the manifests:
+
+- `browser-css` must not depend on `browser-dom`. CSS works on element
+  signatures (snapshots) and a `StyleMap` keyed by `NodeId`, so the DOM types
+  stay in `browser-core`'s vocabulary.
+- `browser-ui` must not depend on `wgpu` or `browser-layout`. The UI sends
+  and receives backend-neutral commands (`FramePresenter`, `PageSurfaceData`)
+  and never touches GPU handles or layout internals.
+- `browser-paint` must not depend on `winit`. Windowing lives in the app
+  crate; paint receives surfaces and frames as plain values.
+
+`browser-layout` is the only crate that joins DOM, CSS, and paint concepts:
+it reads a `&dyn DomTree` plus a `StyleMap<NodeId, ComputedStyle>`, and emits
+a `DisplayList` from `browser-paint`. This keeps the join in exactly one
+place.
+
+Locked versions include `wgpu 31.0.1`, `tiny-skia 0.12.0`, `tokio 1.54.2`,
+`url 2.5.9`, `thiserror 2.0.21`, `serde 1.0.230`, `bytemuck 1.25.2`, and
+`raw-window-handle 0.6.2`.
+
+## DisplayList contract
+
+`browser-paint` exposes a `#[non_exhaustive]` `DisplayCommand` enum and a
+`DisplayList` built from it. The variants in Phase 0 are:
+
+- `RoundedRect { radius: f32, .. }` — a filled rounded rectangle.
+- `TextRun` — a run of text.
+- `Image { resource: ResourceId, .. }` — an image drawn from a core resource.
+- `PushClip` — begin a clip region.
+- `PopClip` — end the most recent clip region.
+
+Contract rules:
+
+- Commands are stored and painted back-to-front: the first command is the
+  furthest back, and later commands draw over earlier ones.
+- `PushClip` and `PopClip` are expected to be correctly paired in stack
+  order by the layout emitter. Phase 0 backends are lenient: the CPU path
+  ignores an unbalanced `PopClip`, and the GPU path ignores clip commands
+  entirely.
+- Because the enum is `#[non_exhaustive]`, consumers outside `browser-paint`
+  must include a wildcard arm; new variants may be added without a breaking
+  change for downstream matches.
+- `FrameStatus` reports the outcome of presenting one frame:
+  - `Presented` — the frame was submitted and presented.
+  - `Reconfigured` — the surface was lost or outdated and has been
+    reconfigured; the caller should repaint.
+  - `Skipped` — no frame was presented this cycle (for example a 0x0 resize
+    or a surface timeout); this is normal backpressure, not an error.
+
+## Threading and async model
+
+- Networking runs on a `tokio` runtime (`browser-core` feature `async-rt`,
+  enabled by `browser-net`). `browser-net` exposes a boxed-future alias
+  (`BoxFuture`) so transport traits stay object-safe.
+- The UI thread owns `UiState` (tabs, focus, scroll). Chrome state is not
+  shared across threads; the UI communicates with the rest of the system
+  through commands and events, not shared mutable chrome state.
+- `NetClient` holds its cookie jar and response cache behind interior
+  `Mutex`es. Locks are held only for short, non-awaiting critical sections;
+  no lock is held across an `.await` point.
+- CPU painting is synchronous on the frame thread: a frame is rasterized
+  with `tiny-skia` and presented before the frame call returns.
+- GPU submission is a non-blocking queue: frames are handed to `wgpu` and
+  the caller does not block waiting for completion.
+- Object-safe traits used across crate boundaries include `DomTree`,
+  `StorageStore`, `HttpTransport`, `HtmlParser`, `CssParser`,
+  `StyleResolver`, `LayoutEngine`, `ScriptEngine`, and the UI traits
+  `NavTransport`, `FramePresenter`, and `UiClock`. Crossing a crate boundary
+  through `dyn Trait` keeps implementations swappable in tests
+  (`browser-net`, `browser-storage`, and `browser-ui` also provide `mock`
+  modules behind `cfg(test)` / `test-support`).
+
+## GPU and alpha policy
+
+The GPU backend (`browser-paint`, feature `backend-gpu`) follows a fixed
+fallback chain:
+
+- Adapter selection uses `Backends::PRIMARY`. The default power preference
+  is `LowPower`, matching the efficiency GPU expected on the target machine;
+  `HighPerformance` is an explicit opt-in exposed through `browser-ui`'s
+  `GpuPreference` (forwarded to paint; the UI itself never depends on
+  `wgpu`).
+- Surface alpha: try `CompositeAlphaMode::PreMultiplied`, then
+  `PostMultiplied`, then `Auto`.
+- Present mode: try `AutoVsync`, then fall back to `Fifo`.
+- `desired_maximum_frame_latency` is 2, so at most two frames may be in
+  flight, which bounds input-to-photon latency on a 165 Hz display.
+- A 0x0 surface (for example a minimized window) skips the frame and reports
+  `FrameStatus::Skipped` instead of attempting to configure a zero-sized
+  surface.
+- With the locked `wgpu` 31 API, `get_current_texture` returns a
+  `CurrentSurfaceTexture` enum (there is no `OutOfMemory` variant).
+  `Lost` and `Outdated` reconfigure the surface and report
+  `FrameStatus::Reconfigured` without drawing that frame; `Timeout` and
+  `Occluded` report `FrameStatus::Skipped`; `Suboptimal` frames are drawn
+  and reported `Presented` (reconfiguring a live texture is not allowed);
+  `Validation` is a hard `PaintError` and is not retried.
+
+Output blending is premultiplied: colours delivered to the surface are
+premultiplied by alpha, consistent with `PreMultiplied` surfaces. Known
+Phase 0 mismatch: if the fallback chain ever selects `PostMultiplied`,
+the compositor expects straight alpha and would multiply again,
+darkening edges; the mandated fallback order is kept for now and must be
+revisited when real surface integration lands. The glass
+chrome theme in `browser-ui` (`ChromeTheme::effective_opacity`) honours the
+user's reduce-transparency preference before any paint is requested.
+
+The `Globals` uniform block is a fixed 16 bytes. Only the quad instance
+buffer grows, in whole powers of two (`next_power_of_two`, never
+shrinking); a `QuadInstance` vertex record is 48 bytes.
+
+## Resource limits
+
+`browser-core` defines `ResourceLimits` with these defaults. Limits are
+contract caps, not hints: each row names its enforcing crate. Where the
+Phase 0 tree has no implementation yet (CSS parser, real transport and
+its redirect loop/streaming reads), the cap is a trait/contract
+obligation whose enforcer lands with that implementation in Phase 1.
+
+| Limit | Default | Enforced by |
+| --- | --- | --- |
+| Response body size | 16 MiB | `browser-net` after the transport returns a body; streaming enforcement lands with the Phase 1 transport contract. |
+| Redirects | 8 | `browser-net` Phase 1 redirect loop (not enforced yet; no real transport exists in Phase 0). |
+| Fetch timeout | 15 s | `browser-net` request deadline. |
+| Decoded image pixels | 64,000,000 | `browser-core` `DecodedImage::validate` before any image is handed to layout/paint. |
+| DOM nodes | 100,000 | `browser-dom` `Document::append_child`. |
+| DOM depth | 256 | `browser-dom` `Document::append_child`. |
+| CSS stylesheet size | 4 MiB | `browser-css` parser contract (input size cap). |
+| CSS rules | 50,000 | `browser-css` parser contract (rule count cap). |
+| CSS nesting depth | 64 | `browser-css` parser contract (nesting depth cap). |
+
+Exceeding a limit fails with the owning crate's error type (`NetError`,
+`CoreError`, `DomError`, or `CssError`) rather than allocating past the cap.
+
+## Persistence
+
+`browser-storage` defines versioned payloads wrapped in a schema
+envelope: `SchemaEnvelope` carries `CURRENT_SCHEMA_VERSION = 1`, the
+record kind, and the payload bytes, so a future migration can recognize
+and upgrade older data. DTOs derive `serde` traits, but there is no
+`serde_json` dependency or save/load repository layer yet; that lands in
+Phase 1. Well-known keys are
+`KEY_SCHEMA`, `KEY_PREFERENCES`, `KEY_BOOKMARKS`, `KEY_HISTORY`, and
+`KEY_SESSION`.
+
+Stored shapes are DTOs (`StoredBookmark`, `StoredHistoryEntry`,
+`StoredPreferences`, `StoredSession`) kept separate from the in-memory types
+in `browser-core`. DTO conversion alone does not sanitize;
+`StorageConfig::sanitize_preferences` must be applied by the caller
+(the Phase 1 load path will enforce it at the boundary):
+
+- Preferences: glass opacity is clamped to `0..=1`; font size is clamped to
+  `50..=300`.
+- Floats: any non-finite stored float (NaN or infinite) is replaced by a
+  finite fallback (`sanitize_f32`); out-of-range finite values are clamped.
+
+Once the Phase 1 load path exists, sanitization at that boundary will
+keep a corrupt or hand-edited store from pushing invalid values into
+the UI or layout layers. Retention caps (`max_history_entries`,
+`max_bookmarks`) are defined on `StorageConfig` but not yet applied.
+`InMemoryStorage` implements the `StorageBackend` trait for tests and
+ephemeral profiles.
+
+## Build and CI hygiene
+
+- `CARGO_BUILD_JOBS=4` bounds parallel codegen so a full workspace build
+  does not exhaust memory on the target machine.
+- Root profiles: `dev` uses line-tables-only debug info, incremental
+  compilation, and `opt-level = 1` for dependencies; `release` uses
+  `opt-level = 3`, thin LTO, `codegen-units = 1`, and stripped symbols.
+- `Cargo.lock` is committed from day 0 and release builds use `--locked`, so
+  CI and local builds resolve identical dependency versions.
+- Locally, only the CPU backend is enabled by default (`backend-cpu` in
+  `browser-paint`; `browser-ui` forwards paint's features and defaults to
+  CPU). The GPU backend is opt-in.
+- GitHub Actions is responsible for the full GPU build and for the Windows
+  x86_64 portability build; neither is part of the everyday local loop.
+- The `fuzz/` crate is deliberately excluded from the root workspace (it
+  carries its own empty `[workspace]` table) so fuzz targets never slow
+  down or destabilize normal builds.
+
+## Phase 0 status and honest limitations
+
+Phase 0 is contracts and stubs, not a working browser:
+
+- Parsers and layout engines are not implemented yet. `browser-dom`
+  provides the arena and tree operations (`append_child` with node and
+  depth limits, `iter_children`, `style_blocks`, `stylesheet_links`);
+  `browser-css` provides typed value enums, `ComputedStyle`, `Specificity`,
+  and the `CssParser`/`StyleResolver` traits; `browser-layout` provides
+  `LayoutTree` queries (`paint_order`, `hit_test`, `dump_text`) over the
+  trait surface. Concrete HTML/CSS parsing and box layout arrive in later
+  phases.
+- The GPU backend is a partial implementation: `TextRun`, `Image`, and clip
+  (`PushClip`/`PopClip`) commands are no-ops on GPU in Phase 0. Rounded
+  rectangles are the only command actually drawn by the GPU path. The CPU
+  path likewise no-ops `TextRun`/`Image` (tiny-skia has no text rasterizer
+  without fonts, and images have no registry yet), does not clear the
+  caller's pixmap, while the GPU path clears to transparent black each
+  frame; clearing/clip semantics must be unified before layout emits
+  clips, text, or images.
+- `browser-js` ships `NullScriptEngine` only. Scripts do not execute; the
+  real engine is planned for Phase 5.
+- The fuzz crate is a set of plain stdin-driven binaries that exercise
+  limit arithmetic only. See `fuzz/README.md`.
+- Fixtures in `fixtures/` are smoke-test seeds; no parser consumes them yet.
+  See `fixtures/README.md`.
+
+## Security notes
+
+- `browser-net::validate_http_url` accepts only `http` and `https` URLs with
+  a host, and rejects URLs with embedded credentials (userinfo), so saved
+  or navigated URLs cannot smuggle credentials into request headers or logs.
+- Sensitive headers (for example `Authorization` and `Cookie`) are classified
+  by `is_sensitive_header`; redirect and cross-origin handling must not leak
+  them to a new origin. That stripping, redirect counting (8), cookie
+  `Domain` verification against the request host, and a private/loopback
+  address (SSRF) policy are Phase 1 obligations: no real transport exists
+  in Phase 0, so none of them are enforced yet. The response cache is
+  URL-keyed and enforces only a per-entry size cap so far; Vary/`Authorization`
+  separation and a total cache budget land with the transport.
+- Unsafe code is forbidden (`#![forbid(unsafe_code)]`) in every crate except
+  the single surface-creation helper in `browser-paint`'s GPU module, where
+  `wgpu` requires it to build a surface from a raw window handle. That
+  helper is the only place `unsafe` is permitted, and its inputs come from
+  the app's windowing layer, never from page content.
+- All untrusted input (HTML, CSS, images, stored JSON) passes through the
+  `ResourceLimits` caps and storage sanitizers described above before it can
+  influence allocation or rendering.

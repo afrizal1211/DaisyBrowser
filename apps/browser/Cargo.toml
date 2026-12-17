@@ -1,0 +1,16 @@
+[package]
+name = "browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop web browser binary"
+
+[features]
+default = ["backend-cpu"]
+backend-cpu = ["browser-paint/backend-cpu", "browser-ui/backend-cpu"]
+backend-gpu = ["browser-paint/backend-gpu", "browser-ui/backend-gpu"]
+
+[dependencies]
+browser-core = { path = "../../crates/browser-core" }
+browser-paint = { path = "../../crates/browser-paint", default-features = false }
+browser-ui = { path = "../../crates/browser-ui", default-features = false }

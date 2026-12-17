@@ -1,0 +1,719 @@
+//! Shared contracts for the browser workspace.
+//!
+//! This crate owns identifiers, limits, transfer types, navigation commands
+//! and events, and the object-safe DOM read interface. It must not depend on
+//! any other workspace crate.
+
+#![forbid(unsafe_code)]
+
+use std::time::Duration;
+
+use thiserror::Error;
+
+pub use url::Url;
+
+/// Tokio runtime re-export, available with the `async-rt` feature so
+/// downstream async crates share one runtime version.
+#[cfg(feature = "async-rt")]
+pub use tokio as runtime;
+
+/// Result alias used across the workspace.
+pub type CoreResult<T> = Result<T, CoreError>;
+
+/// Errors reported by core value types and the storage abstraction.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+    #[error("resource limit exceeded: {limit} exceeds maximum {max}")]
+    ResourceLimitExceeded {
+        /// Name of the exceeded limit.
+        limit: &'static str,
+        /// Configured maximum.
+        max: usize,
+    },
+    #[error("invalid resource: {0}")]
+    InvalidResource(String),
+    #[error("navigation failed: {0}")]
+    Navigation(String),
+    #[error("network failed: {0}")]
+    Network(String),
+    #[error("storage failed: {0}")]
+    Storage(String),
+}
+
+macro_rules! id_type {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name(pub u64);
+
+        impl $name {
+            /// Creates an identifier from a raw value. Zero is reserved for
+            /// "no identifier" in callers that need a sentinel.
+            #[must_use]
+            pub const fn new(value: u64) -> Self {
+                Self(value)
+            }
+
+            /// Returns the raw identifier value.
+            #[must_use]
+            pub const fn get(self) -> u64 {
+                self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+    };
+}
+
+id_type!(TabId, "Identifier of a browser tab.");
+id_type!(NodeId, "Identifier of a DOM node within one document.");
+id_type!(
+    ResourceId,
+    "Identifier of a decoded/external resource (image, favicon)."
+);
+
+/// 8-bit-per-channel RGBA color, non-premultiplied.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct Color {
+    /// Red channel.
+    pub r: u8,
+    /// Green channel.
+    pub g: u8,
+    /// Blue channel.
+    pub b: u8,
+    /// Alpha channel; 255 is fully opaque.
+    pub a: u8,
+}
+
+impl Color {
+    /// Fully transparent black.
+    pub const TRANSPARENT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+    /// Opaque black.
+    pub const BLACK: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    /// Opaque white.
+    pub const WHITE: Self = Self {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+
+    /// Creates a color from channels.
+    #[must_use]
+    pub const fn from_rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Returns true when the color is fully transparent.
+    #[must_use]
+    pub const fn is_transparent(self) -> bool {
+        self.a == 0
+    }
+}
+
+/// Two-dimensional size in CSS pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Size {
+    /// Width in pixels.
+    pub width: f32,
+    /// Height in pixels.
+    pub height: f32,
+}
+
+impl Size {
+    /// Creates a size.
+    #[must_use]
+    pub const fn new(width: f32, height: f32) -> Self {
+        Self { width, height }
+    }
+
+    /// Returns true when either dimension is zero or negative.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.width <= 0.0 || self.height <= 0.0
+    }
+}
+
+/// Axis-aligned rectangle in CSS pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    /// Left edge.
+    pub x: f32,
+    /// Top edge.
+    pub y: f32,
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
+}
+
+impl Rect {
+    /// Creates a rectangle.
+    #[must_use]
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Right edge coordinate.
+    #[must_use]
+    pub const fn right(self) -> f32 {
+        self.x + self.width
+    }
+
+    /// Bottom edge coordinate.
+    #[must_use]
+    pub const fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+
+    /// Returns true when width or height is zero or negative.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.width <= 0.0 || self.height <= 0.0
+    }
+
+    /// Returns true when the point lies inside the rectangle (edges inclusive).
+    #[must_use]
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+    }
+
+    /// Intersection with another rectangle; empty when disjoint.
+    #[must_use]
+    pub fn intersect(&self, other: &Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        Self {
+            x,
+            y,
+            width: (right - x).max(0.0),
+            height: (bottom - y).max(0.0),
+        }
+    }
+}
+
+/// Edge thicknesses in CSS pixels (CSS order: top, right, bottom, left).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EdgeSizes {
+    /// Top edge.
+    pub top: f32,
+    /// Right edge.
+    pub right: f32,
+    /// Bottom edge.
+    pub bottom: f32,
+    /// Left edge.
+    pub left: f32,
+}
+
+impl EdgeSizes {
+    /// All edges zero.
+    pub const ZERO: Self = Self {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
+
+    /// Creates edge sizes in top/right/bottom/left order.
+    #[must_use]
+    pub const fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        Self {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+
+    /// Sets every edge to the same value.
+    #[must_use]
+    pub const fn uniform(value: f32) -> Self {
+        Self {
+            top: value,
+            right: value,
+            bottom: value,
+            left: value,
+        }
+    }
+
+    /// Horizontal total (left + right).
+    #[must_use]
+    pub const fn horizontal_total(self) -> f32 {
+        self.left + self.right
+    }
+
+    /// Vertical total (top + bottom).
+    #[must_use]
+    pub const fn vertical_total(self) -> f32 {
+        self.top + self.bottom
+    }
+}
+
+/// Hard limits protecting the process from unbounded allocations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResourceLimits {
+    /// Maximum response body size in bytes (16 MiB).
+    pub max_response_bytes: usize,
+    /// Maximum redirects followed for one request.
+    pub max_redirects: u32,
+    /// Per-request network timeout.
+    pub request_timeout: Duration,
+    /// Maximum decoded image pixels (width * height).
+    pub max_image_pixels: u64,
+    /// Maximum number of DOM nodes in one document.
+    pub max_dom_nodes: usize,
+    /// Maximum DOM tree depth.
+    pub max_dom_depth: usize,
+    /// Maximum stylesheet size in bytes (4 MiB).
+    pub max_css_bytes: usize,
+    /// Maximum number of CSS rules.
+    pub max_css_rules: usize,
+    /// Maximum CSS nesting depth.
+    pub max_css_nesting_depth: usize,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_response_bytes: 16 * 1024 * 1024,
+            max_redirects: 8,
+            request_timeout: Duration::from_secs(15),
+            max_image_pixels: 64_000_000,
+            max_dom_nodes: 100_000,
+            max_dom_depth: 256,
+            max_css_bytes: 4 * 1024 * 1024,
+            max_css_rules: 50_000,
+            max_css_nesting_depth: 64,
+        }
+    }
+}
+
+/// HTTP method for a fetch request.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum HttpMethod {
+    /// GET.
+    #[default]
+    Get,
+    /// HEAD.
+    Head,
+    /// POST.
+    Post,
+    /// PUT.
+    Put,
+    /// DELETE.
+    Delete,
+    /// Extension method, sent as-is (must be a valid token).
+    Other(String),
+}
+
+impl HttpMethod {
+    /// Wire name of the method.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+            Self::Other(name) => name,
+        }
+    }
+}
+
+/// A single HTTP request handed to the network layer.
+#[derive(Clone, Debug)]
+pub struct FetchRequest {
+    /// Target URL.
+    pub url: Url,
+    /// HTTP method.
+    pub method: HttpMethod,
+    /// Header name/value pairs in wire order.
+    pub headers: Vec<(String, String)>,
+    /// Optional request body.
+    pub body: Option<Vec<u8>>,
+}
+
+impl FetchRequest {
+    /// Creates a GET request with no headers and no body.
+    #[must_use]
+    pub fn get(url: Url) -> Self {
+        Self {
+            url,
+            method: HttpMethod::Get,
+            headers: Vec::new(),
+            body: None,
+        }
+    }
+
+    /// First value of a header, matched case-insensitively.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A completed HTTP response.
+#[derive(Clone, Debug)]
+pub struct FetchResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Header name/value pairs in wire order.
+    pub headers: Vec<(String, String)>,
+    /// Response body bytes.
+    pub body: Vec<u8>,
+    /// URL after any redirects.
+    pub final_url: Url,
+}
+
+impl FetchResponse {
+    /// First value of a header, matched case-insensitively.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A decoded raster image in RGBA8 order.
+#[derive(Clone, Debug, Default)]
+pub struct DecodedImage {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Pixel bytes, row-major RGBA, length `width * height * 4`.
+    pub rgba: Vec<u8>,
+}
+
+impl DecodedImage {
+    /// Expected RGBA byte length, or `None` on overflow.
+    #[must_use]
+    pub fn expected_byte_len(&self) -> Option<usize> {
+        (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)
+    }
+
+    /// Pixel count, capped at `usize::MAX` on overflow.
+    #[must_use]
+    pub fn pixel_count(&self) -> u64 {
+        u64::from(self.width).saturating_mul(u64::from(self.height))
+    }
+
+    /// Validates dimensions against limits and the RGBA buffer length.
+    pub fn validate(&self, limits: &ResourceLimits) -> CoreResult<()> {
+        if self.pixel_count() > limits.max_image_pixels {
+            let max = match usize::try_from(limits.max_image_pixels) {
+                Ok(value) => value,
+                Err(_) => usize::MAX,
+            };
+            return Err(CoreError::ResourceLimitExceeded {
+                limit: "max_image_pixels",
+                max,
+            });
+        }
+        match self.expected_byte_len() {
+            Some(expected) if expected == self.rgba.len() => Ok(()),
+            _ => Err(CoreError::InvalidResource(
+                "decoded image buffer length does not match dimensions".to_owned(),
+            )),
+        }
+    }
+}
+
+/// A stored bookmark. Timestamps are Unix epoch milliseconds.
+#[derive(Clone, Debug)]
+pub struct Bookmark {
+    /// Stable bookmark identifier.
+    pub id: ResourceId,
+    /// User-visible title.
+    pub title: String,
+    /// Bookmarked URL.
+    pub url: Url,
+    /// Creation time, Unix epoch milliseconds.
+    pub created_at_unix_ms: i64,
+    /// Free-form tags (order preserved, duplicates not prevented here).
+    pub tags: Vec<String>,
+}
+
+/// One visited-page record. Timestamps are Unix epoch milliseconds.
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    /// Visited URL.
+    pub url: Url,
+    /// Page title at visit time.
+    pub title: String,
+    /// Visit time, Unix epoch milliseconds.
+    pub visited_at_unix_ms: i64,
+    /// Tab that performed the visit, when known.
+    pub tab: Option<TabId>,
+}
+
+/// User preferences persisted by the storage layer.
+///
+/// Callers must sanitize untrusted values (see `browser-storage`)
+/// before relying on ranges such as `glass_opacity`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiPreferences {
+    /// Prefer the dark chrome theme.
+    pub dark_theme: bool,
+    /// Glass/transparent chrome opacity, expected range 0.0..=1.0.
+    pub glass_opacity: f32,
+    /// Disable transparency effects (accessibility).
+    pub reduce_transparency: bool,
+    /// UI font scale in percent (100 = default, expected range 50..=300).
+    pub font_scale_percent: u16,
+    /// Restore the previous session at startup.
+    pub restore_session: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            dark_theme: true,
+            glass_opacity: 0.85,
+            reduce_transparency: false,
+            font_scale_percent: 100,
+            restore_session: false,
+        }
+    }
+}
+
+/// Minimal key/value byte store abstraction. Object-safe.
+pub trait StorageStore: Send + Sync {
+    /// Reads a value.
+    fn get(&self, key: &str) -> CoreResult<Option<Vec<u8>>>;
+
+    /// Writes a value, replacing any existing entry.
+    fn put(&self, key: &str, value: &[u8]) -> CoreResult<()>;
+
+    /// Removes a value; removing a missing key is not an error.
+    fn delete(&self, key: &str) -> CoreResult<()>;
+
+    /// Lists all keys in the store.
+    fn keys(&self) -> CoreResult<Vec<String>>;
+}
+
+/// Commands sent from chrome UI to navigation/network layers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NavCommand {
+    /// Navigate the active tab to a URL.
+    Navigate {
+        /// Destination URL.
+        url: Url,
+    },
+    /// Navigate a specific tab.
+    NavigateTab {
+        /// Target tab.
+        tab: TabId,
+        /// Destination URL.
+        url: Url,
+    },
+    /// Go back in tab history.
+    GoBack {
+        /// Target tab.
+        tab: TabId,
+    },
+    /// Go forward in tab history.
+    GoForward {
+        /// Target tab.
+        tab: TabId,
+    },
+    /// Reload the tab.
+    Reload {
+        /// Target tab.
+        tab: TabId,
+    },
+    /// Stop the in-flight load.
+    Stop {
+        /// Target tab.
+        tab: TabId,
+    },
+    /// Open a new tab, optionally pre-navigated.
+    NewTab {
+        /// Optional initial URL.
+        url: Option<Url>,
+    },
+    /// Close a tab.
+    CloseTab {
+        /// Tab to close.
+        tab: TabId,
+    },
+    /// Make a tab active.
+    ActivateTab {
+        /// Tab to activate.
+        tab: TabId,
+    },
+}
+
+/// Events emitted by navigation/network layers toward the UI.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NavEvent {
+    /// A load has started.
+    Started {
+        /// Tab loading.
+        tab: TabId,
+        /// URL being loaded.
+        url: Url,
+    },
+    /// A redirect is being followed.
+    Redirected {
+        /// Tab loading.
+        tab: TabId,
+        /// Redirect source.
+        from: Url,
+        /// Redirect target.
+        to: Url,
+    },
+    /// Response committed; document available.
+    Committed {
+        /// Tab loading.
+        tab: TabId,
+        /// Final URL after redirects.
+        url: Url,
+        /// HTTP status code.
+        status: u16,
+    },
+    /// Load progress, fraction in 0.0..=1.0 when known.
+    Progress {
+        /// Tab loading.
+        tab: TabId,
+        /// Completion fraction; `-1.0` means unknown.
+        fraction: f32,
+    },
+    /// Document title changed.
+    TitleChanged {
+        /// Tab whose title changed.
+        tab: TabId,
+        /// New title.
+        title: String,
+    },
+    /// Load finished successfully.
+    Finished {
+        /// Tab that finished.
+        tab: TabId,
+        /// Final URL.
+        url: Url,
+    },
+    /// Load failed.
+    Failed {
+        /// Tab that failed.
+        tab: TabId,
+        /// URL that failed.
+        url: Url,
+        /// Human-readable failure description.
+        message: String,
+    },
+}
+
+/// Kind of a DOM node, as exposed through [`DomTree`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum NodeKind {
+    /// Document root.
+    Document,
+    /// Element node.
+    Element,
+    /// Text node.
+    Text,
+    /// Comment node.
+    Comment,
+}
+
+/// Object-safe read-only DOM view shared by layout, CSS and UI.
+///
+/// Implementations must return `None`/empty collections for unknown
+/// node identifiers instead of panicking.
+pub trait DomTree: Send + Sync {
+    /// Root (document) node identifier.
+    fn root_id(&self) -> NodeId;
+
+    /// Kind of a node, if it exists.
+    fn node_kind(&self, node: NodeId) -> Option<NodeKind>;
+
+    /// Parent of a node; `None` for the root and unknown nodes.
+    fn parent_id(&self, node: NodeId) -> Option<NodeId>;
+
+    /// Direct children, in document order.
+    fn child_ids(&self, node: NodeId) -> Vec<NodeId>;
+
+    /// Concatenated text content of the subtree rooted at `node`.
+    fn text_content(&self, node: NodeId) -> Option<String>;
+
+    /// URL of the document, if it was loaded from one.
+    fn document_url(&self) -> Option<Url>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_limits_match_spec() {
+        let limits = ResourceLimits::default();
+        assert_eq!(limits.max_response_bytes, 16 * 1024 * 1024);
+        assert_eq!(limits.max_redirects, 8);
+        assert_eq!(limits.request_timeout, Duration::from_secs(15));
+        assert_eq!(limits.max_image_pixels, 64_000_000);
+        assert_eq!(limits.max_dom_nodes, 100_000);
+        assert_eq!(limits.max_dom_depth, 256);
+        assert_eq!(limits.max_css_bytes, 4 * 1024 * 1024);
+        assert_eq!(limits.max_css_rules, 50_000);
+        assert_eq!(limits.max_css_nesting_depth, 64);
+    }
+
+    #[test]
+    fn rect_intersect_and_contains() {
+        let a = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let b = Rect::new(5.0, 5.0, 10.0, 10.0);
+        let hit = a.intersect(&b);
+        assert_eq!(hit, Rect::new(5.0, 5.0, 5.0, 5.0));
+        assert!(a.contains(10.0, 10.0));
+        assert!(!a.contains(10.5, 5.0));
+    }
+
+    #[test]
+    fn decoded_image_validation() {
+        let limits = ResourceLimits::default();
+        let good = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: vec![0; 8],
+        };
+        assert!(good.validate(&limits).is_ok());
+        let bad = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: vec![0; 4],
+        };
+        assert!(bad.validate(&limits).is_err());
+    }
+}

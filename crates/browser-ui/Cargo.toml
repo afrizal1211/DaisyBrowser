@@ -1,0 +1,17 @@
+[package]
+name = "browser-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browser chrome UI state and presenter contracts"
+
+[features]
+default = ["backend-cpu"]
+backend-cpu = ["browser-paint/backend-cpu"]
+backend-gpu = ["browser-paint/backend-gpu"]
+test-support = []
+
+[dependencies]
+browser-core = { path = "../browser-core" }
+browser-paint = { path = "../browser-paint", default-features = false }
+thiserror = "2.0.21"

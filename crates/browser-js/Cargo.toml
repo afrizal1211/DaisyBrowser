@@ -1,0 +1,9 @@
+[package]
+name = "browser-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sandboxed JavaScript engine contracts (stub for phase 5)"
+
+[dependencies]
+thiserror = "2.0.21"

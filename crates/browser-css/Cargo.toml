@@ -1,0 +1,10 @@
+[package]
+name = "browser-css"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CSS parsing and computed style contracts"
+
+[dependencies]
+browser-core = { path = "../browser-core" }
+thiserror = "2.0.21"

@@ -1,0 +1,15 @@
+[package]
+name = "browser-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core contracts for the Rust web browser"
+
+[features]
+default = []
+async-rt = ["dep:tokio"]
+
+[dependencies]
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt", "time"], optional = true }
+url = "2.5.9"

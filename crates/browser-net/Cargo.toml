@@ -1,0 +1,15 @@
+[package]
+name = "browser-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HTTP transport, cache and cookie contracts"
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+browser-core = { path = "../browser-core", features = ["async-rt"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt", "time"] }

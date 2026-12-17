@@ -1,0 +1,12 @@
+[package]
+name = "browser-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layout engine producing display lists"
+
+[dependencies]
+browser-core = { path = "../browser-core" }
+browser-css = { path = "../browser-css" }
+browser-paint = { path = "../browser-paint", default-features = false }
+thiserror = "2.0.21"
