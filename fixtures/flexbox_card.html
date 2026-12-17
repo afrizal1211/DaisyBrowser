@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<!--
+Purpose: well-formed card component page for a future flex layout test.
+Expected flex behavior: .card-deck lays the three .card children side by
+side in a row on wide viewports, and stacks them in a column under the
+max-width media query in media_query.css. Stylesheets load in order:
+media_query.css first, then cascade_override.css, so later rules win at
+equal specificity. The middle badge carries the only inline style
+(color: #ff0000) to exercise inline-beats-author in future tests; an
+author !important rule in cascade_override.css is expected to beat it.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Flexbox card deck</title>
+<link rel="stylesheet" href="media_query.css">
+<link rel="stylesheet" href="cascade_override.css">
+</head>
+<body>
+<main class="card-deck">
+<article class="card">
+<header class="card-header">
+<span class="card-title">Card One</span>
+<span class="card-badge">New</span>
+</header>
+<div class="card-media">Placeholder media one</div>
+<div class="card-body">
+<h2>Card One heading</h2>
+<p>First card body text.</p>
+</div>
+<footer class="card-actions">
+<button class="card-button primary" type="button">Primary</button>
+<button class="card-button" type="button">Secondary</button>
+</footer>
+</article>
+<article class="card">
+<header class="card-header">
+<span class="card-title">Card Two</span>
+<span class="card-badge" style="color: #ff0000">Middle</span>
+</header>
+<div class="card-media">Placeholder media two</div>
+<div class="card-body">
+<h2>Card Two heading</h2>
+<p>Second card body text.</p>
+</div>
+<footer class="card-actions">
+<button class="card-button primary" type="button">Primary</button>
+<button class="card-button" type="button">Secondary</button>
+</footer>
+</article>
+<article class="card">
+<header class="card-header">
+<span class="card-title">Card Three</span>
+<span class="card-badge">Last</span>
+</header>
+<div class="card-media">Placeholder media three</div>
+<div class="card-body">
+<h2>Card Three heading</h2>
+<p>Third card body text.</p>
+</div>
+<footer class="card-actions">
+<button class="card-button primary" type="button">Primary</button>
+<button class="card-button" type="button">Secondary</button>
+</footer>
+</article>
+</main>
+</body>
+</html>

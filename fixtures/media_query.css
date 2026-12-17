@@ -1,0 +1,56 @@
+/* Responsive rules paired with flexbox_card.html.
+   Only engine-contract properties are used here: display, flex-direction,
+   justify-content, align-items, width, margin, padding, box-sizing, plus
+   color and background-color. flex-wrap is not in the engine contract, so
+   no wrapping is requested; gap between cards is simulated with margin. */
+
+/* Base layout: deck is a horizontal flex row, cards separated by margin. */
+.card-deck {
+  display: flex;
+  flex-direction: row;
+  justify-content: flex-start;
+  align-items: stretch;
+}
+
+.card {
+  box-sizing: border-box;
+  width: 320px;
+  padding: 16px;
+  margin: 8px;
+}
+
+/* Narrow viewport: stack the deck vertically, cards use full width. */
+@media (max-width: 700px) {
+  .card-deck {
+    flex-direction: column;
+  }
+  .card {
+    width: 100%;
+  }
+}
+
+/* Mid viewport: slightly narrower fixed card width. */
+@media (min-width: 701px) and (max-width: 1200px) {
+  .card {
+    width: 300px;
+  }
+}
+
+/* Dark scheme (#rgb shorthand used for body text below via #eee). */
+@media (prefers-color-scheme: dark) {
+  body {
+    background-color: #111;
+    color: #eee;
+  }
+  .card {
+    background-color: #222;
+  }
+}
+
+/* Light scheme: default light background with dark text. */
+@media (prefers-color-scheme: light) {
+  body {
+    background-color: #fff;
+    color: #111;
+  }
+}

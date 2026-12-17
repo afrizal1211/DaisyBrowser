@@ -1,0 +1,741 @@
+//! Cascade style resolver.
+//!
+//! Rank order (low to high): author normal (0), inline normal (1),
+//! author `!important` (2), inline `!important` (3). Within a rank,
+//! higher specificity wins, then later source order wins.
+//!
+//! `border` has no fields on `ComputedStyle` in Fase 2, so border
+//! declarations are parsed by `value::parse_border` but not applied.
+
+use browser_core::{Color, DomTree, NodeId, NodeKind};
+
+use crate::{
+    AlignItems, BoxSizing, ComputedStyle, Display, ElementSignature, FlexDirection, FontWeight,
+    JustifyContent, LengthValue, MediaContext, Position, Specificity, StyleMap, StyleResolver,
+    Stylesheet, TextAlign,
+};
+
+/// Standard cascade resolver.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CascadeResolver;
+
+impl CascadeResolver {
+    /// Creates a resolver.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    fn apply_ua_defaults(style: &mut ComputedStyle, tag: &str) {
+        let lowered = tag.trim().to_ascii_lowercase();
+        let tag = lowered.as_str();
+        if matches!(
+            tag,
+            "html"
+                | "body"
+                | "div"
+                | "p"
+                | "section"
+                | "article"
+                | "aside"
+                | "header"
+                | "footer"
+                | "nav"
+                | "main"
+                | "ul"
+                | "ol"
+                | "li"
+                | "table"
+                | "form"
+                | "fieldset"
+                | "blockquote"
+                | "pre"
+                | "figure"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+        ) {
+            style.display = Display::Block;
+        }
+        if matches!(
+            tag,
+            "head" | "title" | "meta" | "link" | "style" | "script" | "base"
+        ) {
+            style.display = Display::None;
+        }
+        match tag {
+            "h1" => {
+                style.font_size = LengthValue::Px(32.0);
+                style.font_weight = FontWeight::Bold;
+            }
+            "h2" => {
+                style.font_size = LengthValue::Px(24.0);
+                style.font_weight = FontWeight::Bold;
+            }
+            "h3" => {
+                style.font_size = LengthValue::Px(19.0);
+                style.font_weight = FontWeight::Bold;
+            }
+            "h4" => {
+                style.font_size = LengthValue::Px(16.0);
+                style.font_weight = FontWeight::Bold;
+            }
+            "h5" => {
+                style.font_size = LengthValue::Px(13.0);
+                style.font_weight = FontWeight::Bold;
+            }
+            "h6" => {
+                style.font_size = LengthValue::Px(11.0);
+                style.font_weight = FontWeight::Bold;
+            }
+            "strong" | "b" => {
+                style.font_weight = FontWeight::Bold;
+            }
+            _ => {}
+        }
+        if tag == "body" {
+            style.margin = [LengthValue::Px(8.0); 4];
+        }
+        if tag == "a" {
+            style.color = Color::from_rgba(0, 0, 238, 255);
+        }
+    }
+
+    fn apply_property(style: &mut ComputedStyle, property: &str, value: &str) {
+        let lowered = property.trim().to_ascii_lowercase();
+        match lowered.as_str() {
+            "display" => {
+                if let Ok(parsed) = Display::parse_keyword(value) {
+                    style.display = parsed;
+                }
+            }
+            "position" => {
+                if let Ok(parsed) = Position::parse_keyword(value) {
+                    style.position = parsed;
+                }
+            }
+            "flex-direction" => {
+                if let Ok(parsed) = FlexDirection::parse_keyword(value) {
+                    style.flex_direction = parsed;
+                }
+            }
+            "justify-content" => {
+                if let Ok(parsed) = JustifyContent::parse_keyword(value) {
+                    style.justify_content = parsed;
+                }
+            }
+            "align-items" => {
+                if let Ok(parsed) = AlignItems::parse_keyword(value) {
+                    style.align_items = parsed;
+                }
+            }
+            "box-sizing" => {
+                if let Ok(parsed) = BoxSizing::parse_keyword(value) {
+                    style.box_sizing = parsed;
+                }
+            }
+            "text-align" => {
+                if let Ok(parsed) = TextAlign::parse_keyword(value) {
+                    style.text_align = parsed;
+                }
+            }
+            "font-weight" => {
+                if let Ok(parsed) = FontWeight::parse_weight(value) {
+                    style.font_weight = parsed;
+                }
+            }
+            "width" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.width = parsed;
+                }
+            }
+            "height" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.height = parsed;
+                }
+            }
+            "top" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.top = parsed;
+                }
+            }
+            "right" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.right = parsed;
+                }
+            }
+            "bottom" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.bottom = parsed;
+                }
+            }
+            "left" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.left = parsed;
+                }
+            }
+            "font-size" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.font_size = parsed;
+                }
+            }
+            "margin-top" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.margin[0] = parsed;
+                }
+            }
+            "margin-right" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.margin[1] = parsed;
+                }
+            }
+            "margin-bottom" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.margin[2] = parsed;
+                }
+            }
+            "margin-left" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.margin[3] = parsed;
+                }
+            }
+            "padding-top" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.padding[0] = parsed;
+                }
+            }
+            "padding-right" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.padding[1] = parsed;
+                }
+            }
+            "padding-bottom" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.padding[2] = parsed;
+                }
+            }
+            "padding-left" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.padding[3] = parsed;
+                }
+            }
+            "color" => {
+                if let Ok(parsed) = crate::value::parse_color(value) {
+                    style.color = parsed;
+                }
+            }
+            "background-color" => {
+                if let Ok(parsed) = crate::value::parse_color(value) {
+                    style.background_color = parsed;
+                }
+            }
+            "opacity" => {
+                if let Some(parsed) = crate::value::parse_opacity(value) {
+                    style.opacity = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_cascade(
+        &self,
+        style: &mut ComputedStyle,
+        element: &ElementSignature,
+        ancestors: &[ElementSignature],
+        stylesheets: &[Stylesheet],
+        ctx: &MediaContext,
+    ) {
+        struct Candidate {
+            rank: u8,
+            specificity: Specificity,
+            order: u32,
+            sequence: u32,
+            property: String,
+            value: String,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut sequence: u32 = 0;
+        let mut counter: u32 = 0;
+        for sheet in stylesheets {
+            for rule in sheet.rules() {
+                let rule_order = counter;
+                counter = counter.saturating_add(1);
+                if !rule.media.matches(ctx) {
+                    continue;
+                }
+                if !crate::selector::matches_selector(&rule.selector, element, ancestors) {
+                    continue;
+                }
+                for declaration in &rule.declarations {
+                    for expanded in crate::value::expand_declaration(declaration) {
+                        let (value, important) = crate::value::split_important(&expanded.value);
+                        candidates.push(Candidate {
+                            rank: if important { 2 } else { 0 },
+                            specificity: rule.specificity,
+                            order: rule_order,
+                            sequence,
+                            property: expanded.property.clone(),
+                            value: value.to_owned(),
+                        });
+                        sequence = sequence.saturating_add(1);
+                    }
+                }
+            }
+        }
+        for declaration in &element.inline_declarations {
+            for expanded in crate::value::expand_declaration(declaration) {
+                let (value, important) = crate::value::split_important(&expanded.value);
+                candidates.push(Candidate {
+                    rank: if important { 3 } else { 1 },
+                    specificity: Specificity::new(0, 0, 0),
+                    order: counter,
+                    sequence,
+                    property: expanded.property.clone(),
+                    value: value.to_owned(),
+                });
+                sequence = sequence.saturating_add(1);
+            }
+        }
+        candidates.sort_by(|left, right| {
+            left.rank
+                .cmp(&right.rank)
+                .then_with(|| left.specificity.cmp(&right.specificity))
+                .then_with(|| left.order.cmp(&right.order))
+                .then_with(|| left.sequence.cmp(&right.sequence))
+        });
+        for candidate in &candidates {
+            Self::apply_property(style, &candidate.property, &candidate.value);
+        }
+    }
+
+    /// Resolves an element with explicit ancestors (root..parent).
+    pub fn resolve_with_ancestors(
+        &self,
+        element: &ElementSignature,
+        ancestors: &[ElementSignature],
+        stylesheets: &[Stylesheet],
+        ctx: &MediaContext,
+    ) -> ComputedStyle {
+        let mut style = ComputedStyle::default();
+        Self::apply_ua_defaults(&mut style, &element.tag);
+        self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx);
+        style
+    }
+
+    /// Resolves an element, first inheriting `color`, `font-size`,
+    /// `font-weight`, and `text-align` from the parent's computed style.
+    /// UA defaults are applied after inheritance, then the cascade.
+    pub fn resolve_inheriting(
+        &self,
+        element: &ElementSignature,
+        ancestors: &[ElementSignature],
+        parent: Option<&ComputedStyle>,
+        stylesheets: &[Stylesheet],
+        ctx: &MediaContext,
+    ) -> ComputedStyle {
+        let mut style = ComputedStyle::default();
+        if let Some(parent_style) = parent {
+            style.color = parent_style.color;
+            style.font_size = parent_style.font_size;
+            style.font_weight = parent_style.font_weight;
+            style.text_align = parent_style.text_align;
+        }
+        Self::apply_ua_defaults(&mut style, &element.tag);
+        self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx);
+        style
+    }
+
+    /// Resolves computed styles for every element node in `dom`.
+    ///
+    /// `DomTree` exposes no tag/attribute access, so element data is
+    /// supplied by the `signature_of` callback. Non-element nodes are
+    /// traversed through with unchanged ancestors and parent style.
+    /// Traversal stops silently beyond depth 1024.
+    pub fn resolve_tree(
+        &self,
+        dom: &dyn DomTree,
+        signature_of: &dyn Fn(NodeId) -> Option<ElementSignature>,
+        stylesheets: &[Stylesheet],
+        ctx: &MediaContext,
+    ) -> StyleMap {
+        struct Walk<'a> {
+            resolver: &'a CascadeResolver,
+            dom: &'a dyn DomTree,
+            signature_of: &'a dyn Fn(NodeId) -> Option<ElementSignature>,
+            stylesheets: &'a [Stylesheet],
+            ctx: &'a MediaContext,
+        }
+
+        impl Walk<'_> {
+            fn visit(
+                &self,
+                node: NodeId,
+                ancestors: &[ElementSignature],
+                parent: Option<&ComputedStyle>,
+                map: &mut StyleMap,
+                depth: usize,
+            ) {
+                if depth > 1024 {
+                    return;
+                }
+                match self.dom.node_kind(node) {
+                    Some(NodeKind::Element) => {
+                        let signature = (self.signature_of)(node).unwrap_or_default();
+                        let computed = self.resolver.resolve_inheriting(
+                            &signature,
+                            ancestors,
+                            parent,
+                            self.stylesheets,
+                            self.ctx,
+                        );
+                        map.insert(node, computed);
+                        let mut child_ancestors: Vec<ElementSignature> = ancestors.to_vec();
+                        child_ancestors.push(signature);
+                        for child in self.dom.child_ids(node) {
+                            self.visit(
+                                child,
+                                &child_ancestors,
+                                Some(&computed),
+                                map,
+                                depth.saturating_add(1),
+                            );
+                        }
+                    }
+                    _ => {
+                        for child in self.dom.child_ids(node) {
+                            self.visit(child, ancestors, parent, map, depth.saturating_add(1));
+                        }
+                    }
+                }
+            }
+        }
+
+        let walk = Walk {
+            resolver: self,
+            dom,
+            signature_of,
+            stylesheets,
+            ctx,
+        };
+        let mut map = StyleMap::new();
+        walk.visit(dom.root_id(), &[], None, &mut map, 0);
+        map
+    }
+}
+
+impl StyleResolver for CascadeResolver {
+    fn resolve(
+        &self,
+        element: &ElementSignature,
+        stylesheets: &[Stylesheet],
+        ctx: &MediaContext,
+    ) -> ComputedStyle {
+        self.resolve_with_ancestors(element, &[], stylesheets, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CssParser, LengthValue, StandardCssParser};
+    use browser_core::{NodeKind, ResourceLimits, Url};
+    use std::collections::BTreeMap;
+
+    struct MockNode {
+        kind: NodeKind,
+        parent: Option<NodeId>,
+        children: Vec<NodeId>,
+        tag: String,
+        id: Option<String>,
+        classes: Vec<String>,
+        attributes: BTreeMap<String, String>,
+        inline_style_text: String,
+        text: String,
+    }
+
+    struct MockDom {
+        root: NodeId,
+        nodes: BTreeMap<NodeId, MockNode>,
+    }
+
+    impl MockDom {
+        fn signature(&self, id: NodeId) -> Option<ElementSignature> {
+            let node = self.nodes.get(&id)?;
+            if node.kind != NodeKind::Element {
+                return None;
+            }
+            let inline_declarations = match self.nodes.get(&id) {
+                Some(found) if !found.inline_style_text.is_empty() => StandardCssParser::new()
+                    .parse_declarations(&found.inline_style_text)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            Some(ElementSignature {
+                tag: node.tag.clone(),
+                id: node.id.clone(),
+                classes: node.classes.clone(),
+                attributes: node.attributes.clone(),
+                inline_declarations,
+            })
+        }
+    }
+
+    impl DomTree for MockDom {
+        fn root_id(&self) -> NodeId {
+            self.root
+        }
+
+        fn node_kind(&self, node: NodeId) -> Option<NodeKind> {
+            self.nodes.get(&node).map(|found| found.kind)
+        }
+
+        fn parent_id(&self, node: NodeId) -> Option<NodeId> {
+            self.nodes.get(&node).and_then(|found| found.parent)
+        }
+
+        fn child_ids(&self, node: NodeId) -> Vec<NodeId> {
+            match self.nodes.get(&node) {
+                Some(found) => found.children.clone(),
+                None => Vec::new(),
+            }
+        }
+
+        fn text_content(&self, node: NodeId) -> Option<String> {
+            self.nodes.get(&node).map(|found| found.text.clone())
+        }
+
+        fn document_url(&self) -> Option<Url> {
+            None
+        }
+    }
+
+    fn nid(value: u64) -> NodeId {
+        NodeId::new(value)
+    }
+
+    fn element_node(
+        dom: &mut BTreeMap<NodeId, MockNode>,
+        id: u64,
+        parent: Option<u64>,
+        tag: &str,
+        elem_id: Option<&str>,
+        classes: &[&str],
+        inline_style: &str,
+    ) {
+        let node_id = nid(id);
+        if let Some(parent_id) = parent {
+            let parent_node = nid(parent_id);
+            if let Some(found) = dom.get_mut(&parent_node) {
+                found.children.push(node_id);
+            }
+        }
+        let mut attributes = BTreeMap::new();
+        if !inline_style.is_empty() {
+            attributes.insert("style".to_owned(), inline_style.to_owned());
+        }
+        dom.insert(
+            node_id,
+            MockNode {
+                kind: NodeKind::Element,
+                parent: parent.map(nid),
+                children: Vec::new(),
+                tag: tag.to_owned(),
+                id: elem_id.map(str::to_owned),
+                classes: classes.iter().map(|c| (*c).to_owned()).collect(),
+                attributes,
+                inline_style_text: inline_style.to_owned(),
+                text: String::new(),
+            },
+        );
+    }
+
+    /// html(1) > body(2) > div#main.wrap(3) > p.intro(4, inline) + span(5 in div)
+    fn sample_dom() -> MockDom {
+        let mut nodes: BTreeMap<NodeId, MockNode> = BTreeMap::new();
+        nodes.insert(
+            nid(0),
+            MockNode {
+                kind: NodeKind::Document,
+                parent: None,
+                children: Vec::new(),
+                tag: String::new(),
+                id: None,
+                classes: Vec::new(),
+                attributes: BTreeMap::new(),
+                inline_style_text: String::new(),
+                text: String::new(),
+            },
+        );
+        element_node(&mut nodes, 1, Some(0), "html", None, &[], "");
+        element_node(&mut nodes, 2, Some(1), "body", None, &[], "");
+        element_node(&mut nodes, 3, Some(2), "div", Some("main"), &["wrap"], "");
+        element_node(
+            &mut nodes,
+            4,
+            Some(3),
+            "p",
+            None,
+            &["intro"],
+            "color: rgb(1, 2, 3)",
+        );
+        element_node(&mut nodes, 5, Some(3), "span", None, &[], "");
+        MockDom {
+            root: nid(0),
+            nodes,
+        }
+    }
+
+    fn parse(css: &str) -> Stylesheet {
+        StandardCssParser::new()
+            .parse(css, &ResourceLimits::default())
+            .unwrap_or_default()
+    }
+
+    fn resolve_sample(css: &str, ctx: &MediaContext) -> (MockDom, StyleMap) {
+        let dom = sample_dom();
+        let sheets = vec![parse(css)];
+        let resolver = CascadeResolver::new();
+        let map = resolver.resolve_tree(&dom, &|id: NodeId| dom.signature(id), &sheets, ctx);
+        (dom, map)
+    }
+
+    fn color_of(map: &StyleMap, id: u64) -> Option<Color> {
+        map.get(&nid(id)).map(|style| style.color)
+    }
+
+    #[test]
+    fn specificity_beats_class_and_tag() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        // Remove p's inline style so author rules decide the color.
+        let mut dom = sample_dom();
+        if let Some(node) = dom.nodes.get_mut(&nid(4)) {
+            node.inline_style_text = String::new();
+            node.attributes.remove("style");
+        }
+        let sheets = vec![parse(
+            "p { color: red } .intro { color: green } #main p { color: blue }",
+        )];
+        let resolver = CascadeResolver::new();
+        let map = resolver.resolve_tree(&dom, &|id: NodeId| dom.signature(id), &sheets, &ctx);
+        assert_eq!(color_of(&map, 4), Some(Color::from_rgba(0, 0, 255, 255)));
+    }
+
+    #[test]
+    fn source_order_tie_later_wins() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let mut dom = sample_dom();
+        if let Some(node) = dom.nodes.get_mut(&nid(4)) {
+            node.inline_style_text = String::new();
+            node.attributes.remove("style");
+        }
+        let sheets = vec![parse(".intro { color: red } .intro { color: blue }")];
+        let resolver = CascadeResolver::new();
+        let map = resolver.resolve_tree(&dom, &|id: NodeId| dom.signature(id), &sheets, &ctx);
+        assert_eq!(color_of(&map, 4), Some(Color::from_rgba(0, 0, 255, 255)));
+    }
+
+    #[test]
+    fn author_important_beats_inline_normal() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let (_dom, map) = resolve_sample(".intro { color: purple !important }", &ctx);
+        assert_eq!(color_of(&map, 4), Some(Color::from_rgba(128, 0, 128, 255)));
+    }
+
+    #[test]
+    fn inline_normal_beats_author_id_rule() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let dom = sample_dom();
+        // Inline rank (1) beats author normal rank (0), even for #id rules.
+        let sheets = vec![parse("#main p { color: blue }")];
+        let resolver = CascadeResolver::new();
+        let map = resolver.resolve_tree(&dom, &|id: NodeId| dom.signature(id), &sheets, &ctx);
+        assert_eq!(color_of(&map, 4), Some(Color::from_rgba(1, 2, 3, 255)));
+    }
+
+    #[test]
+    fn inheritance_flows_to_span_but_not_display() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let (_dom, map) = resolve_sample(
+            "#main { color: orange; font-size: 20px; text-align: center }",
+            &ctx,
+        );
+        let span = map.get(&nid(5));
+        assert_eq!(
+            span.map(|style| style.color),
+            Some(Color::from_rgba(255, 165, 0, 255))
+        );
+        assert_eq!(
+            span.map(|style| style.font_size),
+            Some(LengthValue::Px(20.0))
+        );
+        assert_eq!(span.map(|style| style.text_align), Some(TextAlign::Center));
+        assert_eq!(span.map(|style| style.display), Some(Display::Inline));
+        // div itself is block via UA defaults.
+        assert_eq!(
+            map.get(&nid(3)).map(|style| style.display),
+            Some(Display::Block)
+        );
+    }
+
+    #[test]
+    fn media_conditions_gate_rules() {
+        let css = "@media (min-width: 700px) { #main { color: red } } \
+                   @media (prefers-color-scheme: dark) { #main { background-color: blue } }";
+        let wide_dark = MediaContext {
+            prefers_dark: true,
+            ..MediaContext::new(800.0, 600.0)
+        };
+        let (_dom, map) = resolve_sample(css, &wide_dark);
+        assert_eq!(color_of(&map, 3), Some(Color::from_rgba(255, 0, 0, 255)));
+        assert_eq!(
+            map.get(&nid(3)).map(|style| style.background_color),
+            Some(Color::from_rgba(0, 0, 255, 255))
+        );
+
+        let narrow_light = MediaContext::new(500.0, 600.0);
+        let (_dom2, map2) = resolve_sample(css, &narrow_light);
+        assert_eq!(color_of(&map2, 3), Some(Color::BLACK));
+        assert_eq!(
+            map2.get(&nid(3)).map(|style| style.background_color),
+            Some(Color::TRANSPARENT)
+        );
+    }
+
+    #[test]
+    fn malformed_css_yields_ua_defaults() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let (_dom, map) = resolve_sample("}{{{ color: ; bogus; p { color: red", &ctx);
+        assert_eq!(
+            map.get(&nid(3)).map(|style| style.display),
+            Some(Display::Block)
+        );
+        assert_eq!(
+            map.get(&nid(1)).map(|style| style.display),
+            Some(Display::Block)
+        );
+        assert_eq!(
+            map.get(&nid(2)).map(|style| style.margin),
+            Some([LengthValue::Px(8.0); 4])
+        );
+    }
+
+    #[test]
+    fn margin_shorthand_expands() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let (_dom, map) = resolve_sample("p { margin: 1px 2px }", &ctx);
+        assert_eq!(
+            map.get(&nid(4)).map(|style| style.margin),
+            Some([
+                LengthValue::Px(1.0),
+                LengthValue::Px(2.0),
+                LengthValue::Px(1.0),
+                LengthValue::Px(2.0)
+            ])
+        );
+    }
+}

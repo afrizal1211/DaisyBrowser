@@ -119,6 +119,8 @@ name = "browser"
 version = "0.1.0"
 dependencies = [
  "browser-core",
+ "browser-css",
+ "browser-dom",
  "browser-paint",
  "browser-ui",
 ]

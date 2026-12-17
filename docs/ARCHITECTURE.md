@@ -47,13 +47,13 @@ feature.
 | `browser-core` | none (`thiserror`, `url`; optional `tokio` under `async-rt`) | Shared types, limits, error enum, `DomTree` trait. |
 | `browser-net` | `browser-core` (`async-rt`), `reqwest` (rustls, stream), `http`, `image` (png/jpeg/webp/gif), `futures-util`, `tracing`, `bytes` | `BoxFuture`, `NetError`, `validate_http_url`, `RawHttpResponse`, `CacheEntry`, `HttpTransport`, `CookieJar`, `ResponseCache`, `ImageDecoder`, `NetClient`; Fase 1: `ReqwestTransport`, `TabbedNetClient`, `TabCookieJars`, `ByteLruCache`, `ImageCrateDecoder`, manual redirect loop; test doubles under `cfg(test)` / feature `test-support`. |
 | `browser-storage` | `browser-core` (default features off), `serde` (derive), `serde_json` | Schema envelope v1, sanitized DTOs, `StorageBackend`, `InMemoryStorage`; Fase 1: `JsonStore` (typed JSON + retention) and `FsStorageBackend` (atomic disk writes). |
-| `browser-dom` | `browser-core` | `DomError`, arena-backed `Document` implementing `DomTree`, `HtmlParser` trait. |
-| `browser-css` | `browser-core` only | `CssError`, `Specificity`, typed property enums, `ComputedStyle`, `StyleMap`, `CssParser` and `StyleResolver` traits. Must not depend on `browser-dom`. |
+| `browser-dom` | `browser-core` | `DomError`, arena-backed `Document` implementing `DomTree`; Fase 2: `Html5Parser` (custom tolerant tokenizer/tree-builder) + internal `builder` helpers. |
+| `browser-css` | `browser-core` only | `CssError`, `Specificity`, typed property enums, `ComputedStyle`, `StyleMap`; Fase 2: `StandardCssParser`, selector/media/value modules, `CascadeResolver` (cascade + inheritance over `&dyn DomTree` via signature callback). Must not depend on `browser-dom`. |
 | `browser-layout` | `browser-core`, `browser-css`, `browser-paint` (default features off) | `LayoutInput`, `LayoutBox`, `LayoutTree`, `LayoutFrame`, `LayoutEngine` trait over `&dyn DomTree`. |
 | `browser-paint` | `browser-core`, `thiserror` | `DisplayList`, `DisplayCommand`, `FrameStatus`, `PaintError`; `cpu` and `gpu` modules behind features. No `winit` dependency. |
 | `browser-js` | (stub) | `ScriptEngine` trait, `JsValue`, `JsError`, `NullScriptEngine`. |
 | `browser-ui` | `browser-core`, `browser-paint` (default features off) | `UiError`, `ChromeTheme`, `ChromeLayout`, `UiState`, `UiAction`, transport/presenter/clock traits. No `wgpu`, no `browser-layout` dependency. |
-| `browser` (app bin) | `browser-core`, `browser-paint`, `browser-ui` | Application entry point. |
+| `browser` (app bin) | `browser-core`, `browser-paint`, `browser-ui` (dev-only: `browser-dom`, `browser-css` for integration tests) | Application entry point. |
 
 Forbidden edges, enforced by the manifests:
 
@@ -66,10 +66,11 @@ Forbidden edges, enforced by the manifests:
 - `browser-paint` must not depend on `winit`. Windowing lives in the app
   crate; paint receives surfaces and frames as plain values.
 
-`browser-layout` is the only crate that joins DOM, CSS, and paint concepts:
-it reads a `&dyn DomTree` plus a `StyleMap<NodeId, ComputedStyle>`, and emits
-a `DisplayList` from `browser-paint`. This keeps the join in exactly one
-place.
+`browser-layout` is the only library crate that joins DOM, CSS, and paint
+concepts: it reads a `&dyn DomTree` plus a `StyleMap<NodeId, ComputedStyle>`,
+and emits a `DisplayList` from `browser-paint`. (The app crate's dev-test
+bridges `Document` + `CascadeResolver` for integration testing only; that
+edge exists solely under `[dev-dependencies]`.)
 
 Locked versions include `wgpu 31.0.1`, `tiny-skia 0.12.0`, `tokio 1.54.2`,
 `url 2.5.9`, `thiserror 2.0.21`, `serde 1.0.230`, `bytemuck 1.25.2`, and
@@ -169,10 +170,8 @@ shrinking); a `QuadInstance` vertex record is 48 bytes.
 ## Resource limits
 
 `browser-core` defines `ResourceLimits` with these defaults. Limits are
-contract caps, not hints: each row names its enforcing crate. Where the
-Phase 0 tree has no implementation yet (CSS parser, real transport and
-its redirect loop/streaming reads), the cap is a trait/contract
-obligation whose enforcer lands with that implementation in Phase 1.
+contract caps, not hints: each row names its enforcing crate. All rows
+have concrete enforcers as of Fase 2.
 
 | Limit | Default | Enforced by |
 | --- | --- | --- |
@@ -180,11 +179,11 @@ obligation whose enforcer lands with that implementation in Phase 1.
 | Redirects | 8 | `browser-net` manual loop in `client.rs` (`fetch_with_redirects`, `TabbedNetClient`); reqwest auto-redirect is off. |
 | Fetch timeout | 15 s | `browser-net` per-hop deadline (reqwest timeout + tokio wrapper per hop; a full redirect chain can take up to (redirects+1) x timeout). |
 | Decoded image pixels | 64,000,000 | `browser-core` `DecodedImage::validate` before any image is handed to layout/paint. |
-| DOM nodes | 100,000 | `browser-dom` `Document::append_child`. |
-| DOM depth | 256 | `browser-dom` `Document::append_child`. |
-| CSS stylesheet size | 4 MiB | `browser-css` parser contract (input size cap). |
-| CSS rules | 50,000 | `browser-css` parser contract (rule count cap). |
-| CSS nesting depth | 64 | `browser-css` parser contract (nesting depth cap). |
+| DOM nodes | 100,000 | `browser-dom` `Document::append_child`; `Html5Parser::parse` aborts with `DomError` when exceeded. |
+| DOM depth | 256 | `browser-dom` `Document::append_child`; `Html5Parser::parse` aborts with `DomError` when exceeded. |
+| CSS stylesheet size | 4 MiB | `browser-css` `StandardCssParser` byte-length gate before parsing; nested-selector `&` expansion and total combined-selector length are also bounded by this cap, and cloned declaration bytes by 16x this cap. |
+| CSS rules | 50,000 | `browser-css` `StandardCssParser` rule-count cap (empty-declaration rules are not emitted). |
+| CSS nesting depth | 64 | `browser-css` `StandardCssParser` (`@media` nesting, nested rulesets, nested `@media` in rule bodies). |
 
 Exceeding a limit fails with the owning crate's error type (`NetError`,
 `CoreError`, `DomError`, or `CssError`) rather than allocating past the cap.
@@ -243,14 +242,21 @@ and ephemeral profiles.
 
 Phase 0 is contracts and stubs, not a working browser:
 
-- Parsers and layout engines are not implemented yet. `browser-dom`
-  provides the arena and tree operations (`append_child` with node and
-  depth limits, `iter_children`, `style_blocks`, `stylesheet_links`);
-  `browser-css` provides typed value enums, `ComputedStyle`, `Specificity`,
-  and the `CssParser`/`StyleResolver` traits; `browser-layout` provides
-  `LayoutTree` queries (`paint_order`, `hit_test`, `dump_text`) over the
-  trait surface. Concrete HTML/CSS parsing and box layout arrive in later
-  phases.
+- HTML/CSS parsing landed in Fase 2; layout has not. `browser-dom`'s
+  `Html5Parser` is a custom tolerant tokenizer/tree-builder (void
+  elements, optional-close subset, raw-text/RCDATA handling, entity
+  decoding, misnesting recovery by stack truncation — not the full
+  HTML5 adoption-agency algorithm). `browser-css`'s `StandardCssParser`
+  handles selector lists, nested rulesets with Cartesian selector
+  combination, `@media`, and tolerant declaration recovery;
+  `CascadeResolver` applies UA defaults, cascade ranks
+  (author < inline < author `!important` < inline `!important`), and
+  inheritance of color/font-size/font-weight/text-align over a
+  `&dyn DomTree` walk (element signatures supplied by a caller callback,
+  since frozen `DomTree` exposes no attribute access). Selector matching
+  uses a polynomial DP (no exponential backtracking); pseudo-classes
+  never match in Fase 2. `browser-layout` still provides only
+  `LayoutTree` queries over the trait surface.
 - The GPU backend is a partial implementation: `TextRun`, `Image`, and clip
   (`PushClip`/`PopClip`) commands are no-ops on GPU in Phase 0. Rounded
   rectangles are the only command actually drawn by the GPU path. The CPU
@@ -263,8 +269,8 @@ Phase 0 is contracts and stubs, not a working browser:
   real engine is planned for Phase 5.
 - The fuzz crate is a set of plain stdin-driven binaries that exercise
   limit arithmetic only. See `fuzz/README.md`.
-- Fixtures in `fixtures/` are smoke-test seeds; no parser consumes them yet.
-  See `fixtures/README.md`.
+- Fixtures in `fixtures/` are smoke-test seeds consumed by the Fase 1/2
+  parser, resolver, and app integration tests. See `fixtures/README.md`.
 - Fase 1 implemented core/net/storage in depth: `browser-core` gained
   atomic `TabId`/`ResourceId` generators and a bounded-channel helper
   (`async_rt`, feature `async-rt`); `browser-net` gained the reqwest

@@ -1,8 +1,8 @@
 //! DOM arena and HTML parsing contracts.
 //!
 //! [`Document`] is an arena-addressed tree implementing
-//! [`browser_core::DomTree`]. A real HTML parser arrives in a later
-//! phase; [`HtmlParser`] is the frozen contract it will implement.
+//! [`browser_core::DomTree`]. [`Html5Parser`] (in [`parser`]) implements
+//! the frozen [`HtmlParser`] contract with a tolerant custom parser.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +10,13 @@ use std::collections::BTreeMap;
 
 use browser_core::{DomTree, NodeId, NodeKind, ResourceLimits, Url};
 use thiserror::Error;
+
+/// Internal arena construction helpers.
+pub(crate) mod builder;
+/// Tolerant HTML parser producing [`Document`] trees.
+pub mod parser;
+
+pub use parser::Html5Parser;
 
 /// Errors reported by DOM construction and parsing.
 #[derive(Debug, Error)]

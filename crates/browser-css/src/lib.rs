@@ -12,6 +12,20 @@ use std::str::FromStr;
 use browser_core::{Color, EdgeSizes, NodeId, ResourceLimits, Url};
 use thiserror::Error;
 
+/// `@media` prelude parsing.
+pub mod media;
+/// Stylesheet parser (`CssParser` implementation).
+pub mod parser;
+/// Cascade / inheritance style resolution.
+pub mod resolver;
+/// Selector parsing, specificity and matching.
+pub mod selector;
+/// Value parsers (colors, shorthand expansion, opacity).
+pub mod value;
+
+pub use parser::StandardCssParser;
+pub use resolver::CascadeResolver;
+
 /// Errors reported by CSS parsing and value conversion.
 #[derive(Debug, Error)]
 pub enum CssError {
@@ -74,6 +88,9 @@ pub enum MediaCondition {
     MaxWidth(f32),
     /// All sub-conditions must hold.
     And(Vec<MediaCondition>),
+    /// `prefers-color-scheme`: `true` requires the dark scheme,
+    /// `false` requires the light scheme.
+    PrefersDark(bool),
 }
 
 impl MediaCondition {
@@ -85,6 +102,7 @@ impl MediaCondition {
             Self::MinWidth(min) => ctx.viewport_width >= *min,
             Self::MaxWidth(max) => ctx.viewport_width <= *max,
             Self::And(conditions) => conditions.iter().all(|c| c.matches(ctx)),
+            Self::PrefersDark(dark) => ctx.prefers_dark == *dark,
         }
     }
 }

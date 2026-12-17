@@ -1,0 +1,46 @@
+/* Specificity, source-order, and !important teaching file, paired with
+   flexbox_card.html (loads after media_query.css). Each rule below states
+   the expected winner. Only contract properties (color, box-sizing) used. */
+
+/* (a) Element-plus-class baseline. Baseline color for .card: #111. */
+.card {
+  color: #111;
+}
+
+/* (b) Same specificity as (a), later in source order: source order wins,
+   so this would beat (a) for .card color if nothing else applied: #222. */
+.card {
+  color: #222;
+}
+
+/* (c) Descendant selector main .card has higher specificity (one element
+   plus one class) than plain .card, so it beats (b) regardless of order:
+   expected winning .card color is #333. (The deck has no id, so the
+   descendant form replaces an #deck selector.) */
+main .card {
+  color: #333;
+}
+
+/* (d) Descendant selector for badges inside cards. Expected badge color
+   before rule (e) applies: #555. */
+.card .card-badge {
+  color: #555;
+}
+
+/* (e) Author !important beats the MORE SPECIFIC normal rule in (d) and
+   also beats a normal inline style. The middle card badge in
+   flexbox_card.html has inline style="color: #ff0000"; inline normal
+   loses to author !important, so that badge is also expected to resolve
+   to #00f. !important beats inline normal; it does not apply here to
+   any inline !important (none exists in the fixture). */
+.card-badge {
+  color: #00f !important;
+}
+
+/* (f) Universal selector has specificity 0, so it loses to any class or
+   element rule even though it appears LAST. Expected effect: it only
+   sets box-sizing where no higher-specificity rule sets it; it must not
+   override the color winners above (it declares no color). */
+* {
+  box-sizing: border-box;
+}

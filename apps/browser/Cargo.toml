@@ -14,3 +14,7 @@ backend-gpu = ["browser-paint/backend-gpu", "browser-ui/backend-gpu"]
 browser-core = { path = "../../crates/browser-core" }
 browser-paint = { path = "../../crates/browser-paint", default-features = false }
 browser-ui = { path = "../../crates/browser-ui", default-features = false }
+
+[dev-dependencies]
+browser-css = { path = "../../crates/browser-css" }
+browser-dom = { path = "../../crates/browser-dom" }

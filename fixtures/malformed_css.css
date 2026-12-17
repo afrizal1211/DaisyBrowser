@@ -1,0 +1,39 @@
+/* Intentionally broken CSS for parser recovery tests. Do not fix.
+   Malformations, in order of appearance:
+   (1) Invalid declarations inside the otherwise valid .recovery rule:
+       missing colon ("color red;"), empty value ("opacity:;"),
+       unknown property ("widtth: 10px"), invalid value
+       ("color: notacolor;"). The valid margin and padding declarations
+       in the same rule must survive.
+   (2) A stray closing brace ("}") between rules.
+   (3) Unclosed declaration block at EOF: the final .tail rule is
+       truncated mid-declaration ("font-weight:" with no value/value end).
+   (4) Unterminated comment as the final bytes of the file, after .tail.
+   Test contract for a Fase 2 test: parsing must never panic. Either a
+   tolerant Ok result or a typed CssError is acceptable. If the result
+   is Ok, .recovery margin/padding must survive and the .survivor rule
+   after the stray brace must be present. If Err, assert the error is a
+   typed CssError (not a panic) and carries a location if available. */
+
+/* Valid rule carrying the broken declarations in (1) between valid ones. */
+.recovery {
+  color: #123456;
+  margin: 4px;
+  color red;
+  opacity:;
+  widtth: 10px;
+  color: notacolor;
+  padding: 2px;
+}
+
+/* (2) Stray closing brace between rules. */
+}
+
+.survivor {
+  display: block;
+  font-weight: bold;
+}
+
+/* (3) Truncated final rule: unclosed block, declaration cut off at EOF. */
+.tail { color: red; font-weight:
+/* (4) Unterminated comment: this comment never ends
