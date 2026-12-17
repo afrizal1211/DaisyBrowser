@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use browser_core::async_rt::{bounded_channel, BoundedReceiver, BoundedSender};
@@ -63,6 +64,7 @@ struct LoadedPage {
     surface: PageSurfaceData,
     layout_tree: browser_layout::LayoutTree,
     viewport: Size,
+    js_dirty: bool,
 }
 
 fn document_title_text(doc: &browser_dom::Document) -> String {
@@ -98,6 +100,7 @@ struct AppJsHost {
     doc: Arc<Mutex<browser_dom::Document>>,
     origin: Url,
     pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
+    mutated: Arc<AtomicBool>,
 }
 
 impl AppJsHost {
@@ -175,39 +178,69 @@ impl JsHost for AppJsHost {
     }
 
     fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {
-        self.lock_doc()?
+        let result = self
+            .lock_doc()?
             .create_element(tag)
-            .map_err(|err| JsError::Host(err.to_string()))
+            .map_err(|err| JsError::Host(err.to_string()));
+        if result.is_ok() {
+            self.mutated.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn set_text(&mut self, node: NodeId, text: &str) -> Result<(), JsError> {
-        self.lock_doc()?
+        let result = self
+            .lock_doc()?
             .set_text(node, text)
-            .map_err(|err| JsError::Host(err.to_string()))
+            .map_err(|err| JsError::Host(err.to_string()));
+        if result.is_ok() {
+            self.mutated.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> Result<(), JsError> {
-        self.lock_doc()?
+        let result = self
+            .lock_doc()?
             .set_attribute(node, name, value)
-            .map_err(|err| JsError::Host(err.to_string()))
+            .map_err(|err| JsError::Host(err.to_string()));
+        if result.is_ok() {
+            self.mutated.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn remove_attribute(&mut self, node: NodeId, name: &str) -> Result<(), JsError> {
-        self.lock_doc()?
+        let result = self
+            .lock_doc()?
             .remove_attribute(node, name)
-            .map_err(|err| JsError::Host(err.to_string()))
+            .map_err(|err| JsError::Host(err.to_string()));
+        if result.is_ok() {
+            self.mutated.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), JsError> {
-        self.lock_doc()?
+        let result = self
+            .lock_doc()?
             .append_existing_child(parent, child)
-            .map_err(|err| JsError::Host(err.to_string()))
+            .map_err(|err| JsError::Host(err.to_string()));
+        if result.is_ok() {
+            self.mutated.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), JsError> {
-        self.lock_doc()?
+        let result = self
+            .lock_doc()?
             .remove_child(parent, child)
-            .map_err(|err| JsError::Host(err.to_string()))
+            .map_err(|err| JsError::Host(err.to_string()));
+        if result.is_ok() {
+            self.mutated.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn console(&mut self, level: browser_js::ConsoleLevel, message: &str) -> Result<(), JsError> {
@@ -503,6 +536,7 @@ impl Worker {
             }
         };
         let pending: Arc<Mutex<VecDeque<JsFetchResult>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let mutated = Arc::new(AtomicBool::new(false));
         let mut ran_any = false;
         for (source, script_origin) in &scripts {
             ran_any = true;
@@ -514,6 +548,7 @@ impl Worker {
                 doc: Arc::clone(doc_arc),
                 origin: script_origin.clone(),
                 pending: Arc::clone(&pending),
+                mutated: Arc::clone(&mutated),
             };
             if let Err(err) = engine.eval_script(source, base, Box::new(host)) {
                 eprintln!("script error: {err}");
@@ -529,6 +564,7 @@ impl Worker {
                 doc: Arc::clone(doc_arc),
                 origin: base.clone(),
                 pending: Arc::clone(&pending),
+                mutated: Arc::clone(&mutated),
             };
             if let Err(err) = engine.tick_timers(now_ms_pub(), Box::new(host)) {
                 eprintln!("script timer error: {err}");
@@ -680,6 +716,7 @@ impl Worker {
             surface,
             layout_tree: frame.tree,
             viewport,
+            js_dirty: false,
         };
         let _ = self.frame_tx.blocking_send(loaded);
         self.send_event(NavEvent::Finished {
@@ -991,6 +1028,7 @@ impl AppDelegate {
             };
             page.layout_tree = frame.tree;
             page.viewport = viewport;
+            page.js_dirty = false;
         }
         drop(doc_guard);
         self.pages.insert(tab, page);
@@ -999,7 +1037,8 @@ impl AppDelegate {
     fn ensure_layout(&mut self, viewport: Size) {
         let needs = match self.current_page() {
             Some(page) => {
-                page.viewport != viewport
+                page.js_dirty
+                    || page.viewport != viewport
                     || (page.surface.scroll.offset_y - self.scroller.offset()).abs() > 0.001
             }
             None => false,
@@ -1093,6 +1132,7 @@ impl WindowDelegate for AppDelegate {
         // Run script click listeners first (they may mutate the DOM),
         // then resolve the anchor href against the current document.
         if let Some(engine_arc) = engine_arc {
+            let mutated = Arc::new(AtomicBool::new(false));
             let host = AppJsHost {
                 client: Arc::clone(&self.js_client),
                 tab,
@@ -1101,10 +1141,18 @@ impl WindowDelegate for AppDelegate {
                 doc: Arc::clone(&doc_arc),
                 origin: base_url.clone(),
                 pending: Arc::new(Mutex::new(VecDeque::new())),
+                mutated: Arc::clone(&mutated),
             };
             if let Ok(mut engine) = engine_arc.lock() {
-                if let Err(err) = engine.dispatch_event(node, "click", Box::new(host)) {
-                    eprintln!("browser: script click dispatch error: {err}");
+                match engine.dispatch_event(node, "click", Box::new(host)) {
+                    Ok(()) => {
+                        if mutated.load(Ordering::Relaxed) {
+                            if let Some(page) = self.pages.get_mut(&tab) {
+                                page.js_dirty = true;
+                            }
+                        }
+                    }
+                    Err(err) => eprintln!("browser: script click dispatch error: {err}"),
                 }
             }
         }
@@ -1202,6 +1250,7 @@ impl WindowDelegate for AppDelegate {
             })
         });
         if let Some((engine_arc, doc_arc, token, base_url, tab)) = js_work {
+            let mutated = Arc::new(AtomicBool::new(false));
             let host = AppJsHost {
                 client: Arc::clone(&self.js_client),
                 tab,
@@ -1210,10 +1259,18 @@ impl WindowDelegate for AppDelegate {
                 doc: doc_arc,
                 origin: base_url,
                 pending: Arc::new(Mutex::new(VecDeque::new())),
+                mutated: Arc::clone(&mutated),
             };
             if let Ok(mut engine) = engine_arc.lock() {
-                if let Err(err) = engine.tick_timers(now_ms_pub(), Box::new(host)) {
-                    eprintln!("browser: js tick error: {err}");
+                match engine.tick_timers(now_ms_pub(), Box::new(host)) {
+                    Ok(()) => {
+                        if mutated.load(Ordering::Relaxed) {
+                            if let Some(page) = self.pages.get_mut(&tab) {
+                                page.js_dirty = true;
+                            }
+                        }
+                    }
+                    Err(err) => eprintln!("browser: js tick error: {err}"),
                 }
             }
         }
