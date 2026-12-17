@@ -49,7 +49,7 @@ feature.
 | `browser-storage` | `browser-core` (default features off), `serde` (derive), `serde_json` | Schema envelope v1, sanitized DTOs, `StorageBackend`, `InMemoryStorage`; Fase 1: `JsonStore` (typed JSON + retention) and `FsStorageBackend` (atomic disk writes). |
 | `browser-dom` | `browser-core` | `DomError`, arena-backed `Document` implementing `DomTree`; Fase 2: `Html5Parser` (custom tolerant tokenizer/tree-builder) + internal `builder` helpers. |
 | `browser-css` | `browser-core` only | `CssError`, `Specificity`, typed property enums, `ComputedStyle`, `StyleMap`; Fase 2: `StandardCssParser`, selector/media/value modules, `CascadeResolver` (cascade + inheritance over `&dyn DomTree` via signature callback). Must not depend on `browser-dom`. |
-| `browser-layout` | `browser-core`, `browser-css`, `browser-paint` (default features off) | `LayoutInput`, `LayoutBox`, `LayoutTree`, `LayoutFrame`, `LayoutEngine` trait over `&dyn DomTree`. |
+| `browser-layout` | `browser-core`, `browser-css`, `browser-paint` (default features off), `taffy` 0.17 (std/taffy_tree/flexbox/block_layout), `cosmic-text` 0.19 (std/monospace_fallback, no C fontconfig) | `LayoutInput`, `LayoutBox`, `LayoutTree`, `LayoutFrame`, `LayoutEngine` trait over `&dyn DomTree`; Fase 3: `TaffyLayoutEngine` (taffy backend + cosmic-text shaping, deterministic fallback) emitting a back-to-front `DisplayList`. No taffy/cosmic types in the public API. |
 | `browser-paint` | `browser-core`, `thiserror` | `DisplayList`, `DisplayCommand`, `FrameStatus`, `PaintError`; `cpu` and `gpu` modules behind features. No `winit` dependency. |
 | `browser-js` | (stub) | `ScriptEngine` trait, `JsValue`, `JsError`, `NullScriptEngine`. |
 | `browser-ui` | `browser-core`, `browser-paint` (default features off) | `UiError`, `ChromeTheme`, `ChromeLayout`, `UiState`, `UiAction`, transport/presenter/clock traits. No `wgpu`, no `browser-layout` dependency. |
@@ -73,8 +73,8 @@ bridges `Document` + `CascadeResolver` for integration testing only; that
 edge exists solely under `[dev-dependencies]`.)
 
 Locked versions include `wgpu 31.0.1`, `tiny-skia 0.12.0`, `tokio 1.54.2`,
-`url 2.5.9`, `thiserror 2.0.21`, `serde 1.0.230`, `bytemuck 1.25.2`, and
-`raw-window-handle 0.6.2`.
+`url 2.5.9`, `thiserror 2.0.21`, `serde 1.0.230`, `bytemuck 1.25.2`,
+`raw-window-handle 0.6.2`, `taffy 0.17.0`, and `cosmic-text 0.19.0`.
 
 ## DisplayList contract
 
@@ -281,6 +281,22 @@ Phase 0 is contracts and stubs, not a working browser:
   `browser-storage` gained `JsonStore` (sanitize on save AND load,
   retention on save) and `FsStorageBackend` (atomic temp-file +
   `sync_all` + rename writes, `max_file_bytes` check before parse).
+- Fase 3 implemented the layout engine: `TaffyLayoutEngine` maps
+  `ComputedStyle` (incl. Fase 3 additive border/gap/flex-grow/shrink/
+  min-max/overflow fields) onto taffy block/flex layout, measures text
+  leaves through `cosmic-text` (deterministic 0.5em fallback estimator
+  when no system fonts exist), and emits a deterministic back-to-front
+  `DisplayList` (background, border strips, clip pairs for
+  `overflow:hidden`, image runs via a caller callback, text runs).
+  Boxes are document coordinates; the display list is scroll-shifted
+  into viewport coordinates (no viewport culling yet). Known
+  approximations: inline/inline-block participate as block boxes,
+  `rem` uses a fixed 16px root, percent padding/border in
+  `content_rect` resolves against the node's own width, and `<img>`
+  resource identity comes from an app-supplied callback because the
+  frozen `DomTree` trait exposes no attributes. The app's
+  `--headless-dump` pipeline (local path/`file://` -> DOM -> CSS ->
+  layout) prints the tree dump and display-list summary.
   Still open: cookie `Domain` verification against the request host,
   cache `Vary`/`Authorization` separation, directory fsync after
   rename, and a private/loopback-address policy decision.

@@ -237,6 +237,68 @@ impl CascadeResolver {
                     style.opacity = parsed;
                 }
             }
+            "border-width" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.border_width = parsed;
+                }
+            }
+            "border-color" => {
+                if let Ok(parsed) = crate::value::parse_color(value) {
+                    style.border_color = parsed;
+                }
+            }
+            "border" => {
+                if let Ok(parsed) = crate::value::parse_border(value) {
+                    if parsed.style == "none" || parsed.style == "hidden" {
+                        style.border_width = LengthValue::ZERO;
+                    } else {
+                        style.border_width = parsed.width;
+                    }
+                    style.border_color = parsed.color;
+                }
+            }
+            "gap" | "row-gap" | "column-gap" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.gap = parsed;
+                }
+            }
+            "flex-grow" => {
+                if let Ok(parsed) = value.trim().parse::<f32>() {
+                    if parsed.is_finite() && parsed >= 0.0 {
+                        style.flex_grow = parsed;
+                    }
+                }
+            }
+            "flex-shrink" => {
+                if let Ok(parsed) = value.trim().parse::<f32>() {
+                    if parsed.is_finite() && parsed >= 0.0 {
+                        style.flex_shrink = parsed;
+                    }
+                }
+            }
+            "min-width" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.min_width = parsed;
+                }
+            }
+            "max-width" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.max_width = parsed;
+                }
+            }
+            "min-height" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.min_height = parsed;
+                }
+            }
+            "max-height" => {
+                if let Ok(parsed) = LengthValue::parse_length(value) {
+                    style.max_height = parsed;
+                }
+            }
+            "overflow" | "overflow-x" | "overflow-y" => {
+                style.overflow_hidden = value.trim().eq_ignore_ascii_case("hidden");
+            }
             _ => {}
         }
     }

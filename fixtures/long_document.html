@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<!--
+Purpose: Fase 3 scroll/clipping scenario fixture. Twelve sections in
+one long page for future scroll tests (a future --scroll flag in the
+headless dump) and for DisplayList clip pairing: content inside each
+.clip box must be wrapped in PushClip/PopClip in the display list,
+while the 200px-tall .inner content overflows the 60px clip box.
+Sections 3 and 7 carry the clip variant: a div.clip (height 60,
+overflow hidden) containing div.inner (height 200) with several p
+children. All other sections are a plain h2 + p.
+Expected height: each section has height 170px content-box plus
+12px top/bottom padding and 1px top/bottom border, i.e. a 196px
+border box, plus 8px bottom margin = 204px pitch. Twelve sections
+give about 2448px of document height, deliberately over 2000px at
+an 800px viewport assumption. Widths are left auto (viewport-bound);
+heights are explicit px so the total is font-independent.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Long document fixture</title>
+<style>
+body{margin:0;padding:0}
+section{padding:12px;border:1px solid #999999;margin:0 0 8px 0;height:170px}
+.clip{height:60px;overflow:hidden;padding:4px}
+.inner{height:200px}
+h2{height:28px}
+p{height:20px;margin:0}
+</style>
+</head>
+<body>
+<section>
+<h2>Section one</h2>
+<p>Short text one.</p>
+</section>
+<section>
+<h2>Section two</h2>
+<p>Short text two.</p>
+</section>
+<section>
+<h2>Section three</h2>
+<div class="clip">
+<div class="inner">
+<p>Clipped line one.</p>
+<p>Clipped line two.</p>
+<p>Clipped line three.</p>
+<p>Clipped line four.</p>
+</div>
+</div>
+</section>
+<section>
+<h2>Section four</h2>
+<p>Short text four.</p>
+</section>
+<section>
+<h2>Section five</h2>
+<p>Short text five.</p>
+</section>
+<section>
+<h2>Section six</h2>
+<p>Short text six.</p>
+</section>
+<section>
+<h2>Section seven</h2>
+<div class="clip">
+<div class="inner">
+<p>Clipped line one.</p>
+<p>Clipped line two.</p>
+<p>Clipped line three.</p>
+<p>Clipped line four.</p>
+</div>
+</div>
+</section>
+<section>
+<h2>Section eight</h2>
+<p>Short text eight.</p>
+</section>
+<section>
+<h2>Section nine</h2>
+<p>Short text nine.</p>
+</section>
+<section>
+<h2>Section ten</h2>
+<p>Short text ten.</p>
+</section>
+<section>
+<h2>Section eleven</h2>
+<p>Short text eleven.</p>
+</section>
+<section>
+<h2>Section twelve</h2>
+<p>Short text twelve.</p>
+</section>
+</body>
+</html>

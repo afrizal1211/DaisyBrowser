@@ -1,23 +1,36 @@
-//! Browser binary entry point (Phase 0 stub).
+//! Browser binary entry point.
 //!
-//! Parses the minimal CLI surface and, in `--headless-dump` mode,
-//! prints what a later phase will render. Without the flag it prints
-//! a stub notice and exits; the windowing loop arrives in Phase 6.
+//! Parses the minimal CLI surface. In `--headless-dump` mode with a
+//! local `--url` (path or `file://` URL) it runs the Fase 3 pipeline
+//! (HTML parse -> CSS resolve -> layout) and prints the layout tree
+//! dump plus a display-list summary; no window is opened. Without
+//! the flag it prints a stub notice; the windowing loop arrives in
+//! Phase 6.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use browser_core::Url;
+use browser_core::{DomTree, NodeId, ResourceId, ResourceIdGenerator, ResourceLimits, Size, Url};
+use browser_css::{
+    CascadeResolver, CssParser, ElementSignature, MediaContext, StandardCssParser, Stylesheet,
+};
+use browser_dom::{Document, Html5Parser, HtmlParser, NodePayload};
+use browser_layout::{LayoutEngine, LayoutInput, TaffyLayoutEngine};
 use browser_paint::DisplayList;
 use browser_ui::{BackendKind, GpuPreference, UiState};
 
 const USAGE: &str = "\
-Usage: browser [--url URL] [--backend cpu|gpu] [--gpu low|high-perf] [--headless-dump]
+Usage: browser [--url URL] [--backend cpu|gpu] [--gpu low|high-perf] [--headless-dump] [--scroll PX] [--viewport WxH]
 
 Options:
-  --url URL          Initial page URL
+  --url URL          Initial page URL or local file path (headless-dump pipeline)
   --backend KIND     cpu (default, tiny-skia) or gpu (wgpu, requires backend-gpu feature)
   --gpu PREF         low (default, LowPower) or high-perf (HighPerformance); gpu backend only
-  --headless-dump    Print stub frame info and exit (CI smoke mode)
+  --headless-dump    Run local-file pipeline and print layout/display-list dump (no window)
+  --scroll PX        Vertical scroll offset in px for headless-dump (default 0)
+  --viewport WxH     Viewport size for headless-dump (default 800x600)
   --help             Show this help
 ";
 
@@ -32,6 +45,12 @@ pub struct CliOptions {
     pub gpu_preference: GpuPreference,
     /// Headless dump mode.
     pub headless_dump: bool,
+    /// Vertical scroll offset in pixels (headless dump).
+    pub scroll_y: f32,
+    /// Viewport width in pixels (headless dump).
+    pub viewport_width: f32,
+    /// Viewport height in pixels (headless dump).
+    pub viewport_height: f32,
     /// User asked for `--help`.
     pub help: bool,
 }
@@ -43,6 +62,9 @@ impl Default for CliOptions {
             backend: BackendKind::Cpu,
             gpu_preference: GpuPreference::LowPower,
             headless_dump: false,
+            scroll_y: 0.0,
+            viewport_width: 800.0,
+            viewport_height: 600.0,
             help: false,
         }
     }
@@ -64,8 +86,7 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 let value = iter
                     .next()
                     .ok_or_else(|| "--url requires a value".to_owned())?;
-                let url = Url::parse(value).map_err(|err| format!("invalid --url value: {err}"))?;
-                options.url = Some(url);
+                options.url = Some(parse_url_arg(value)?);
             }
             "--backend" => {
                 let value = iter
@@ -95,10 +116,33 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                     }
                 };
             }
+            "--scroll" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--scroll requires a value".to_owned())?;
+                options.scroll_y = parse_scroll(value)?;
+            }
+            "--viewport" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--viewport requires a value".to_owned())?;
+                let (width, height) = parse_viewport(value)?;
+                options.viewport_width = width;
+                options.viewport_height = height;
+            }
             other if other.starts_with("--url=") => {
                 let value = &other["--url=".len()..];
-                let url = Url::parse(value).map_err(|err| format!("invalid --url value: {err}"))?;
-                options.url = Some(url);
+                options.url = Some(parse_url_arg(value)?);
+            }
+            other if other.starts_with("--scroll=") => {
+                let value = &other["--scroll=".len()..];
+                options.scroll_y = parse_scroll(value)?;
+            }
+            other if other.starts_with("--viewport=") => {
+                let value = &other["--viewport=".len()..];
+                let (width, height) = parse_viewport(value)?;
+                options.viewport_width = width;
+                options.viewport_height = height;
             }
             other if other.starts_with("--backend=") => {
                 let value = &other["--backend=".len()..];
@@ -135,6 +179,178 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     Ok(options)
 }
 
+fn parse_url_arg(value: &str) -> Result<Url, String> {
+    if let Ok(url) = Url::parse(value) {
+        return Ok(url);
+    }
+    // Treat as a local path (relative paths resolve against cwd).
+    let path = Path::new(value);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| format!("cannot determine current directory: {err}"))?
+            .join(path)
+    };
+    Url::from_file_path(&absolute).map_err(|_| format!("invalid --url value: {value}"))
+}
+
+fn parse_scroll(value: &str) -> Result<f32, String> {
+    let parsed: f32 = value
+        .parse()
+        .map_err(|_| format!("invalid --scroll value: {value}"))?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return Err(format!(
+            "invalid --scroll value: {value} (expected a finite number >= 0)"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_viewport(value: &str) -> Result<(f32, f32), String> {
+    let invalid = || format!("invalid --viewport value: {value} (expected WxH, e.g. 800x600)");
+    let (raw_width, raw_height) = value.split_once('x').ok_or_else(invalid)?;
+    let width: f32 = raw_width.trim().parse().map_err(|_| invalid())?;
+    let height: f32 = raw_height.trim().parse().map_err(|_| invalid())?;
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err(invalid());
+    }
+    Ok((width, height))
+}
+
+fn resolve_local_path(url: &Url) -> Result<PathBuf, String> {
+    if url.scheme() == "file" {
+        return url
+            .to_file_path()
+            .map_err(|_| format!("invalid file URL: {url}"));
+    }
+    Err(format!(
+        "headless-dump supports local files only (path or file:// URL), got scheme {}",
+        url.scheme()
+    ))
+}
+
+fn signature_of(doc: &Document, id: NodeId) -> Option<ElementSignature> {
+    let node = doc.node(id)?;
+    let NodePayload::Element(data) = &node.payload else {
+        return None;
+    };
+    let inline_declarations = data
+        .get_attribute("style")
+        .map(|style| {
+            StandardCssParser::new()
+                .parse_declarations(style)
+                .ok()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    Some(ElementSignature {
+        tag: data.tag.clone(),
+        id: data.get_attribute("id").map(ToOwned::to_owned),
+        classes: data
+            .get_attribute("class")
+            .map(|value| value.split_whitespace().map(ToOwned::to_owned).collect())
+            .unwrap_or_default(),
+        attributes: data.attributes.clone(),
+        inline_declarations,
+    })
+}
+
+fn collect_img_resources(doc: &Document) -> BTreeMap<NodeId, ResourceId> {
+    let mut resources: BTreeMap<NodeId, ResourceId> = BTreeMap::new();
+    let generator = ResourceIdGenerator::new();
+    let mut stack: Vec<NodeId> = vec![doc.root_id()];
+    while let Some(id) = stack.pop() {
+        if let Some(node) = doc.node(id) {
+            if let NodePayload::Element(data) = &node.payload {
+                let is_img = data.tag.eq_ignore_ascii_case("img");
+                let has_src = data.get_attribute("src").is_some_and(|src| !src.is_empty());
+                if is_img && has_src {
+                    resources.insert(id, generator.next_id());
+                }
+            }
+        }
+        let mut children = doc.child_ids(id);
+        children.reverse();
+        stack.extend(children);
+    }
+    resources
+}
+
+fn load_stylesheets(
+    doc: &Document,
+    base_url: &Url,
+    limits: &ResourceLimits,
+) -> Result<Vec<Stylesheet>, String> {
+    let css_parser = StandardCssParser::new();
+    let mut sheets: Vec<Stylesheet> = Vec::new();
+    // Fase 3 approximation: external sheets first (link order), then
+    // inline style blocks (document order). Interleaving between the
+    // two groups is not preserved by the Document accessors.
+    for href in doc.stylesheet_links() {
+        let href_url = base_url
+            .join(href)
+            .map_err(|err| format!("invalid stylesheet href {href:?}: {err}"))?;
+        let path = resolve_local_path(&href_url)?;
+        let css = std::fs::read_to_string(&path)
+            .map_err(|err| format!("cannot read stylesheet {}: {err}", path.display()))?;
+        let sheet = css_parser
+            .parse(&css, limits)
+            .map_err(|err| format!("stylesheet {} failed to parse: {err}", path.display()))?;
+        sheets.push(sheet);
+    }
+    for block in doc.style_blocks() {
+        let sheet = css_parser
+            .parse(block, limits)
+            .map_err(|err| format!("inline style block failed to parse: {err}"))?;
+        sheets.push(sheet);
+    }
+    Ok(sheets)
+}
+
+fn run_headless_dump(options: &CliOptions, url: &Url) -> Result<(), String> {
+    let path = resolve_local_path(url)?;
+    let html = std::fs::read_to_string(&path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let limits = ResourceLimits::default();
+    let doc = Html5Parser::new()
+        .parse(&html, Some(url.clone()), &limits)
+        .map_err(|err| format!("HTML parse failed for {}: {err}", path.display()))?;
+    let sheets = load_stylesheets(&doc, url, &limits)?;
+    let ctx = MediaContext::new(options.viewport_width, options.viewport_height);
+    let styles =
+        CascadeResolver::new().resolve_tree(&doc, &|id| signature_of(&doc, id), &sheets, &ctx);
+    let img_resources = Arc::new(collect_img_resources(&doc));
+    let engine = TaffyLayoutEngine::new_with_img_resource(
+        limits,
+        Arc::new(move |id| img_resources.get(&id).copied()),
+    );
+    let mut input = LayoutInput::new(
+        doc.root_id(),
+        Size::new(options.viewport_width, options.viewport_height),
+        styles,
+    );
+    input.scroll_y = options.scroll_y;
+    let frame = engine
+        .layout(&doc, &input)
+        .map_err(|err| format!("layout failed: {err}"))?;
+
+    println!(
+        "headless-dump url={url} viewport={}x{} scroll_y={}",
+        options.viewport_width, options.viewport_height, options.scroll_y
+    );
+    println!("--- layout-tree ---");
+    print!("{}", frame.tree.dump_text());
+    println!(
+        "--- display-list ({} commands) ---",
+        frame.display_list.len()
+    );
+    for command in frame.display_list.commands() {
+        println!("- {command:?}");
+    }
+    Ok(())
+}
+
 fn run(options: &CliOptions) -> Result<(), String> {
     let mut state = UiState::new();
     state.set_backend(options.backend);
@@ -144,6 +360,9 @@ fn run(options: &CliOptions) -> Result<(), String> {
     }
 
     if options.headless_dump {
+        if let Some(url) = &options.url {
+            return run_headless_dump(options, url);
+        }
         let display_list = DisplayList::new();
         println!(
             "headless-dump backend={:?} gpu={:?} tabs={} display_commands={}",
@@ -205,10 +424,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_local_path_scroll_and_viewport() {
+        let options = parse_args(&argv(&[
+            "--url",
+            "fixtures/layout_basic.html",
+            "--scroll",
+            "120",
+            "--viewport",
+            "1024x768",
+        ]))
+        .ok();
+        assert!(matches!(
+            options,
+            Some(ref o)
+                if o.url.as_ref().map(|url| url.scheme()) == Some("file")
+                    && o.scroll_y == 120.0
+                    && o.viewport_width == 1024.0
+                    && o.viewport_height == 768.0
+        ));
+        assert!(parse_args(&argv(&["--scroll", "-1"])).is_err());
+        assert!(parse_args(&argv(&["--viewport", "800"])).is_err());
+        assert!(parse_args(&argv(&["--viewport", "0x600"])).is_err());
+    }
+
+    #[test]
     fn rejects_unknown_and_missing_values() {
         assert!(parse_args(&argv(&["--nope"])).is_err());
         assert!(parse_args(&argv(&["--url"])).is_err());
         assert!(parse_args(&argv(&["--backend", "quantum"])).is_err());
-        assert!(parse_args(&argv(&["--url", "not a url"])).is_err());
+        // A non-URL value is treated as a local file path (Fase 3).
+        assert!(parse_args(&argv(&["--url", "not a url"])).is_ok());
     }
 }

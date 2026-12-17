@@ -14,6 +14,15 @@ use browser_css::StyleMap;
 use browser_paint::DisplayList;
 use thiserror::Error;
 
+/// Deterministic display-list emission (internal).
+pub(crate) mod display_list;
+/// `taffy`-backed [`LayoutEngine`] implementation.
+pub mod taffy_backend;
+/// `cosmic-text` measurement with a deterministic fallback (internal).
+pub(crate) mod text_shaper;
+
+pub use taffy_backend::TaffyLayoutEngine;
+
 /// Errors reported by layout.
 #[derive(Debug, Error)]
 pub enum LayoutError {

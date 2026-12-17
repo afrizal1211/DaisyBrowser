@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<!--
+Purpose: Fase 3 flex-layout golden fixture. Deterministic px-only
+geometry for the headless dump (browser --url fixtures/layout_flex.html
+--headless-dump). Body margin is reset so x=0 is the page left edge.
+Expected x positions and sizes:
+- .deck cards (200 wide, gap 10): x=0, 210, 420; deck height 120.
+  Card content x = card x + 1 border + 10 padding = 11, 221, 431.
+- .stack (column, gap 8, width 300): items at relative y=0, 48, 96,
+  each height 40; stack height 136.
+- .spaced (width 640, space-between): first span x=0 width 100,
+  second span x=540 width 100.
+- .grow-wrap (width 600): .fixed x=0 width 100; .grow x=100 and
+  fills the remaining 500 via flex-grow:1.
+Caption text inside cards is not part of the golden geometry: text
+run widths are font-dependent, only element boxes are asserted.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Layout flex fixture</title>
+<style>
+body{margin:0;padding:0}
+.deck{display:flex;flex-direction:row;gap:10px;width:640px;padding:0;margin:0;box-sizing:border-box}
+.card{width:200px;height:120px;box-sizing:border-box;padding:10px;border:1px solid #000000}
+.stack{display:flex;flex-direction:column;gap:8px;width:300px}
+.stack .item{height:40px}
+.spaced{display:flex;justify-content:space-between;width:640px;height:20px}
+.spaced span{width:100px;height:20px}
+.grow-wrap{display:flex;width:600px}
+.grow{flex-grow:1;height:24px}
+.fixed{width:100px;height:24px}
+</style>
+</head>
+<body>
+<div class="deck">
+<div class="card"><p>Caption one</p></div>
+<div class="card"><p>Caption two</p></div>
+<div class="card"><p>Caption three</p></div>
+</div>
+<div class="stack">
+<div class="item">Item one</div>
+<div class="item">Item two</div>
+<div class="item">Item three</div>
+</div>
+<div class="spaced"><span>Left</span><span>Right</span></div>
+<div class="grow-wrap"><div class="fixed">Fixed</div><div class="grow">Grow</div></div>
+</body>
+</html>

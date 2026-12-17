@@ -563,6 +563,26 @@ pub struct ComputedStyle {
     pub box_sizing: BoxSizing,
     /// `opacity`, expected range 0.0..=1.0.
     pub opacity: f32,
+    /// Uniform `border-width` (Fase 3).
+    pub border_width: LengthValue,
+    /// `border-color` (Fase 3).
+    pub border_color: Color,
+    /// Uniform `gap` (row and column) (Fase 3).
+    pub gap: LengthValue,
+    /// `flex-grow` (Fase 3).
+    pub flex_grow: f32,
+    /// `flex-shrink` (Fase 3).
+    pub flex_shrink: f32,
+    /// `min-width` (Fase 3).
+    pub min_width: LengthValue,
+    /// `max-width` (Fase 3; `Auto` means none).
+    pub max_width: LengthValue,
+    /// `min-height` (Fase 3).
+    pub min_height: LengthValue,
+    /// `max-height` (Fase 3; `Auto` means none).
+    pub max_height: LengthValue,
+    /// `overflow: hidden` on either axis (Fase 3).
+    pub overflow_hidden: bool,
 }
 
 impl Default for ComputedStyle {
@@ -588,6 +608,16 @@ impl Default for ComputedStyle {
             align_items: AlignItems::Stretch,
             box_sizing: BoxSizing::ContentBox,
             opacity: 1.0,
+            border_width: LengthValue::ZERO,
+            border_color: Color::BLACK,
+            gap: LengthValue::ZERO,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            min_width: LengthValue::Auto,
+            max_width: LengthValue::Auto,
+            min_height: LengthValue::Auto,
+            max_height: LengthValue::Auto,
+            overflow_hidden: false,
         }
     }
 }
