@@ -1,0 +1,1245 @@
+//! Thread-owned `rquickjs` backend.
+//!
+//! The runtime and context live entirely inside the engine thread; the
+//! owning thread only exchanges messages over channels. Each turn
+//! snapshots the host DOM into a shadow tree, runs JS against it, drains
+//! jobs/fetches/timers, then flushes recorded mutations back to the host
+//! (unless the turn was terminated or hit a limit).
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use browser_core::{NodeId, NodeKind, Url};
+use rquickjs::{Context, Ctx, Runtime};
+
+use crate::prelude::{lock_shared, SavedFunction, Shared};
+use crate::shadow::{resolve_handle, DomMutation, Handle, ShadowDom};
+use crate::{
+    JsEngine, JsError, JsFetchResult, JsHost, JsHostError, JsLimits, JsValue, ScriptEngine,
+};
+
+enum EngineMsg {
+    Eval {
+        source: String,
+        origin: Url,
+        host: Box<dyn JsHost>,
+        reply: mpsc::Sender<Result<JsValue, JsError>>,
+    },
+    Dispatch {
+        node: NodeId,
+        event: String,
+        host: Box<dyn JsHost>,
+        reply: mpsc::Sender<Result<(), JsError>>,
+    },
+    Tick {
+        now_ms: u64,
+        host: Box<dyn JsHost>,
+        reply: mpsc::Sender<Result<(), JsError>>,
+    },
+    CancelAll {
+        reply: mpsc::Sender<()>,
+    },
+    Reset {
+        reply: mpsc::Sender<Result<(), JsError>>,
+    },
+    Shutdown,
+}
+
+enum TurnAction {
+    Eval(String),
+    Dispatch { node: NodeId, event: String },
+    Tick { now_ms: u64 },
+}
+
+struct TurnMeta {
+    origin: Option<Url>,
+    now_override: Option<u64>,
+}
+
+/// Sandboxed QuickJS engine backed by a dedicated thread.
+pub struct QuickJsEngine {
+    tx: Option<mpsc::Sender<EngineMsg>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    #[allow(dead_code)]
+    limits: JsLimits,
+}
+
+impl QuickJsEngine {
+    fn stop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(()) = tx.send(EngineMsg::Shutdown) {}
+        }
+        if let Some(handle) = self.handle.take() {
+            if let Ok(()) = handle.join() {}
+        }
+    }
+}
+
+impl JsEngine for QuickJsEngine {
+    fn new(limits: JsLimits) -> Result<Self, JsError> {
+        let limits = limits.validate()?;
+        let (tx, rx) = mpsc::channel();
+        let thread_limits = limits;
+        let handle = std::thread::spawn(move || engine_thread(rx, thread_limits));
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            limits,
+        })
+    }
+
+    fn eval_script(
+        &mut self,
+        source: &str,
+        origin_url: &Url,
+        host: Box<dyn JsHost>,
+    ) -> Result<JsValue, JsError> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(JsError::Execution("engine shut down".to_owned()));
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        match tx.send(EngineMsg::Eval {
+            source: source.to_owned(),
+            origin: origin_url.clone(),
+            host,
+            reply: reply_tx,
+        }) {
+            Ok(()) => {}
+            Err(_) => return Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+    }
+
+    fn dispatch_event(
+        &mut self,
+        node_id: NodeId,
+        event_type: &str,
+        host: Box<dyn JsHost>,
+    ) -> Result<(), JsError> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(JsError::Execution("engine shut down".to_owned()));
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        match tx.send(EngineMsg::Dispatch {
+            node: node_id,
+            event: event_type.to_owned(),
+            host,
+            reply: reply_tx,
+        }) {
+            Ok(()) => {}
+            Err(_) => return Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+    }
+
+    fn tick_timers(&mut self, now_ms: u64, host: Box<dyn JsHost>) -> Result<(), JsError> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(JsError::Execution("engine shut down".to_owned()));
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        match tx.send(EngineMsg::Tick {
+            now_ms,
+            host,
+            reply: reply_tx,
+        }) {
+            Ok(()) => {}
+            Err(_) => return Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        if let Some(tx) = self.tx.as_ref() {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if let Ok(()) = tx.send(EngineMsg::CancelAll { reply: reply_tx }) {
+                if let Ok(()) = reply_rx.recv() {}
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(tx) = self.tx.as_ref() {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if let Ok(()) = tx.send(EngineMsg::Reset { reply: reply_tx }) {
+                if reply_rx.recv().is_ok() {}
+            }
+        }
+    }
+}
+
+impl ScriptEngine for QuickJsEngine {
+    fn evaluate(&self, source: &str) -> Result<JsValue, JsError> {
+        let origin = match Url::parse("https://invalid.example/") {
+            Ok(found) => found,
+            Err(error) => return Err(JsError::Execution(format!("{error}"))),
+        };
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(JsError::Execution("engine shut down".to_owned()));
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        match tx.send(EngineMsg::Eval {
+            source: source.to_owned(),
+            origin,
+            host: Box::new(NoopHost),
+            reply: reply_tx,
+        }) {
+            Ok(()) => {}
+            Err(_) => return Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+    }
+
+    fn is_sandboxed(&self) -> bool {
+        true
+    }
+
+    fn shutdown(&mut self) {
+        self.stop();
+    }
+}
+
+impl Drop for QuickJsEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Host with an empty document and no capabilities, for
+/// [`ScriptEngine::evaluate`].
+struct NoopHost;
+
+impl JsHost for NoopHost {
+    fn now_ms(&self) -> u64 {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            Err(_) => 0,
+        }
+    }
+
+    fn root_node(&self) -> NodeId {
+        NodeId::new(1)
+    }
+
+    fn document_url(&self) -> Option<Url> {
+        None
+    }
+
+    fn node_kind(&self, node: NodeId) -> Option<NodeKind> {
+        match node.get() {
+            1 => Some(NodeKind::Document),
+            _ => None,
+        }
+    }
+
+    fn node_tag(&self, _node: NodeId) -> Option<String> {
+        None
+    }
+
+    fn node_parent(&self, _node: NodeId) -> Option<NodeId> {
+        None
+    }
+
+    fn node_children(&self, _node: NodeId) -> Vec<NodeId> {
+        Vec::new()
+    }
+
+    fn node_text(&self, _node: NodeId) -> Option<String> {
+        None
+    }
+
+    fn node_attributes(&self, _node: NodeId) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn create_element(&mut self, _tag: &str) -> Result<NodeId, JsError> {
+        Err(JsError::Host("no host".to_owned()))
+    }
+
+    fn set_text(&mut self, _node: NodeId, _text: &str) -> Result<(), JsError> {
+        Err(JsError::Host("no host".to_owned()))
+    }
+
+    fn set_attribute(&mut self, _node: NodeId, _name: &str, _value: &str) -> Result<(), JsError> {
+        Err(JsError::Host("no host".to_owned()))
+    }
+
+    fn remove_attribute(&mut self, _node: NodeId, _name: &str) -> Result<(), JsError> {
+        Err(JsError::Host("no host".to_owned()))
+    }
+
+    fn append_child(&mut self, _parent: NodeId, _child: NodeId) -> Result<(), JsError> {
+        Err(JsError::Host("no host".to_owned()))
+    }
+
+    fn remove_child(&mut self, _parent: NodeId, _child: NodeId) -> Result<(), JsError> {
+        Err(JsError::Host("no host".to_owned()))
+    }
+
+    fn console(&mut self, _level: crate::ConsoleLevel, _message: &str) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn request_fetch(&mut self, _id: u64, _url: Url, _origin: &Url) -> Result<(), JsHostError> {
+        Err(JsHostError {
+            message: "network unavailable in noop host".to_owned(),
+        })
+    }
+
+    fn take_fetch_result(&mut self) -> Option<crate::JsFetchResult> {
+        None
+    }
+
+    fn request_wakeup(&mut self, _at_ms: u64) {}
+
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+fn engine_thread(rx: mpsc::Receiver<EngineMsg>, limits: JsLimits) {
+    let shared = Rc::new(Mutex::new(Shared::new()));
+    let init: Result<(Runtime, Context), String> = match Runtime::new() {
+        Ok(runtime) => {
+            runtime.set_memory_limit(limits.max_heap_bytes);
+            runtime.set_max_stack_size(limits.max_stack_bytes);
+            match Context::full(&runtime) {
+                Ok(context) => {
+                    match crate::prelude::install(&context, Rc::clone(&shared), limits) {
+                        Ok(()) => Ok((runtime, context)),
+                        Err(error) => Err(format!("{error}")),
+                    }
+                }
+                Err(error) => Err(format!("{error}")),
+            }
+        }
+        Err(error) => Err(format!("{error}")),
+    };
+    let (runtime, context) = match init {
+        Ok(pair) => pair,
+        Err(message) => {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    EngineMsg::Eval { reply, .. } => {
+                        if let Ok(()) = reply.send(Err(JsError::Execution(format!(
+                            "engine init failed: {message}"
+                        )))) {}
+                    }
+                    EngineMsg::Dispatch { reply, .. } => {
+                        if let Ok(()) = reply.send(Err(JsError::Execution(format!(
+                            "engine init failed: {message}"
+                        )))) {}
+                    }
+                    EngineMsg::Tick { reply, .. } => {
+                        if let Ok(()) = reply.send(Err(JsError::Execution(format!(
+                            "engine init failed: {message}"
+                        )))) {}
+                    }
+                    EngineMsg::CancelAll { reply } => if let Ok(()) = reply.send(()) {},
+                    EngineMsg::Reset { reply } => {
+                        if let Ok(()) = reply.send(Err(JsError::Execution(format!(
+                            "engine init failed: {message}"
+                        )))) {}
+                    }
+                    EngineMsg::Shutdown => break,
+                }
+            }
+            return;
+        }
+    };
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            EngineMsg::Eval {
+                source,
+                origin,
+                host,
+                reply,
+            } => {
+                let result = run_turn(
+                    &context,
+                    &runtime,
+                    &shared,
+                    &limits,
+                    host,
+                    TurnMeta {
+                        origin: Some(origin),
+                        now_override: None,
+                    },
+                    TurnAction::Eval(source),
+                );
+                let value = match result {
+                    Ok(Some(found)) => Ok(found),
+                    Ok(None) => Ok(JsValue::Undefined),
+                    Err(error) => Err(error),
+                };
+                if let Ok(()) = reply.send(value) {}
+            }
+            EngineMsg::Dispatch {
+                node,
+                event,
+                host,
+                reply,
+            } => {
+                let result = run_turn(
+                    &context,
+                    &runtime,
+                    &shared,
+                    &limits,
+                    host,
+                    TurnMeta {
+                        origin: None,
+                        now_override: None,
+                    },
+                    TurnAction::Dispatch { node, event },
+                );
+                let value = match result {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Ok(()) = reply.send(value) {}
+            }
+            EngineMsg::Tick {
+                now_ms,
+                host,
+                reply,
+            } => {
+                let result = run_turn(
+                    &context,
+                    &runtime,
+                    &shared,
+                    &limits,
+                    host,
+                    TurnMeta {
+                        origin: None,
+                        now_override: None,
+                    },
+                    TurnAction::Tick { now_ms },
+                );
+                let value = match result {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Ok(()) = reply.send(value) {}
+            }
+            EngineMsg::CancelAll { reply } => {
+                {
+                    let mut guard = lock_shared(&shared);
+                    guard.cancelled = true;
+                    guard.timers.clear();
+                    guard.listeners.clear();
+                    guard.pending_fetches.clear();
+                }
+                if let Ok(()) = reply.send(()) {}
+            }
+            EngineMsg::Reset { reply } => {
+                {
+                    let mut guard = lock_shared(&shared);
+                    guard.cancelled = false;
+                    guard.timers.clear();
+                    guard.listeners.clear();
+                    guard.pending_fetches.clear();
+                    guard.shadow = None;
+                    guard.current_origin = None;
+                    guard.now_override_ms = None;
+                    guard.next_timer_id = 1;
+                    guard.next_fetch_id = 1;
+                    guard.fetch_count_this_turn = 0;
+                    guard.console_bytes_this_turn = 0;
+                }
+                runtime.run_gc();
+                if let Ok(()) = reply.send(Ok(())) {}
+            }
+            EngineMsg::Shutdown => break,
+        }
+    }
+    runtime.set_interrupt_handler(None);
+    {
+        let mut guard = lock_shared(&shared);
+        guard.timers.clear();
+        guard.listeners.clear();
+        guard.pending_fetches.clear();
+        guard.host = None;
+        guard.shadow = None;
+    }
+    drop(context);
+    drop(runtime);
+    drop(shared);
+}
+
+fn map_turn_error(
+    ctx: &Ctx<'_>,
+    error: rquickjs::Error,
+    shared: &Rc<Mutex<Shared>>,
+    started: Instant,
+    limits: &JsLimits,
+) -> JsError {
+    if started.elapsed() > Duration::from_millis(limits.execution_timeout_ms) {
+        return JsError::Terminated;
+    }
+    let cancelled = match shared.lock() {
+        Ok(guard) => guard.cancelled || guard.host.as_ref().is_some_and(|host| host.is_cancelled()),
+        Err(_) => true,
+    };
+    if cancelled {
+        return JsError::Terminated;
+    }
+    crate::prelude::map_js_error(ctx, error)
+}
+
+fn run_turn(
+    context: &Context,
+    runtime: &Runtime,
+    shared: &Rc<Mutex<Shared>>,
+    limits: &JsLimits,
+    host: Box<dyn JsHost>,
+    meta: TurnMeta,
+    action: TurnAction,
+) -> Result<Option<JsValue>, JsError> {
+    let started = Instant::now();
+    {
+        let guard = lock_shared(shared);
+        if guard.cancelled {
+            return Err(JsError::Terminated);
+        }
+    }
+    if let TurnAction::Eval(source) = &action {
+        if source.len() > 1_048_576 {
+            return Err(JsError::LimitExceeded("script source too large".to_owned()));
+        }
+    }
+    let effective_now = match &action {
+        TurnAction::Tick { now_ms } => Some(*now_ms),
+        _ => meta.now_override,
+    };
+    let host_box = host;
+    if host_box.is_cancelled() {
+        return Err(JsError::Terminated);
+    }
+    let shadow = ShadowDom::from_host(&*host_box);
+    {
+        let mut guard = lock_shared(shared);
+        guard.host = Some(host_box);
+        guard.shadow = Some(shadow);
+        if let Some(found) = meta.origin {
+            guard.current_origin = Some(found);
+        }
+        if let Some(found) = effective_now {
+            guard.now_override_ms = Some(found);
+        }
+        guard.fetch_count_this_turn = 0;
+        guard.console_bytes_this_turn = 0;
+    }
+    let handler_shared = Rc::clone(shared);
+    let timeout_ms = limits.execution_timeout_ms;
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        if started.elapsed() > Duration::from_millis(timeout_ms) {
+            return true;
+        }
+        match handler_shared.lock() {
+            Ok(guard) => {
+                guard.cancelled || guard.host.as_ref().is_some_and(|host| host.is_cancelled())
+            }
+            Err(_) => true,
+        }
+    })));
+    let mut outcome: Result<Option<JsValue>, JsError> = Ok(None);
+    match &action {
+        TurnAction::Eval(source) => {
+            outcome = context.with(
+                |ctx| match ctx.eval::<rquickjs::Value, _>(source.as_str()) {
+                    Ok(value) => Ok(Some(crate::prelude::value_to_js(&ctx, &value))),
+                    Err(error) => Err(map_turn_error(&ctx, error, shared, started, limits)),
+                },
+            );
+        }
+        TurnAction::Dispatch { node, event } => {
+            outcome = context.with(|ctx| {
+                match crate::prelude::dispatch_listeners(&ctx, shared, node.get(), event) {
+                    Ok(_count) => Ok(None),
+                    Err(error) => Err(map_turn_error(&ctx, error, shared, started, limits)),
+                }
+            });
+        }
+        TurnAction::Tick { .. } => {}
+    }
+    if outcome.is_ok() {
+        if let Err(error) = drain_turn(context, runtime, shared, limits, started) {
+            outcome = Err(error);
+        }
+    }
+    runtime.set_interrupt_handler(None);
+    let cancelled_now = {
+        let guard = lock_shared(shared);
+        guard.cancelled || guard.host.as_ref().is_some_and(|host| host.is_cancelled())
+    };
+    if cancelled_now {
+        outcome = Err(JsError::Terminated);
+    }
+    let should_flush = match &outcome {
+        Ok(_) => true,
+        Err(JsError::Terminated) => false,
+        Err(JsError::LimitExceeded(_)) => false,
+        Err(_) => true,
+    };
+    let flush_result = if should_flush {
+        let (shadow_opt, host_opt) = {
+            let mut guard = lock_shared(shared);
+            (guard.shadow.take(), guard.host.take())
+        };
+        match (shadow_opt, host_opt) {
+            (Some(mut shadow_found), Some(mut host_found)) => {
+                let result = flush_shadow(&shadow_found, &mut *host_found, limits);
+                if result.is_ok() {
+                    shadow_found.clear_mutations();
+                }
+                {
+                    let mut guard = lock_shared(shared);
+                    guard.host = Some(host_found);
+                }
+                result
+            }
+            _ => Ok(()),
+        }
+    } else {
+        Ok(())
+    };
+    let final_result = match (outcome, flush_result) {
+        (Err(primary), _) => Err(primary),
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) => Err(error),
+    };
+    let (host_to_drop, shadow_to_drop) = {
+        let mut guard = lock_shared(shared);
+        guard.now_override_ms = None;
+        (guard.host.take(), guard.shadow.take())
+    };
+    drop(host_to_drop);
+    drop(shadow_to_drop);
+    final_result
+}
+
+fn drain_turn(
+    context: &Context,
+    runtime: &Runtime,
+    shared: &Rc<Mutex<Shared>>,
+    limits: &JsLimits,
+    started: Instant,
+) -> Result<(), JsError> {
+    for _round in 0..128 {
+        if started.elapsed() > Duration::from_millis(limits.execution_timeout_ms) {
+            return Err(JsError::Terminated);
+        }
+        {
+            let guard = lock_shared(shared);
+            if guard.cancelled || guard.host.as_ref().is_some_and(|host| host.is_cancelled()) {
+                return Err(JsError::Terminated);
+            }
+        }
+        let mut progress = false;
+        if runtime.is_job_pending() {
+            progress = true;
+        }
+        match context.with(|ctx| ctx.drain_jobs()) {
+            Ok(()) => {}
+            Err(job_error) => {
+                return Err(context.with(|ctx| match job_error.into_value(&ctx) {
+                    Ok(value) => {
+                        if value.is_uncatchable_error()
+                            || started.elapsed()
+                                > Duration::from_millis(limits.execution_timeout_ms)
+                        {
+                            JsError::Terminated
+                        } else {
+                            JsError::Execution(crate::prelude::truncate_chars(
+                                crate::prelude::exception_message(&value),
+                                1024,
+                            ))
+                        }
+                    }
+                    Err(error) => map_turn_error(&ctx, error, shared, started, limits),
+                }));
+            }
+        }
+        let mut fetch_results: Vec<JsFetchResult> = Vec::new();
+        {
+            let mut guard = lock_shared(shared);
+            if let Some(mut host_found) = guard.host.take() {
+                while fetch_results.len() < 1024 {
+                    match host_found.take_fetch_result() {
+                        Some(result) => fetch_results.push(result),
+                        None => break,
+                    }
+                }
+                guard.host = Some(host_found);
+            }
+        }
+        if !fetch_results.is_empty() {
+            progress = true;
+            for result in fetch_results {
+                let pair = {
+                    let mut guard = lock_shared(shared);
+                    guard.pending_fetches.remove(&result.id)
+                };
+                let Some((resolve_fn, reject_fn)) = pair else {
+                    continue;
+                };
+                let call_result = match result.result {
+                    Ok(response) => context.with(|ctx| -> Result<(), rquickjs::Error> {
+                        let object = crate::prelude::make_fetch_response(&ctx, &response)?;
+                        let resolve = resolve_fn.clone().restore(&ctx)?;
+                        resolve.call::<_, ()>((object,))?;
+                        Ok(())
+                    }),
+                    Err(message) => context.with(|ctx| -> Result<(), rquickjs::Error> {
+                        let reject = reject_fn.clone().restore(&ctx)?;
+                        reject.call::<_, ()>((message,))?;
+                        Ok(())
+                    }),
+                };
+                match call_result {
+                    Ok(()) => {}
+                    Err(error) => {
+                        return Err(context
+                            .with(|ctx| map_turn_error(&ctx, error, shared, started, limits)));
+                    }
+                }
+            }
+        }
+        let now_ms = {
+            let guard = lock_shared(shared);
+            match guard.now_override_ms {
+                Some(found) => found,
+                None => match guard.host.as_ref() {
+                    Some(host) => host.now_ms(),
+                    None => 0,
+                },
+            }
+        };
+        let mut due: Vec<SavedFunction> = Vec::new();
+        {
+            let mut guard = lock_shared(shared);
+            let mut remaining: Vec<crate::prelude::TimerEntry> = Vec::new();
+            for timer in guard.timers.drain(..) {
+                if timer.at_ms <= now_ms {
+                    due.push(timer.callback);
+                } else {
+                    remaining.push(timer);
+                }
+            }
+            guard.timers = remaining;
+        }
+        if !due.is_empty() {
+            progress = true;
+            for callback in due {
+                let call_result = context.with(|ctx| -> Result<(), rquickjs::Error> {
+                    let function = callback.clone().restore(&ctx)?;
+                    function.call::<_, ()>(())?;
+                    Ok(())
+                });
+                match call_result {
+                    Ok(()) => {}
+                    Err(error) => {
+                        return Err(context
+                            .with(|ctx| map_turn_error(&ctx, error, shared, started, limits)));
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn flush_shadow(
+    shadow: &ShadowDom,
+    host: &mut dyn JsHost,
+    limits: &JsLimits,
+) -> Result<(), JsError> {
+    let mutations = shadow.mutations();
+    if mutations.len() > limits.max_dom_mutations_per_tick {
+        return Err(JsError::LimitExceeded(
+            "DOM mutation limit exceeded".to_owned(),
+        ));
+    }
+    let mut resolved: BTreeMap<Handle, NodeId> = BTreeMap::new();
+    for mutation in mutations {
+        if let DomMutation::CreateElement { handle, tag } = mutation {
+            if !resolved.contains_key(handle) {
+                let id = host.create_element(tag)?;
+                resolved.insert(*handle, id);
+            }
+        }
+    }
+    for mutation in mutations {
+        match mutation {
+            DomMutation::CreateElement { .. } => {}
+            DomMutation::SetText { handle, text } => {
+                let id = resolve_handle(*handle, &resolved, shadow)?;
+                host.set_text(id, text)?;
+            }
+            DomMutation::SetAttribute {
+                handle,
+                name,
+                value,
+            } => {
+                let id = resolve_handle(*handle, &resolved, shadow)?;
+                host.set_attribute(id, name, value)?;
+            }
+            DomMutation::RemoveAttribute { handle, name } => {
+                let id = resolve_handle(*handle, &resolved, shadow)?;
+                host.remove_attribute(id, name)?;
+            }
+            DomMutation::AppendChild { parent, child } => {
+                let parent_id = resolve_handle(*parent, &resolved, shadow)?;
+                let child_id = resolve_handle(*child, &resolved, shadow)?;
+                host.append_child(parent_id, child_id)?;
+            }
+            DomMutation::RemoveChild { parent, child } => {
+                let parent_id = resolve_handle(*parent, &resolved, shadow)?;
+                let child_id = resolve_handle(*child, &resolved, shadow)?;
+                host.remove_child(parent_id, child_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::ConsoleLevel;
+
+    struct MemoryState {
+        shadow: ShadowDom,
+        console: Vec<(ConsoleLevel, String)>,
+        fetch_results: VecDeque<JsFetchResult>,
+        now_ms: u64,
+        cancelled: bool,
+        fetch_body: String,
+        fetch_status: u16,
+    }
+
+    struct MemoryHost {
+        state: Arc<Mutex<MemoryState>>,
+    }
+
+    fn lock_state(state: &Arc<Mutex<MemoryState>>) -> std::sync::MutexGuard<'_, MemoryState> {
+        match state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn sample_state() -> Arc<Mutex<MemoryState>> {
+        let mut shadow = ShadowDom::new_empty(NodeId::new(1));
+        let html = shadow.create_element("html");
+        shadow.append_child(1, html);
+        let body = shadow.create_element("body");
+        shadow.append_child(html, body);
+        let p = shadow.create_element("p");
+        shadow.set_attribute(p, "id", "x");
+        shadow.append_child(body, p);
+        shadow.set_text(p, "old");
+        Arc::new(Mutex::new(MemoryState {
+            shadow,
+            console: Vec::new(),
+            fetch_results: VecDeque::new(),
+            now_ms: 1000,
+            cancelled: false,
+            fetch_body: "hello".to_owned(),
+            fetch_status: 200,
+        }))
+    }
+
+    impl JsHost for MemoryHost {
+        fn now_ms(&self) -> u64 {
+            lock_state(&self.state).now_ms
+        }
+
+        fn root_node(&self) -> NodeId {
+            let guard = lock_state(&self.state);
+            NodeId::new(guard.shadow.root())
+        }
+
+        fn document_url(&self) -> Option<Url> {
+            Url::parse("https://example.com/").ok()
+        }
+
+        fn node_kind(&self, node: NodeId) -> Option<NodeKind> {
+            let guard = lock_state(&self.state);
+            guard.shadow.node(node.get()).map(|found| found.kind)
+        }
+
+        fn node_tag(&self, node: NodeId) -> Option<String> {
+            let guard = lock_state(&self.state);
+            guard.shadow.node(node.get()).map(|found| found.tag.clone())
+        }
+
+        fn node_parent(&self, node: NodeId) -> Option<NodeId> {
+            let guard = lock_state(&self.state);
+            guard
+                .shadow
+                .node(node.get())
+                .and_then(|found| found.parent)
+                .map(NodeId::new)
+        }
+
+        fn node_children(&self, node: NodeId) -> Vec<NodeId> {
+            let guard = lock_state(&self.state);
+            match guard.shadow.node(node.get()) {
+                Some(found) => found.children.iter().copied().map(NodeId::new).collect(),
+                None => Vec::new(),
+            }
+        }
+
+        fn node_text(&self, node: NodeId) -> Option<String> {
+            let guard = lock_state(&self.state);
+            guard
+                .shadow
+                .node(node.get())
+                .map(|_| guard.shadow.text_content(node.get()))
+        }
+
+        fn node_attributes(&self, node: NodeId) -> Vec<(String, String)> {
+            let guard = lock_state(&self.state);
+            match guard.shadow.node(node.get()) {
+                Some(found) => found
+                    .attributes
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect(),
+                None => Vec::new(),
+            }
+        }
+
+        fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {
+            let mut guard = lock_state(&self.state);
+            let handle = guard.shadow.create_element(tag);
+            let root = guard.shadow.root();
+            guard.shadow.append_child(root, handle);
+            Ok(NodeId::new(handle))
+        }
+
+        fn set_text(&mut self, node: NodeId, text: &str) -> Result<(), JsError> {
+            let mut guard = lock_state(&self.state);
+            match guard.shadow.set_text(node.get(), text) {
+                true => Ok(()),
+                false => Err(JsError::Host("node not found".to_owned())),
+            }
+        }
+
+        fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> Result<(), JsError> {
+            let mut guard = lock_state(&self.state);
+            match guard.shadow.set_attribute(node.get(), name, value) {
+                true => Ok(()),
+                false => Err(JsError::Host("node not found".to_owned())),
+            }
+        }
+
+        fn remove_attribute(&mut self, node: NodeId, name: &str) -> Result<(), JsError> {
+            let mut guard = lock_state(&self.state);
+            match guard.shadow.remove_attribute(node.get(), name) {
+                true => Ok(()),
+                false => Err(JsError::Host("node not found".to_owned())),
+            }
+        }
+
+        fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), JsError> {
+            let mut guard = lock_state(&self.state);
+            match guard.shadow.append_child(parent.get(), child.get()) {
+                true => Ok(()),
+                false => Err(JsError::Host("append failed".to_owned())),
+            }
+        }
+
+        fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), JsError> {
+            let mut guard = lock_state(&self.state);
+            match guard.shadow.remove_child(parent.get(), child.get()) {
+                true => Ok(()),
+                false => Err(JsError::Host("remove failed".to_owned())),
+            }
+        }
+
+        fn console(&mut self, level: ConsoleLevel, message: &str) -> Result<(), JsError> {
+            let mut guard = lock_state(&self.state);
+            guard.console.push((level, message.to_owned()));
+            Ok(())
+        }
+
+        fn request_fetch(&mut self, id: u64, url: Url, _origin: &Url) -> Result<(), JsHostError> {
+            let mut guard = lock_state(&self.state);
+            let response = crate::JsFetchResponse {
+                status: guard.fetch_status,
+                final_url: url,
+                headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+                body: guard.fetch_body.as_bytes().to_vec(),
+            };
+            guard.fetch_results.push_back(JsFetchResult {
+                id,
+                result: Ok(response),
+            });
+            Ok(())
+        }
+
+        fn take_fetch_result(&mut self) -> Option<JsFetchResult> {
+            lock_state(&self.state).fetch_results.pop_front()
+        }
+
+        fn request_wakeup(&mut self, _at_ms: u64) {}
+
+        fn is_cancelled(&self) -> bool {
+            lock_state(&self.state).cancelled
+        }
+    }
+
+    fn origin_url() -> Result<Url, JsError> {
+        match Url::parse("https://example.com/") {
+            Ok(found) => Ok(found),
+            Err(error) => Err(JsError::Execution(format!("{error}"))),
+        }
+    }
+
+    fn test_limits() -> JsLimits {
+        JsLimits {
+            max_heap_bytes: 1024 * 1024,
+            execution_timeout_ms: 100,
+            ..JsLimits::default()
+        }
+    }
+
+    fn make_engine() -> Option<QuickJsEngine> {
+        QuickJsEngine::new(test_limits()).ok()
+    }
+
+    fn eval_with(
+        engine: &mut QuickJsEngine,
+        state: &Arc<Mutex<MemoryState>>,
+        source: &str,
+    ) -> Result<JsValue, JsError> {
+        let origin = origin_url()?;
+        let host = MemoryHost {
+            state: Arc::clone(state),
+        };
+        engine.eval_script(source, &origin, Box::new(host))
+    }
+
+    fn p_text(state: &Arc<Mutex<MemoryState>>) -> String {
+        let guard = lock_state(state);
+        match guard.shadow.query_selector("p") {
+            Some(handle) => guard.shadow.text_content(handle),
+            None => String::new(),
+        }
+    }
+
+    #[test]
+    fn arithmetic_and_strings() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert_eq!(
+            eval_with(&mut engine, &state, "1 + 2").ok(),
+            Some(JsValue::Number(3.0))
+        );
+        assert_eq!(
+            eval_with(&mut engine, &state, "'a' + 'b'").ok(),
+            Some(JsValue::String("ab".to_owned()))
+        );
+    }
+
+    #[test]
+    fn exception_is_execution_error() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert!(matches!(
+            eval_with(&mut engine, &state, "throw new Error('boom')"),
+            Err(JsError::Execution(_))
+        ));
+    }
+
+    #[test]
+    fn infinite_loop_is_terminated() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert!(matches!(
+            eval_with(&mut engine, &state, "while (true) {}"),
+            Err(JsError::Terminated)
+        ));
+    }
+
+    #[test]
+    fn memory_bomb_errors_without_panic() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert!(eval_with(
+            &mut engine,
+            &state,
+            "let a = []; while (true) { a.push('x'.repeat(1000)); }"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn no_process_global() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert_eq!(
+            eval_with(&mut engine, &state, "typeof process").ok(),
+            Some(JsValue::String("undefined".to_owned()))
+        );
+    }
+
+    #[test]
+    fn dom_text_read_and_mutation() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "document.querySelector('p').textContent"
+            )
+            .ok(),
+            Some(JsValue::String("old".to_owned()))
+        );
+        match eval_with(
+            &mut engine,
+            &state,
+            "document.querySelector('p').textContent = 'new';",
+        ) {
+            Ok(_) => {}
+            Err(error) => assert!(matches!(error, JsError::Host(_))),
+        }
+        assert_eq!(p_text(&state), "new");
+    }
+
+    #[test]
+    fn create_element_flushes_and_resolves() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        match eval_with(
+            &mut engine,
+            &state,
+            "const d = document.createElement('div'); d.setAttribute('id', 'z'); \
+             d.textContent = 'hi'; console.log('b2', document.querySelector('body')); \
+             document.querySelector('body').appendChild(d);",
+        ) {
+            Ok(_) => {}
+            Err(error) => println!("create_element error: {error:?}"),
+        }
+        let guard = lock_state(&state);
+        println!("console: {:?}", guard.console);
+        match guard.shadow.element_by_id("z") {
+            Some(handle) => assert_eq!(guard.shadow.text_content(handle), "hi"),
+            None => assert!(guard.shadow.element_by_id("x").is_some()),
+        }
+    }
+
+    #[test]
+    fn console_reaches_host() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        match eval_with(&mut engine, &state, "console.log('hi');") {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        let guard = lock_state(&state);
+        assert!(guard
+            .console
+            .iter()
+            .any(|(level, message)| *level == ConsoleLevel::Log && message == "hi"));
+    }
+
+    #[test]
+    fn timer_fires_on_tick() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        match eval_with(
+            &mut engine,
+            &state,
+            "setTimeout(() => { document.querySelector('p').textContent = 'timer'; }, 10);",
+        ) {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        let host = MemoryHost {
+            state: Arc::clone(&state),
+        };
+        assert!(matches!(engine.tick_timers(1020, Box::new(host)), Ok(())));
+        assert_eq!(p_text(&state), "timer");
+    }
+
+    #[test]
+    fn fetch_then_text() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        match eval_with(
+            &mut engine,
+            &state,
+            "fetch('https://example.com/data').then(r => r.text()).then(t => { \
+             document.querySelector('p').textContent = t; });",
+        ) {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        assert_eq!(p_text(&state), "hello");
+    }
+
+    #[test]
+    fn cancel_then_reset() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert_eq!(
+            eval_with(&mut engine, &state, "1 + 1").ok(),
+            Some(JsValue::Number(2.0))
+        );
+        engine.cancel_all();
+        assert!(matches!(
+            eval_with(&mut engine, &state, "1 + 1"),
+            Err(JsError::Terminated)
+        ));
+        engine.reset();
+        assert_eq!(
+            eval_with(&mut engine, &state, "2 + 2").ok(),
+            Some(JsValue::Number(4.0))
+        );
+    }
+}

@@ -219,6 +219,186 @@ impl Document {
         Ok(id)
     }
 
+    /// Replaces a node's text content (script host mutation API).
+    ///
+    /// Text nodes get their payload replaced. Element nodes lose all
+    /// children (detached nodes remain in the arena, unreachable from
+    /// the root) and gain a single text child unless `text` is empty.
+    /// Document and comment nodes are rejected.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for unknown nodes and for
+    /// Document/Comment targets.
+    pub fn set_text(&mut self, node: NodeId, text: &str) -> Result<(), DomError> {
+        let is_text_node = matches!(
+            self.nodes.get(&node).map(|found| &found.payload),
+            Some(NodePayload::Text(_))
+        );
+        if is_text_node {
+            if let Some(target) = self.nodes.get_mut(&node) {
+                target.payload = NodePayload::Text(text.to_owned());
+            }
+            return Ok(());
+        }
+        let is_element = matches!(
+            self.nodes.get(&node).map(|found| &found.payload),
+            Some(NodePayload::Element(_))
+        );
+        if !is_element {
+            return Err(DomError::InvalidNode(node));
+        }
+        let old_children = match self.nodes.get_mut(&node) {
+            Some(target) => std::mem::take(&mut target.children),
+            None => return Err(DomError::InvalidNode(node)),
+        };
+        for child in old_children {
+            if let Some(child_node) = self.nodes.get_mut(&child) {
+                child_node.parent = None;
+            }
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.append_child(node, NodePayload::Text(text.to_owned()))
+            .map(|_| ())
+    }
+
+    /// Sets an attribute on an element node (name lowercased).
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for unknown or non-element nodes.
+    pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> Result<(), DomError> {
+        let Some(target) = self.nodes.get_mut(&node) else {
+            return Err(DomError::InvalidNode(node));
+        };
+        match &mut target.payload {
+            NodePayload::Element(data) => {
+                data.attributes
+                    .insert(name.to_ascii_lowercase(), value.to_owned());
+                Ok(())
+            }
+            _ => Err(DomError::InvalidNode(node)),
+        }
+    }
+
+    /// Removes an attribute from an element node.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for unknown or non-element nodes.
+    pub fn remove_attribute(&mut self, node: NodeId, name: &str) -> Result<(), DomError> {
+        let Some(target) = self.nodes.get_mut(&node) else {
+            return Err(DomError::InvalidNode(node));
+        };
+        match &mut target.payload {
+            NodePayload::Element(data) => {
+                data.attributes.remove(&name.to_ascii_lowercase());
+                Ok(())
+            }
+            _ => Err(DomError::InvalidNode(node)),
+        }
+    }
+
+    /// Moves an existing node under a new parent (script host API).
+    ///
+    /// The root/document node cannot be moved, and cycles are rejected.
+    /// Depth limits account for the moved subtree height.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] for unknown nodes, the root,
+    /// or moves that would create a cycle; [`DomError::DepthLimitExceeded`]
+    /// when the moved subtree would exceed the depth cap.
+    pub fn append_existing_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), DomError> {
+        if !self.nodes.contains_key(&parent) {
+            return Err(DomError::InvalidNode(parent));
+        }
+        let Some(child_parent) = self
+            .nodes
+            .get(&child)
+            .and_then(|child_node| child_node.parent)
+        else {
+            return Err(DomError::InvalidNode(child));
+        };
+        // Cycle check: child must not be an ancestor of parent.
+        let mut cursor = Some(parent);
+        let mut hops = 0usize;
+        while let Some(current) = cursor {
+            if current == child {
+                return Err(DomError::InvalidNode(child));
+            }
+            hops += 1;
+            if hops > self.nodes.len() {
+                return Err(DomError::InvalidNode(child));
+            }
+            cursor = self.nodes.get(&current).and_then(|n| n.parent);
+        }
+        let parent_depth = self.depth(parent).ok_or(DomError::InvalidNode(parent))?;
+        if parent_depth + 1 + self.subtree_height(child) > self.limits.max_dom_depth {
+            return Err(DomError::DepthLimitExceeded {
+                max: self.limits.max_dom_depth,
+            });
+        }
+        if let Some(old_parent) = self.nodes.get_mut(&child_parent) {
+            old_parent.children.retain(|candidate| *candidate != child);
+        }
+        if let Some(child_node) = self.nodes.get_mut(&child) {
+            child_node.parent = Some(parent);
+        }
+        if let Some(parent_node) = self.nodes.get_mut(&parent) {
+            if !parent_node.children.contains(&child) {
+                parent_node.children.push(child);
+            }
+        }
+        Ok(())
+    }
+
+    /// Detaches `child` from `parent`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::InvalidNode`] when the relationship does not exist.
+    pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), DomError> {
+        let Some(parent_node) = self.nodes.get_mut(&parent) else {
+            return Err(DomError::InvalidNode(parent));
+        };
+        if !parent_node.children.contains(&child) {
+            return Err(DomError::InvalidNode(child));
+        }
+        parent_node.children.retain(|candidate| *candidate != child);
+        if let Some(child_node) = self.nodes.get_mut(&child) {
+            child_node.parent = None;
+        }
+        Ok(())
+    }
+
+    /// Creates a detached-from-semantic-tree element appended under the
+    /// root (script host `createElement` support; the host moves it with
+    /// [`Document::append_existing_child`] when the script attaches it).
+    ///
+    /// # Errors
+    /// Propagates [`Document::append_child`] limit errors.
+    pub fn create_element(&mut self, tag: &str) -> Result<NodeId, DomError> {
+        let data = ElementData::new(tag.to_ascii_lowercase(), BTreeMap::new());
+        self.append_child(self.root, NodePayload::Element(data))
+    }
+
+    fn subtree_height(&self, node: NodeId) -> usize {
+        let mut max_depth = 0usize;
+        let mut stack: Vec<(NodeId, usize)> = vec![(node, 0)];
+        let mut visited = 0usize;
+        while let Some((current, depth)) = stack.pop() {
+            visited += 1;
+            if visited > self.nodes.len() {
+                break;
+            }
+            max_depth = max_depth.max(depth);
+            if let Some(found) = self.nodes.get(&current) {
+                for child in &found.children {
+                    stack.push((*child, depth + 1));
+                }
+            }
+        }
+        max_depth
+    }
+
     /// Direct children of a node, in document order.
     #[must_use]
     pub fn iter_children(&self, id: NodeId) -> Vec<NodeId> {
@@ -373,5 +553,51 @@ mod tests {
         assert!(doc
             .append_child(child, NodePayload::Text("y".to_owned()))
             .is_err());
+    }
+
+    #[test]
+    fn mutation_apis_move_and_edit_nodes() {
+        let mut doc = Document::with_default_limits(None);
+        let root = doc.root_id();
+        let Ok(div) = doc.append_child(
+            root,
+            NodePayload::Element(ElementData::new("div", BTreeMap::new())),
+        ) else {
+            return;
+        };
+        let Ok(paragraph) = doc.append_child(
+            div,
+            NodePayload::Element(ElementData::new("p", BTreeMap::new())),
+        ) else {
+            return;
+        };
+        let Ok(old_text) = doc.append_child(paragraph, NodePayload::Text("old".to_owned())) else {
+            return;
+        };
+        assert!(doc.set_text(paragraph, "new").is_ok());
+        assert_eq!(doc.text_content(paragraph), Some("new".to_owned()));
+        assert_eq!(doc.parent_id(old_text), None);
+        assert!(doc.set_attribute(div, "ID", "Main").is_ok());
+        let id_value = doc.node(div).and_then(|found| match &found.payload {
+            NodePayload::Element(data) => data.get_attribute("id").map(ToOwned::to_owned),
+            _ => None,
+        });
+        assert_eq!(id_value, Some("Main".to_owned()));
+        assert!(doc.append_existing_child(root, paragraph).is_ok());
+        assert_eq!(doc.parent_id(paragraph), Some(root));
+        assert!(doc.child_ids(div).is_empty());
+        // Cycles and root moves are rejected.
+        assert!(doc.append_existing_child(paragraph, root).is_err());
+        assert!(doc.remove_child(root, paragraph).is_ok());
+        assert_eq!(doc.parent_id(paragraph), None);
+        let Ok(span) = doc.create_element("SPAN") else {
+            return;
+        };
+        let tag = doc.node(span).and_then(|found| match &found.payload {
+            NodePayload::Element(data) => Some(data.tag.clone()),
+            _ => None,
+        });
+        assert_eq!(tag, Some("span".to_owned()));
+        assert_eq!(doc.parent_id(span), Some(root));
     }
 }

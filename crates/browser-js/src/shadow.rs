@@ -1,0 +1,481 @@
+//! Bounded shadow DOM used while a script runs.
+//!
+//! The host is only callable when JavaScript is not executing, so the engine
+//! keeps a snapshot of the document plus a queue of mutations. Detached
+//! elements get temporary handles; the engine resolves them to real
+//! [`NodeId`]s while applying the queue in order.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use browser_core::{NodeId, NodeKind};
+
+use crate::{JsError, JsHost};
+
+/// Engine-local node handle. Existing nodes use their `NodeId`; detached
+/// elements use descending temporary handles.
+pub(crate) type Handle = u64;
+
+pub(crate) const NO_HANDLE: Handle = 0;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ShadowNode {
+    pub(crate) parent: Option<Handle>,
+    pub(crate) children: Vec<Handle>,
+    pub(crate) kind: NodeKind,
+    pub(crate) tag: String,
+    pub(crate) text: String,
+    pub(crate) attributes: BTreeMap<String, String>,
+    pub(crate) existing: Option<NodeId>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum DomMutation {
+    CreateElement {
+        handle: Handle,
+        tag: String,
+    },
+    SetText {
+        handle: Handle,
+        text: String,
+    },
+    SetAttribute {
+        handle: Handle,
+        name: String,
+        value: String,
+    },
+    RemoveAttribute {
+        handle: Handle,
+        name: String,
+    },
+    AppendChild {
+        parent: Handle,
+        child: Handle,
+    },
+    RemoveChild {
+        parent: Handle,
+        child: Handle,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct ShadowDom {
+    nodes: BTreeMap<Handle, ShadowNode>,
+    root: Handle,
+    next_temp: Handle,
+    mutations: Vec<DomMutation>,
+}
+
+impl ShadowDom {
+    /// Snapshots a host document. Cycles and oversized trees are cut off.
+    pub(crate) fn from_host(host: &dyn JsHost) -> Self {
+        let root = host.root_node().get();
+        let mut nodes: BTreeMap<Handle, ShadowNode> = BTreeMap::new();
+        let mut seen: BTreeSet<Handle> = BTreeSet::new();
+        let mut stack = vec![host.root_node()];
+        while let Some(id) = stack.pop() {
+            let handle = id.get();
+            if handle == NO_HANDLE || !seen.insert(handle) {
+                continue;
+            }
+            if seen.len() > browser_core::ResourceLimits::default().max_dom_nodes {
+                break;
+            }
+            let kind = host.node_kind(id).unwrap_or(NodeKind::Element);
+            let tag = host.node_tag(id).unwrap_or_default();
+            let text = host.node_text(id).unwrap_or_default();
+            let attributes = host.node_attributes(id).into_iter().collect();
+            let child_ids = host.node_children(id);
+            let children: Vec<Handle> = child_ids.iter().map(|child| child.get()).collect();
+            for child in child_ids.into_iter().rev() {
+                stack.push(child);
+            }
+            nodes.insert(
+                handle,
+                ShadowNode {
+                    parent: host.node_parent(id).map(NodeId::get),
+                    children,
+                    kind,
+                    tag,
+                    text,
+                    attributes,
+                    existing: Some(id),
+                },
+            );
+        }
+        Self {
+            nodes,
+            root,
+            next_temp: Handle::MAX,
+            mutations: Vec::new(),
+        }
+    }
+
+    /// Builds a lone document root for tests and empty hosts.
+    #[cfg(test)]
+    pub(crate) fn new_empty(root: NodeId) -> Self {
+        let handle = root.get();
+        let mut nodes: BTreeMap<Handle, ShadowNode> = BTreeMap::new();
+        nodes.insert(
+            handle,
+            ShadowNode {
+                parent: None,
+                children: Vec::new(),
+                kind: NodeKind::Document,
+                tag: String::new(),
+                text: String::new(),
+                attributes: BTreeMap::new(),
+                existing: Some(root),
+            },
+        );
+        Self {
+            nodes,
+            root: handle,
+            next_temp: Handle::MAX,
+            mutations: Vec::new(),
+        }
+    }
+
+    pub(crate) fn mutations(&self) -> &[DomMutation] {
+        &self.mutations
+    }
+
+    pub(crate) fn clear_mutations(&mut self) {
+        self.mutations.clear();
+    }
+
+    /// Text content: own text for a text node, else descendant text nodes
+    /// in document order. Falls back to the node's own stored text when
+    /// there are no text descendants (the state after `set_text`).
+    pub(crate) fn text_content(&self, handle: Handle) -> String {
+        let Some(node) = self.nodes.get(&handle) else {
+            return String::new();
+        };
+        if node.kind == NodeKind::Text {
+            return node.text.clone();
+        }
+        let mut out = String::new();
+        let mut stack: Vec<Handle> = node.children.iter().rev().copied().collect();
+        let limit = self.nodes.len().saturating_add(1);
+        let mut visited = 0usize;
+        while let Some(current) = stack.pop() {
+            visited = visited.saturating_add(1);
+            if visited > limit {
+                break;
+            }
+            let Some(child) = self.nodes.get(&current) else {
+                continue;
+            };
+            if child.kind == NodeKind::Text {
+                out.push_str(&child.text);
+            }
+            for grandchild in child.children.iter().rev() {
+                stack.push(*grandchild);
+            }
+        }
+        if out.is_empty() {
+            node.text.clone()
+        } else {
+            out
+        }
+    }
+
+    pub(crate) fn root(&self) -> Handle {
+        self.root
+    }
+
+    pub(crate) fn node(&self, handle: Handle) -> Option<&ShadowNode> {
+        self.nodes.get(&handle)
+    }
+
+    /// Document-order walk of the connected tree.
+    pub(crate) fn document_order(&self) -> Vec<Handle> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root];
+        let mut seen = BTreeSet::new();
+        while let Some(handle) = stack.pop() {
+            if !seen.insert(handle) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&handle) else {
+                continue;
+            };
+            out.push(handle);
+            for child in node.children.iter().rev() {
+                stack.push(*child);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn element_by_id(&self, id: &str) -> Option<Handle> {
+        self.document_order()
+            .into_iter()
+            .find(|handle| self.attribute(*handle, "id").as_deref() == Some(id))
+    }
+
+    pub(crate) fn query_selector(&self, selector: &str) -> Option<Handle> {
+        self.query_selector_all(selector).into_iter().next()
+    }
+
+    pub(crate) fn query_selector_all(&self, selector: &str) -> Vec<Handle> {
+        self.document_order()
+            .into_iter()
+            .filter(|handle| self.matches(*handle, selector))
+            .collect()
+    }
+
+    pub(crate) fn attribute(&self, handle: Handle, name: &str) -> Option<String> {
+        self.nodes.get(&handle).and_then(|node| {
+            node.attributes
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        })
+    }
+
+    pub(crate) fn create_element(&mut self, tag: &str) -> Handle {
+        // Skip handles already present in the snapshot (temp handles
+        // descend from MAX, so a fresh snapshot's next_temp=MAX would
+        // otherwise collide with the first created element).
+        let mut handle = self.next_temp;
+        while handle > 1 && self.nodes.contains_key(&handle) {
+            handle -= 1;
+        }
+        self.next_temp = handle.saturating_sub(1).max(1);
+        let stored_tag = tag.to_ascii_lowercase();
+        self.nodes.insert(
+            handle,
+            ShadowNode {
+                parent: None,
+                children: Vec::new(),
+                kind: NodeKind::Element,
+                tag: stored_tag.clone(),
+                text: String::new(),
+                attributes: BTreeMap::new(),
+                existing: None,
+            },
+        );
+        self.mutations.push(DomMutation::CreateElement {
+            handle,
+            tag: stored_tag,
+        });
+        handle
+    }
+
+    pub(crate) fn set_text(&mut self, handle: Handle, text: &str) -> bool {
+        let child_handles: Vec<Handle> = match self.nodes.get(&handle) {
+            Some(node) => node.children.clone(),
+            None => return false,
+        };
+        for child in child_handles {
+            if let Some(node) = self.nodes.get_mut(&child) {
+                node.parent = None;
+            }
+        }
+        let ok = if let Some(node) = self.nodes.get_mut(&handle) {
+            node.text = text.to_owned();
+            node.children.clear();
+            true
+        } else {
+            false
+        };
+        if ok {
+            self.mutations.push(DomMutation::SetText {
+                handle,
+                text: text.to_owned(),
+            });
+        }
+        ok
+    }
+
+    pub(crate) fn set_attribute(&mut self, handle: Handle, name: &str, value: &str) -> bool {
+        let ok = match self.nodes.get_mut(&handle) {
+            Some(node) => {
+                node.attributes
+                    .insert(name.to_ascii_lowercase(), value.to_owned());
+                true
+            }
+            None => false,
+        };
+        if ok {
+            self.mutations.push(DomMutation::SetAttribute {
+                handle,
+                name: name.to_ascii_lowercase(),
+                value: value.to_owned(),
+            });
+        }
+        ok
+    }
+
+    pub(crate) fn remove_attribute(&mut self, handle: Handle, name: &str) -> bool {
+        let ok = match self.nodes.get_mut(&handle) {
+            Some(node) => {
+                node.attributes.remove(&name.to_ascii_lowercase());
+                true
+            }
+            None => false,
+        };
+        if ok {
+            self.mutations.push(DomMutation::RemoveAttribute {
+                handle,
+                name: name.to_ascii_lowercase(),
+            });
+        }
+        ok
+    }
+
+    pub(crate) fn append_child(&mut self, parent: Handle, child: Handle) -> bool {
+        if parent == child || !self.nodes.contains_key(&parent) || !self.nodes.contains_key(&child)
+        {
+            return false;
+        }
+        if self.is_ancestor(child, parent) {
+            return false;
+        }
+        if let Some(old_parent) = self.nodes.get(&child).and_then(|node| node.parent) {
+            if let Some(old) = self.nodes.get_mut(&old_parent) {
+                old.children.retain(|candidate| *candidate != child);
+            }
+        }
+        if let Some(node) = self.nodes.get_mut(&child) {
+            node.parent = Some(parent);
+        }
+        if let Some(node) = self.nodes.get_mut(&parent) {
+            if !node.children.contains(&child) {
+                node.children.push(child);
+            }
+        }
+        self.mutations
+            .push(DomMutation::AppendChild { parent, child });
+        true
+    }
+
+    pub(crate) fn remove_child(&mut self, parent: Handle, child: Handle) -> bool {
+        let has_child = self
+            .nodes
+            .get(&parent)
+            .is_some_and(|node| node.children.contains(&child));
+        if !has_child {
+            return false;
+        }
+        if let Some(node) = self.nodes.get_mut(&parent) {
+            node.children.retain(|candidate| *candidate != child);
+        }
+        if let Some(node) = self.nodes.get_mut(&child) {
+            node.parent = None;
+        }
+        self.mutations
+            .push(DomMutation::RemoveChild { parent, child });
+        true
+    }
+
+    fn is_ancestor(&self, ancestor: Handle, node: Handle) -> bool {
+        let mut current = Some(node);
+        let mut hops = 0usize;
+        while let Some(handle) = current {
+            if handle == ancestor {
+                return true;
+            }
+            hops = hops.saturating_add(1);
+            if hops > self.nodes.len() {
+                return false;
+            }
+            current = self.nodes.get(&handle).and_then(|entry| entry.parent);
+        }
+        false
+    }
+
+    fn matches(&self, handle: Handle, selector: &str) -> bool {
+        let Some(node) = self.nodes.get(&handle) else {
+            return false;
+        };
+        if node.kind != NodeKind::Element {
+            return false;
+        }
+        selector
+            .split(',')
+            .any(|part| self.matches_compound(node, part.trim()))
+    }
+
+    fn matches_compound(&self, node: &ShadowNode, selector: &str) -> bool {
+        if selector.is_empty() {
+            return false;
+        }
+        if selector == "*" {
+            return true;
+        }
+        let mut rest = selector;
+        let tag_len = rest.find(['#', '.', '[']).unwrap_or(rest.len());
+        if tag_len > 0 {
+            let tag = &rest[..tag_len];
+            if !node.tag.eq_ignore_ascii_case(tag) {
+                return false;
+            }
+            rest = &rest[tag_len..];
+        }
+        while !rest.is_empty() {
+            if let Some(after_hash) = rest.strip_prefix('#') {
+                let len = after_hash.find(['#', '.', '[']).unwrap_or(after_hash.len());
+                let id = &after_hash[..len];
+                if node.attributes.get("id").map(String::as_str) != Some(id) {
+                    return false;
+                }
+                rest = &after_hash[len..];
+            } else if let Some(after_dot) = rest.strip_prefix('.') {
+                let len = after_dot.find(['#', '.', '[']).unwrap_or(after_dot.len());
+                let class = &after_dot[..len];
+                let has_class = node
+                    .attributes
+                    .get("class")
+                    .is_some_and(|value| value.split_whitespace().any(|item| item == class));
+                if !has_class {
+                    return false;
+                }
+                rest = &after_dot[len..];
+            } else if let Some(after_open) = rest.strip_prefix('[') {
+                let Some(end) = after_open.find(']') else {
+                    return false;
+                };
+                let inner = &after_open[..end];
+                let (name, expected) = match inner.split_once('=') {
+                    Some((name, value)) => (
+                        name.trim(),
+                        Some(value.trim().trim_matches('"').trim_matches('\'')),
+                    ),
+                    None => (inner.trim(), None),
+                };
+                let actual = node
+                    .attributes
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str());
+                match (actual, expected) {
+                    (Some(actual), Some(expected)) if actual != expected => return false,
+                    (None, _) => return false,
+                    _ => {}
+                }
+                rest = &after_open[end + 1..];
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Resolves a shadow handle to a real node while applying a mutation queue.
+pub(crate) fn resolve_handle(
+    handle: Handle,
+    resolved: &BTreeMap<Handle, NodeId>,
+    shadow: &ShadowDom,
+) -> Result<NodeId, JsError> {
+    if let Some(id) = resolved.get(&handle) {
+        return Ok(*id);
+    }
+    if let Some(node) = shadow.node(handle) {
+        if let Some(id) = node.existing {
+            return Ok(id);
+        }
+    }
+    Err(JsError::Host(format!("unresolved DOM handle {handle}")))
+}

@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use browser_core::async_rt::{bounded_channel, BoundedReceiver, BoundedSender};
 use browser_core::{
@@ -19,6 +19,9 @@ use browser_core::{
 };
 use browser_css::{MediaContext, StyleMap};
 use browser_dom::HtmlParser as _;
+use browser_js::{
+    JsEngine, JsError, JsFetchResponse, JsFetchResult, JsHost, JsHostError, JsLimits, QuickJsEngine,
+};
 use browser_layout::LayoutEngine as _;
 #[cfg(feature = "backend-cpu")]
 use browser_paint::cpu::CpuRenderer;
@@ -52,7 +55,9 @@ struct WorkerTab {
 
 struct LoadedPage {
     title: String,
-    document: browser_dom::Document,
+    document: Arc<Mutex<browser_dom::Document>>,
+    engine: Option<Arc<Mutex<QuickJsEngine>>>,
+    js_token: CancellationToken,
     styles: StyleMap,
     base_url: Url,
     surface: PageSurfaceData,
@@ -75,6 +80,209 @@ fn document_title_text(doc: &browser_dom::Document) -> String {
         stack.extend(children);
     }
     String::new()
+}
+
+fn now_ms_pub() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        Err(_) => 0,
+    }
+}
+
+/// Host bridge handed to the JS engine for one page/script turn.
+struct AppJsHost {
+    client: Arc<browser_net::TabbedNetClient>,
+    tab: TabId,
+    token: CancellationToken,
+    runtime: tokio::runtime::Handle,
+    doc: Arc<Mutex<browser_dom::Document>>,
+    origin: Url,
+    pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
+}
+
+impl AppJsHost {
+    fn lock_doc(&self) -> Result<std::sync::MutexGuard<'_, browser_dom::Document>, JsError> {
+        self.doc
+            .lock()
+            .map_err(|_| JsError::Host("document lock poisoned".to_owned()))
+    }
+}
+
+impl JsHost for AppJsHost {
+    fn now_ms(&self) -> u64 {
+        now_ms_pub()
+    }
+
+    fn root_node(&self) -> NodeId {
+        match self.lock_doc() {
+            Ok(doc) => doc.root_id(),
+            Err(_) => NodeId::new(1),
+        }
+    }
+
+    fn document_url(&self) -> Option<Url> {
+        Some(self.origin.clone())
+    }
+
+    fn node_kind(&self, node: NodeId) -> Option<browser_core::NodeKind> {
+        match self.lock_doc() {
+            Ok(doc) => doc.node_kind(node),
+            Err(_) => None,
+        }
+    }
+
+    fn node_tag(&self, node: NodeId) -> Option<String> {
+        let doc = self.lock_doc().ok()?;
+        match doc.node(node).map(|found| &found.payload) {
+            Some(browser_dom::NodePayload::Element(data)) => Some(data.tag.clone()),
+            _ => None,
+        }
+    }
+
+    fn node_parent(&self, node: NodeId) -> Option<NodeId> {
+        match self.lock_doc() {
+            Ok(doc) => doc.parent_id(node),
+            Err(_) => None,
+        }
+    }
+
+    fn node_children(&self, node: NodeId) -> Vec<NodeId> {
+        match self.lock_doc() {
+            Ok(doc) => doc.child_ids(node),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn node_text(&self, node: NodeId) -> Option<String> {
+        match self.lock_doc() {
+            Ok(doc) => doc.text_content(node),
+            Err(_) => None,
+        }
+    }
+
+    fn node_attributes(&self, node: NodeId) -> Vec<(String, String)> {
+        let Ok(doc) = self.lock_doc() else {
+            return Vec::new();
+        };
+        match doc.node(node).map(|found| &found.payload) {
+            Some(browser_dom::NodePayload::Element(data)) => data
+                .attributes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {
+        self.lock_doc()?
+            .create_element(tag)
+            .map_err(|err| JsError::Host(err.to_string()))
+    }
+
+    fn set_text(&mut self, node: NodeId, text: &str) -> Result<(), JsError> {
+        self.lock_doc()?
+            .set_text(node, text)
+            .map_err(|err| JsError::Host(err.to_string()))
+    }
+
+    fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) -> Result<(), JsError> {
+        self.lock_doc()?
+            .set_attribute(node, name, value)
+            .map_err(|err| JsError::Host(err.to_string()))
+    }
+
+    fn remove_attribute(&mut self, node: NodeId, name: &str) -> Result<(), JsError> {
+        self.lock_doc()?
+            .remove_attribute(node, name)
+            .map_err(|err| JsError::Host(err.to_string()))
+    }
+
+    fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), JsError> {
+        self.lock_doc()?
+            .append_existing_child(parent, child)
+            .map_err(|err| JsError::Host(err.to_string()))
+    }
+
+    fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), JsError> {
+        self.lock_doc()?
+            .remove_child(parent, child)
+            .map_err(|err| JsError::Host(err.to_string()))
+    }
+
+    fn console(&mut self, level: browser_js::ConsoleLevel, message: &str) -> Result<(), JsError> {
+        eprintln!("[js:{level:?}] {message}");
+        Ok(())
+    }
+
+    fn request_fetch(
+        &mut self,
+        id: browser_js::FetchId,
+        url: Url,
+        origin: &Url,
+    ) -> Result<(), JsHostError> {
+        if self.token.is_cancelled() {
+            return Err(JsHostError {
+                message: "cancelled".to_owned(),
+            });
+        }
+        let same_origin = url.scheme() == origin.scheme()
+            && url.host_str() == origin.host_str()
+            && url.port_or_known_default() == origin.port_or_known_default();
+        if !same_origin {
+            return Err(JsHostError {
+                message: "cross-origin fetch blocked".to_owned(),
+            });
+        }
+        let client = Arc::clone(&self.client);
+        let pending = Arc::clone(&self.pending);
+        let token = self.token.clone();
+        let tab = self.tab;
+        self.runtime.spawn(async move {
+            let request = browser_core::FetchRequest::get(url);
+            let result = client
+                .fetch_for_tab_ctx(
+                    tab,
+                    &request,
+                    browser_net::client::FetchContext::PageInitiated,
+                    &token,
+                )
+                .await;
+            let js_result = match result {
+                Ok(response) => Ok(JsFetchResponse {
+                    status: response.status,
+                    final_url: response.final_url,
+                    headers: response
+                        .headers
+                        .into_iter()
+                        .filter(|(name, _)| !browser_net::is_sensitive_header(name))
+                        .collect(),
+                    body: response.body,
+                }),
+                Err(err) => Err(err.to_string()),
+            };
+            if let Ok(mut queue) = pending.lock() {
+                queue.push_back(JsFetchResult {
+                    id,
+                    result: js_result,
+                });
+            }
+        });
+        Ok(())
+    }
+
+    fn take_fetch_result(&mut self) -> Option<JsFetchResult> {
+        match self.pending.lock() {
+            Ok(mut queue) => queue.pop_front(),
+            Err(_) => None,
+        }
+    }
+
+    fn request_wakeup(&mut self, _at_ms: u64) {}
+
+    fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
 }
 
 struct Worker {
@@ -200,6 +408,140 @@ impl Worker {
         }
     }
 
+    /// Collects inline and external `<script>` sources in document
+    /// order (bounded counts/sizes; external fetches are
+    /// page-initiated). Returns sources paired with the final URL.
+    fn collect_scripts(
+        &self,
+        doc: &browser_dom::Document,
+        base: &Url,
+        tab: TabId,
+        token: &CancellationToken,
+    ) -> Vec<(String, Url)> {
+        const MAX_SCRIPTS: usize = 32;
+        const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+        const MAX_TOTAL_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+        let mut sources: Vec<(String, Url)> = Vec::new();
+        let mut total_bytes: usize = 0;
+        let mut stack: Vec<NodeId> = vec![doc.root_id()];
+        while let Some(id) = stack.pop() {
+            if sources.len() >= MAX_SCRIPTS {
+                break;
+            }
+            if let Some(node) = doc.node(id) {
+                if let browser_dom::NodePayload::Element(data) = &node.payload {
+                    if data.tag.eq_ignore_ascii_case("script") {
+                        if let Some(src) = data.get_attribute("src") {
+                            if !src.is_empty() {
+                                if let Ok(resolved) = base.join(src) {
+                                    let request = browser_core::FetchRequest::get(resolved);
+                                    if let Ok(response) =
+                                        self.runtime.block_on(self.client.fetch_for_tab_ctx(
+                                            tab,
+                                            &request,
+                                            browser_net::client::FetchContext::PageInitiated,
+                                            token,
+                                        ))
+                                    {
+                                        if response.body.len() <= MAX_SCRIPT_BYTES
+                                            && total_bytes + response.body.len()
+                                                <= MAX_TOTAL_SCRIPT_BYTES
+                                        {
+                                            total_bytes += response.body.len();
+                                            sources.push((
+                                                String::from_utf8_lossy(&response.body)
+                                                    .into_owned(),
+                                                response.final_url,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(text) = doc.text_content(id) {
+                            if !text.trim().is_empty()
+                                && text.len() <= MAX_SCRIPT_BYTES
+                                && total_bytes + text.len() <= MAX_TOTAL_SCRIPT_BYTES
+                            {
+                                total_bytes += text.len();
+                                sources.push((text, base.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut children = doc.child_ids(id);
+            children.reverse();
+            stack.extend(children);
+        }
+        sources
+    }
+
+    /// Runs page scripts against a shared document arc. Returns the
+    /// engine (kept alive for timers/listeners) when scripts ran.
+    fn run_page_scripts(
+        &self,
+        doc_arc: &Arc<Mutex<browser_dom::Document>>,
+        base: &Url,
+        tab: TabId,
+        token: &CancellationToken,
+    ) -> Option<Arc<Mutex<QuickJsEngine>>> {
+        let scripts = {
+            let doc = match doc_arc.lock() {
+                Ok(guard) => guard,
+                Err(poison) => poison.into_inner(),
+            };
+            self.collect_scripts(&doc, base, tab, token)
+        };
+        if scripts.is_empty() {
+            return None;
+        }
+        let mut engine = match QuickJsEngine::new(JsLimits::default()) {
+            Ok(engine) => engine,
+            Err(err) => {
+                eprintln!("browser: JS engine unavailable, skipping scripts: {err}");
+                return None;
+            }
+        };
+        let pending: Arc<Mutex<VecDeque<JsFetchResult>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let mut ran_any = false;
+        for (source, script_origin) in &scripts {
+            ran_any = true;
+            let host = AppJsHost {
+                client: Arc::clone(&self.client),
+                tab,
+                token: token.clone(),
+                runtime: self.runtime.handle().clone(),
+                doc: Arc::clone(doc_arc),
+                origin: script_origin.clone(),
+                pending: Arc::clone(&pending),
+            };
+            if let Err(err) = engine.eval_script(source, base, Box::new(host)) {
+                eprintln!("script error: {err}");
+            }
+        }
+        // Drain timers/fetches registered by the scripts a few turns.
+        for _ in 0..3 {
+            let host = AppJsHost {
+                client: Arc::clone(&self.client),
+                tab,
+                token: token.clone(),
+                runtime: self.runtime.handle().clone(),
+                doc: Arc::clone(doc_arc),
+                origin: base.clone(),
+                pending: Arc::clone(&pending),
+            };
+            if let Err(err) = engine.tick_timers(now_ms_pub(), Box::new(host)) {
+                eprintln!("script timer error: {err}");
+                break;
+            }
+        }
+        if ran_any {
+            Some(Arc::new(Mutex::new(engine)))
+        } else {
+            None
+        }
+    }
+
     fn navigate(&mut self, tab: TabId, url: Url, push_history: bool) {
         let started = std::time::Instant::now();
         self.register_tab(tab);
@@ -249,6 +591,25 @@ impl Worker {
             }
         };
         let title = document_title_text(&doc);
+        // Execute page scripts before style resolution/layout so DOM
+        // mutations are reflected in the first frame. The script token
+        // is registered as the current cancellation token so Stop
+        // during script execution interrupts via the host check.
+        let script_token = CancellationToken::new();
+        self.current_cancel = Some((tab, script_token.clone()));
+        let doc_arc = Arc::new(Mutex::new(doc));
+        let engine_arc = self.run_page_scripts(&doc_arc, &final_url, tab, &script_token);
+        self.current_cancel = None;
+        let doc = match Arc::try_unwrap(doc_arc) {
+            Ok(mutex) => match mutex.into_inner() {
+                Ok(document) => document,
+                Err(poison) => poison.into_inner(),
+            },
+            Err(arc) => match arc.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poison) => poison.into_inner().clone(),
+            },
+        };
         let sheets = load_stylesheets(&doc, &final_url, &self.limits).unwrap_or_default();
         let ctx = MediaContext::new(800.0, 600.0);
         let styles = browser_css::CascadeResolver::new().resolve_tree(
@@ -311,7 +672,9 @@ impl Worker {
         }
         let loaded = LoadedPage {
             title,
-            document: doc,
+            document: Arc::new(Mutex::new(doc)),
+            engine: engine_arc,
+            js_token: script_token,
             styles,
             base_url: final_url.clone(),
             surface,
@@ -360,38 +723,19 @@ impl Worker {
 }
 
 fn worker_loop(
+    client: Arc<browser_net::TabbedNetClient>,
+    runtime: tokio::runtime::Runtime,
     cmd_rx: BoundedReceiver<WorkerCommand>,
     event_tx: BoundedSender<NavEvent>,
     frame_tx: BoundedSender<LoadedPage>,
 ) {
     let limits = ResourceLimits::default();
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            eprintln!("browser worker: cannot start tokio runtime: {err}");
-            return;
-        }
-    };
-    let transport = match browser_net::ReqwestTransport::new(limits) {
-        Ok(transport) => transport,
-        Err(err) => {
-            eprintln!("browser worker: cannot build HTTP transport: {err}");
-            return;
-        }
-    };
     let mut worker = Worker {
         tabs: BTreeMap::new(),
         active: None,
         next_tab: TabIdGenerator::new(),
         limits,
-        client: Arc::new(browser_net::TabbedNetClient::new(
-            Arc::new(transport),
-            limits,
-        )),
+        client,
         runtime,
         cmd_rx,
         pending: VecDeque::new(),
@@ -566,6 +910,8 @@ struct AppDelegate {
     transport: Arc<dyn NavTransport>,
     event_rx: BoundedReceiver<NavEvent>,
     frame_rx: BoundedReceiver<LoadedPage>,
+    js_client: Arc<browser_net::TabbedNetClient>,
+    js_runtime: tokio::runtime::Handle,
     pages: BTreeMap<TabId, LoadedPage>,
     current_tab: Option<TabId>,
     clock: browser_ui::SystemClock,
@@ -584,11 +930,15 @@ impl AppDelegate {
         event_rx: BoundedReceiver<NavEvent>,
         frame_rx: BoundedReceiver<LoadedPage>,
         storage: Option<Arc<browser_storage::JsonStore<browser_storage::FsStorageBackend>>>,
+        js_client: Arc<browser_net::TabbedNetClient>,
+        js_runtime: tokio::runtime::Handle,
     ) -> Self {
         Self {
             transport,
             event_rx,
             frame_rx,
+            js_client,
+            js_runtime,
             pages: BTreeMap::new(),
             current_tab: None,
             clock: browser_ui::SystemClock,
@@ -613,18 +963,19 @@ impl AppDelegate {
         let Some(mut page) = self.pages.remove(&tab) else {
             return;
         };
-        let img_map = Arc::new(collect_img_resources(&page.document));
+        let doc_guard = match page.document.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        let img_map = Arc::new(collect_img_resources(&doc_guard));
         let engine = browser_layout::TaffyLayoutEngine::new_with_img_resource(
             ResourceLimits::default(),
             Arc::new(move |id| img_map.get(&id).copied()),
         );
-        let mut input = browser_layout::LayoutInput::new(
-            page.document.root_id(),
-            viewport,
-            page.styles.clone(),
-        );
+        let mut input =
+            browser_layout::LayoutInput::new(doc_guard.root_id(), viewport, page.styles.clone());
         input.scroll_y = self.scroller.offset();
-        if let Ok(frame) = engine.layout(&page.document, &input) {
+        if let Ok(frame) = engine.layout(&*doc_guard, &input) {
             let content_height = frame
                 .tree
                 .boxes()
@@ -641,6 +992,7 @@ impl AppDelegate {
             page.layout_tree = frame.tree;
             page.viewport = viewport;
         }
+        drop(doc_guard);
         self.pages.insert(tab, page);
     }
 
@@ -718,17 +1070,49 @@ impl WindowDelegate for AppDelegate {
     }
 
     fn content_click(&mut self, state: &UiState, x: f32, y: f32) {
-        let Some(page) = self.current_page() else {
+        let page_snapshot = self.current_page().map(|page| {
+            (
+                page.engine.clone(),
+                Arc::clone(&page.document),
+                page.js_token.clone(),
+                page.base_url.clone(),
+                page.surface.tab,
+                page.layout_tree.clone(),
+            )
+        });
+        let Some((engine_arc, doc_arc, token, base_url, tab, layout_tree)) = page_snapshot else {
             return;
         };
         let doc_x = x;
         // Window coords include the chrome strip at top; page content
         // is translated down by the chrome height in build_frame.
         let doc_y = y - state.layout().total_height() + self.scroller.offset();
-        let Some(node) = page.layout_tree.hit_test(doc_x, doc_y) else {
+        let Some(node) = layout_tree.hit_test(doc_x, doc_y) else {
             return;
         };
-        let Some(url) = resolve_href(&page.document, node, &page.base_url) else {
+        // Run script click listeners first (they may mutate the DOM),
+        // then resolve the anchor href against the current document.
+        if let Some(engine_arc) = engine_arc {
+            let host = AppJsHost {
+                client: Arc::clone(&self.js_client),
+                tab,
+                token,
+                runtime: self.js_runtime.clone(),
+                doc: Arc::clone(&doc_arc),
+                origin: base_url.clone(),
+                pending: Arc::new(Mutex::new(VecDeque::new())),
+            };
+            if let Ok(mut engine) = engine_arc.lock() {
+                if let Err(err) = engine.dispatch_event(node, "click", Box::new(host)) {
+                    eprintln!("browser: script click dispatch error: {err}");
+                }
+            }
+        }
+        let doc_guard = match doc_arc.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        let Some(url) = resolve_href(&doc_guard, node, &base_url) else {
             return;
         };
         if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
@@ -804,6 +1188,34 @@ impl WindowDelegate for AppDelegate {
             let _ = state.activate_tab(tab);
             self.current_tab = Some(tab);
             self.pages.insert(tab, page);
+        }
+        // Drive timers/fetch completions for the current page.
+        let js_work = self.current_page().and_then(|page| {
+            page.engine.as_ref().map(|engine_arc| {
+                (
+                    Arc::clone(engine_arc),
+                    Arc::clone(&page.document),
+                    page.js_token.clone(),
+                    page.base_url.clone(),
+                    page.surface.tab,
+                )
+            })
+        });
+        if let Some((engine_arc, doc_arc, token, base_url, tab)) = js_work {
+            let host = AppJsHost {
+                client: Arc::clone(&self.js_client),
+                tab,
+                token,
+                runtime: self.js_runtime.clone(),
+                doc: doc_arc,
+                origin: base_url,
+                pending: Arc::new(Mutex::new(VecDeque::new())),
+            };
+            if let Ok(mut engine) = engine_arc.lock() {
+                if let Err(err) = engine.tick_timers(now_ms_pub(), Box::new(host)) {
+                    eprintln!("browser: js tick error: {err}");
+                }
+            }
         }
     }
 }
@@ -1094,7 +1506,26 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     let (cmd_tx, cmd_rx) = bounded_channel::<WorkerCommand>(32);
     let (event_tx, event_rx) = bounded_channel::<NavEvent>(32);
     let (frame_tx, frame_rx) = bounded_channel::<LoadedPage>(8);
-    let _worker_thread = std::thread::spawn(move || worker_loop(cmd_rx, event_tx, frame_tx));
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => return Err(format!("cannot start tokio runtime: {err}")),
+    };
+    let runtime_handle = runtime.handle().clone();
+    let transport = match browser_net::ReqwestTransport::new(ResourceLimits::default()) {
+        Ok(transport) => transport,
+        Err(err) => return Err(format!("cannot build HTTP transport: {err}")),
+    };
+    let js_client = Arc::new(browser_net::TabbedNetClient::new(
+        Arc::new(transport),
+        ResourceLimits::default(),
+    ));
+    let worker_client = Arc::clone(&js_client);
+    let _worker_thread =
+        std::thread::spawn(move || worker_loop(worker_client, runtime, cmd_rx, event_tx, frame_tx));
 
     let transport_concrete = Arc::new(ChannelNavTransport { tx: cmd_tx });
     let transport: Arc<dyn NavTransport> = transport_concrete.clone();
@@ -1112,7 +1543,14 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
             state.set_theme(theme);
         }
     }
-    let mut delegate = AppDelegate::new(transport.clone(), event_rx, frame_rx, storage.clone());
+    let mut delegate = AppDelegate::new(
+        transport.clone(),
+        event_rx,
+        frame_rx,
+        storage.clone(),
+        Arc::clone(&js_client),
+        runtime_handle,
+    );
     if let Some(store) = &storage {
         if let Ok(list) = store.load_history() {
             delegate.history = list;

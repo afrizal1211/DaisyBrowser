@@ -15,6 +15,7 @@ browser-core = { path = "../crates/browser-core" }
 browser-dom = { path = "../crates/browser-dom" }
 browser-css = { path = "../crates/browser-css" }
 browser-net = { path = "../crates/browser-net", features = ["test-support"] }
+browser-js = { path = "../crates/browser-js" }
 browser-paint = { path = "../crates/browser-paint", default-features = false, features = ["backend-cpu"] }
 # Direct dep only so display_list can name tiny_skia::Pixmap for
 # CpuRenderer::render (browser-paint does not re-export it). Version
@@ -43,6 +44,11 @@ harness = false
 [[bin]]
 name = "display_list"
 path = "fuzz_targets/display_list.rs"
+harness = false
+
+[[bin]]
+name = "js_eval"
+path = "fuzz_targets/js_eval.rs"
 harness = false
 
 [package.metadata]

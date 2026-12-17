@@ -21,6 +21,7 @@ window = [
 browser-core = { path = "../../crates/browser-core" }
 browser-css = { path = "../../crates/browser-css" }
 browser-dom = { path = "../../crates/browser-dom" }
+browser-js = { version = "0.1.0", path = "../../crates/browser-js" }
 browser-layout = { version = "0.1.0", path = "../../crates/browser-layout" }
 browser-net = { version = "0.1.0", path = "../../crates/browser-net" }
 browser-paint = { path = "../../crates/browser-paint", default-features = false }
