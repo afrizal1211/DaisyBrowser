@@ -1,0 +1,1038 @@
+//! Interactive window wiring (feature `window`): navigation worker
+//! thread, app window delegate, and CPU/GPU frame presenters.
+//!
+//! The worker owns a tokio runtime and performs loads sequentially
+//! (one navigation at a time); results travel back over bounded
+//! channels as `NavEvent`s plus fully laid-out `LoadedPage`s. Tab ids
+//! in the worker are its own allocation space: explicit-tab commands
+//! register the UI-provided id on first sight, while tab-less commands
+//! resolve against the worker's active tab.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use browser_core::async_rt::{bounded_channel, BoundedReceiver, BoundedSender};
+use browser_core::{
+    Bookmark, DomTree, HistoryEntry, NavEvent, NodeId, Rect, ResourceLimits, Size, TabId,
+    TabIdGenerator, UiPreferences, Url,
+};
+use browser_css::{MediaContext, StyleMap};
+use browser_dom::HtmlParser as _;
+use browser_layout::LayoutEngine as _;
+#[cfg(feature = "backend-cpu")]
+use browser_paint::cpu::CpuRenderer;
+use browser_paint::DisplayCommand;
+use browser_ui::{
+    build_chrome_display_list, chrome_geometry, BackendKind, FramePresenter, GpuPreference,
+    NavTransport, PageSurfaceData, ScrollState, SmoothScroller, TabSummary, UiAction, UiError,
+    UiState, WindowConfig, WindowDelegate, STATUS_BAR_HEIGHT,
+};
+use winit::window::Window;
+
+use super::{collect_img_resources, load_stylesheets, resolve_local_path, signature_of};
+
+enum WorkerCommand {
+    NavigateActive { url: Url },
+    NavigateTab { tab: TabId, url: Url },
+    GoBackActive,
+    GoForwardActive,
+    ReloadActive,
+    StopActive,
+    NewTab { url: Option<Url> },
+    CloseTab { tab: TabId },
+    ActivateTab { tab: TabId },
+    Shutdown,
+}
+
+struct WorkerTab {
+    history: Vec<Url>,
+    index: usize,
+}
+
+struct LoadedPage {
+    title: String,
+    document: browser_dom::Document,
+    styles: StyleMap,
+    base_url: Url,
+    surface: PageSurfaceData,
+    layout_tree: browser_layout::LayoutTree,
+    viewport: Size,
+}
+
+fn document_title_text(doc: &browser_dom::Document) -> String {
+    let mut stack: Vec<NodeId> = vec![doc.root_id()];
+    while let Some(id) = stack.pop() {
+        if let Some(node) = doc.node(id) {
+            if let browser_dom::NodePayload::Element(data) = &node.payload {
+                if data.tag.eq_ignore_ascii_case("title") {
+                    return doc.text_content(id).unwrap_or_default().trim().to_owned();
+                }
+            }
+        }
+        let mut children = doc.child_ids(id);
+        children.reverse();
+        stack.extend(children);
+    }
+    String::new()
+}
+
+struct Worker {
+    tabs: BTreeMap<TabId, WorkerTab>,
+    active: Option<TabId>,
+    next_tab: TabIdGenerator,
+    limits: ResourceLimits,
+    client: browser_net::NetClient,
+    runtime: tokio::runtime::Runtime,
+    event_tx: BoundedSender<NavEvent>,
+    frame_tx: BoundedSender<LoadedPage>,
+}
+
+impl Worker {
+    fn register_tab(&mut self, tab: TabId) {
+        self.tabs.entry(tab).or_insert(WorkerTab {
+            history: Vec::new(),
+            index: 0,
+        });
+    }
+
+    fn send_event(&self, event: NavEvent) {
+        let _ = self.event_tx.blocking_send(event);
+    }
+
+    fn fetch_url(&self, url: &Url) -> Result<(Vec<u8>, Url, u16), String> {
+        if url.scheme() == "file" {
+            let path = resolve_local_path(url)?;
+            let bytes = std::fs::read(&path)
+                .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            return Ok((bytes, url.clone(), 200));
+        }
+        if url.scheme() == "http" || url.scheme() == "https" {
+            let request = browser_core::FetchRequest::get(url.clone());
+            let response = self
+                .runtime
+                .block_on(self.client.fetch_with_redirects(&request))
+                .map_err(|err| err.to_string())?;
+            return Ok((response.body, response.final_url, response.status));
+        }
+        Err(format!("unsupported URL scheme: {}", url.scheme()))
+    }
+
+    fn navigate(&mut self, tab: TabId, url: Url, push_history: bool) {
+        self.register_tab(tab);
+        self.active = Some(tab);
+        self.send_event(NavEvent::Started {
+            tab,
+            url: url.clone(),
+        });
+
+        let failed = |worker: &Worker, message: String| {
+            worker.send_event(NavEvent::Failed {
+                tab,
+                url: url.clone(),
+                message,
+            });
+        };
+
+        let (bytes, final_url, status) = match self.fetch_url(&url) {
+            Ok(fetched) => fetched,
+            Err(message) => {
+                failed(self, message);
+                return;
+            }
+        };
+        let html = String::from_utf8_lossy(&bytes).into_owned();
+        let doc = match browser_dom::Html5Parser::new().parse(
+            &html,
+            Some(final_url.clone()),
+            &self.limits,
+        ) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                failed(self, format!("HTML parse failed: {err}"));
+                return;
+            }
+        };
+        let title = document_title_text(&doc);
+        let sheets = load_stylesheets(&doc, &final_url, &self.limits).unwrap_or_default();
+        let ctx = MediaContext::new(800.0, 600.0);
+        let styles = browser_css::CascadeResolver::new().resolve_tree(
+            &doc,
+            &|id| signature_of(&doc, id),
+            &sheets,
+            &ctx,
+        );
+        let img_map = Arc::new(collect_img_resources(&doc));
+        let engine = browser_layout::TaffyLayoutEngine::new_with_img_resource(
+            self.limits,
+            Arc::new(move |id| img_map.get(&id).copied()),
+        );
+        let viewport = Size::new(800.0, 600.0);
+        let input = browser_layout::LayoutInput::new(doc.root_id(), viewport, styles.clone());
+        let frame = match engine.layout(&doc, &input) {
+            Ok(laid_out) => laid_out,
+            Err(err) => {
+                failed(self, format!("layout failed: {err}"));
+                return;
+            }
+        };
+        let content_height = frame
+            .tree
+            .boxes()
+            .values()
+            .map(|layout_box| layout_box.rect.bottom())
+            .fold(0.0f32, f32::max);
+        let surface = PageSurfaceData {
+            tab,
+            display_list: frame.display_list.clone(),
+            scroll: ScrollState::new(0.0, viewport.height, content_height),
+        };
+
+        if push_history {
+            if let Some(entry) = self.tabs.get_mut(&tab) {
+                entry.history.truncate(entry.index + 1);
+                entry.history.push(final_url.clone());
+                entry.index = entry.history.len() - 1;
+            }
+        }
+
+        self.send_event(NavEvent::Committed {
+            tab,
+            url: final_url.clone(),
+            status,
+        });
+        if !title.is_empty() {
+            self.send_event(NavEvent::TitleChanged {
+                tab,
+                title: title.clone(),
+            });
+        }
+        let loaded = LoadedPage {
+            title,
+            document: doc,
+            styles,
+            base_url: final_url.clone(),
+            surface,
+            layout_tree: frame.tree,
+            viewport,
+        };
+        let _ = self.frame_tx.blocking_send(loaded);
+        self.send_event(NavEvent::Finished {
+            tab,
+            url: final_url,
+        });
+    }
+
+    fn navigate_history(&mut self, tab: TabId, delta: i32) {
+        let target: Option<Url> = self.tabs.get(&tab).and_then(|entry| {
+            let next = entry.index as i32 + delta;
+            if next < 0 {
+                None
+            } else {
+                entry.history.get(next as usize).cloned()
+            }
+        });
+        let Some(url) = target else {
+            return;
+        };
+        if let Some(entry) = self.tabs.get_mut(&tab) {
+            let next = entry.index as i32 + delta;
+            if next >= 0 && (next as usize) < entry.history.len() {
+                entry.index = next as usize;
+            }
+        }
+        self.navigate(tab, url, false);
+    }
+
+    fn active_tab(&mut self) -> TabId {
+        match self.active {
+            Some(tab) => tab,
+            None => {
+                let tab = self.next_tab.next_id();
+                self.register_tab(tab);
+                self.active = Some(tab);
+                tab
+            }
+        }
+    }
+}
+
+fn worker_loop(
+    mut cmd_rx: BoundedReceiver<WorkerCommand>,
+    event_tx: BoundedSender<NavEvent>,
+    frame_tx: BoundedSender<LoadedPage>,
+) {
+    let limits = ResourceLimits::default();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("browser worker: cannot start tokio runtime: {err}");
+            return;
+        }
+    };
+    let transport = match browser_net::ReqwestTransport::new(limits) {
+        Ok(transport) => transport,
+        Err(err) => {
+            eprintln!("browser worker: cannot build HTTP transport: {err}");
+            return;
+        }
+    };
+    let mut worker = Worker {
+        tabs: BTreeMap::new(),
+        active: None,
+        next_tab: TabIdGenerator::new(),
+        limits,
+        client: browser_net::NetClient::new(Arc::new(transport), limits),
+        runtime,
+        event_tx,
+        frame_tx,
+    };
+
+    while let Some(command) = cmd_rx.blocking_recv() {
+        match command {
+            WorkerCommand::Shutdown => break,
+            WorkerCommand::NavigateActive { url } => {
+                let tab = worker.active_tab();
+                worker.navigate(tab, url, true);
+            }
+            WorkerCommand::NavigateTab { tab, url } => {
+                worker.navigate(tab, url, true);
+            }
+            WorkerCommand::GoBackActive => {
+                let tab = worker.active_tab();
+                worker.navigate_history(tab, -1);
+            }
+            WorkerCommand::GoForwardActive => {
+                let tab = worker.active_tab();
+                worker.navigate_history(tab, 1);
+            }
+            WorkerCommand::ReloadActive => {
+                let tab = worker.active_tab();
+                let current = worker
+                    .tabs
+                    .get(&tab)
+                    .and_then(|entry| entry.history.get(entry.index).cloned());
+                if let Some(url) = current {
+                    worker.navigate(tab, url, false);
+                }
+            }
+            WorkerCommand::StopActive => {
+                // Loads are synchronous between commands; nothing to stop.
+            }
+            WorkerCommand::NewTab { url } => {
+                let tab = worker.next_tab.next_id();
+                worker.register_tab(tab);
+                worker.active = Some(tab);
+                if let Some(url) = url {
+                    worker.navigate(tab, url, true);
+                }
+            }
+            WorkerCommand::CloseTab { tab } => {
+                worker.tabs.remove(&tab);
+                if worker.active == Some(tab) {
+                    worker.active = worker.tabs.keys().next().copied();
+                }
+            }
+            WorkerCommand::ActivateTab { tab } => {
+                worker.register_tab(tab);
+                worker.active = Some(tab);
+            }
+        }
+    }
+}
+
+struct ChannelNavTransport {
+    tx: BoundedSender<WorkerCommand>,
+}
+
+impl ChannelNavTransport {
+    fn send(&self, command: WorkerCommand) -> Result<(), UiError> {
+        self.tx
+            .blocking_send(command)
+            .map_err(|err| UiError::Dispatch(format!("worker channel: {err}")))
+    }
+
+    fn shutdown(&self) {
+        let _ = self.tx.blocking_send(WorkerCommand::Shutdown);
+    }
+}
+
+impl NavTransport for ChannelNavTransport {
+    fn dispatch(&self, action: &UiAction) -> Result<(), UiError> {
+        match action {
+            UiAction::Navigate { url } => {
+                self.send(WorkerCommand::NavigateActive { url: url.clone() })
+            }
+            UiAction::NavigateTab { tab, url } => self.send(WorkerCommand::NavigateTab {
+                tab: *tab,
+                url: url.clone(),
+            }),
+            UiAction::GoBack => self.send(WorkerCommand::GoBackActive),
+            UiAction::GoForward => self.send(WorkerCommand::GoForwardActive),
+            UiAction::Reload => self.send(WorkerCommand::ReloadActive),
+            UiAction::Stop => self.send(WorkerCommand::StopActive),
+            UiAction::NewTab { url } => self.send(WorkerCommand::NewTab { url: url.clone() }),
+            UiAction::CloseTab { tab } => self.send(WorkerCommand::CloseTab { tab: *tab }),
+            UiAction::ActivateTab { tab } => self.send(WorkerCommand::ActivateTab { tab: *tab }),
+            UiAction::SetBackend { .. } | UiAction::ToggleTheme | UiAction::ContentClick { .. } => {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn translate_commands(commands: &[DisplayCommand], dy: f32) -> Vec<DisplayCommand> {
+    #[allow(unreachable_patterns)]
+    fn shifted_rect(rect: browser_core::Rect, dy: f32) -> browser_core::Rect {
+        browser_core::Rect::new(rect.x, rect.y + dy, rect.width, rect.height)
+    }
+    commands
+        .iter()
+        .map(|command| match command {
+            DisplayCommand::RoundedRect {
+                rect,
+                radius,
+                color,
+            } => DisplayCommand::RoundedRect {
+                rect: shifted_rect(*rect, dy),
+                radius: *radius,
+                color: *color,
+            },
+            DisplayCommand::TextRun {
+                x,
+                y,
+                text,
+                color,
+                font_size,
+            } => DisplayCommand::TextRun {
+                x: *x,
+                y: y + dy,
+                text: text.clone(),
+                color: *color,
+                font_size: *font_size,
+            },
+            DisplayCommand::Image {
+                dest,
+                resource,
+                opacity,
+            } => DisplayCommand::Image {
+                dest: shifted_rect(*dest, dy),
+                resource: *resource,
+                opacity: *opacity,
+            },
+            DisplayCommand::PushClip { rect } => DisplayCommand::PushClip {
+                rect: shifted_rect(*rect, dy),
+            },
+            other => other.clone(),
+        })
+        .collect()
+}
+
+fn resolve_href(doc: &browser_dom::Document, node: NodeId, base: &Url) -> Option<Url> {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if let Some(found) = doc.node(id) {
+            if let browser_dom::NodePayload::Element(data) = &found.payload {
+                if let Some(href) = data.get_attribute("href") {
+                    if !href.is_empty() {
+                        return base.join(href).ok();
+                    }
+                }
+            }
+        }
+        current = doc.parent_id(id);
+    }
+    None
+}
+
+struct AppDelegate {
+    transport: Arc<dyn NavTransport>,
+    event_rx: BoundedReceiver<NavEvent>,
+    frame_rx: BoundedReceiver<LoadedPage>,
+    pages: BTreeMap<TabId, LoadedPage>,
+    current_tab: Option<TabId>,
+    clock: browser_ui::SystemClock,
+    titles: BTreeMap<TabId, String>,
+    skip_next_commit: bool,
+    scroller: SmoothScroller,
+    storage: Option<Arc<browser_storage::JsonStore<browser_storage::FsStorageBackend>>>,
+    history: Vec<HistoryEntry>,
+    #[allow(dead_code)]
+    bookmarks: Vec<Bookmark>,
+}
+
+impl AppDelegate {
+    fn new(
+        transport: Arc<dyn NavTransport>,
+        event_rx: BoundedReceiver<NavEvent>,
+        frame_rx: BoundedReceiver<LoadedPage>,
+        storage: Option<Arc<browser_storage::JsonStore<browser_storage::FsStorageBackend>>>,
+    ) -> Self {
+        Self {
+            transport,
+            event_rx,
+            frame_rx,
+            pages: BTreeMap::new(),
+            current_tab: None,
+            clock: browser_ui::SystemClock,
+            titles: BTreeMap::new(),
+            skip_next_commit: false,
+            scroller: SmoothScroller::new(0.0),
+            storage,
+            history: Vec::new(),
+            bookmarks: Vec::new(),
+        }
+    }
+
+    fn current_page(&self) -> Option<&LoadedPage> {
+        let tab = self.current_tab?;
+        self.pages.get(&tab)
+    }
+
+    fn relayout_loaded(&mut self, viewport: Size) {
+        let Some(tab) = self.current_tab else {
+            return;
+        };
+        let Some(mut page) = self.pages.remove(&tab) else {
+            return;
+        };
+        let img_map = Arc::new(collect_img_resources(&page.document));
+        let engine = browser_layout::TaffyLayoutEngine::new_with_img_resource(
+            ResourceLimits::default(),
+            Arc::new(move |id| img_map.get(&id).copied()),
+        );
+        let mut input = browser_layout::LayoutInput::new(
+            page.document.root_id(),
+            viewport,
+            page.styles.clone(),
+        );
+        input.scroll_y = self.scroller.offset();
+        if let Ok(frame) = engine.layout(&page.document, &input) {
+            let content_height = frame
+                .tree
+                .boxes()
+                .values()
+                .map(|layout_box| layout_box.rect.bottom())
+                .fold(0.0f32, f32::max);
+            self.scroller
+                .set_max_offset((content_height - viewport.height).max(0.0));
+            page.surface = PageSurfaceData {
+                tab: page.surface.tab,
+                display_list: frame.display_list,
+                scroll: self.scroller.to_scroll_state(viewport.height),
+            };
+            page.layout_tree = frame.tree;
+            page.viewport = viewport;
+        }
+        self.pages.insert(tab, page);
+    }
+
+    fn ensure_layout(&mut self, viewport: Size) {
+        let needs = match self.current_page() {
+            Some(page) => {
+                page.viewport != viewport
+                    || (page.surface.scroll.offset_y - self.scroller.offset()).abs() > 0.001
+            }
+            None => false,
+        };
+        if needs {
+            self.relayout_loaded(viewport);
+        }
+    }
+
+    fn save_prefs(&self, state: &UiState) {
+        if let Some(store) = &self.storage {
+            let theme = state.theme();
+            let prefs = UiPreferences {
+                dark_theme: theme.dark,
+                glass_opacity: theme.glass_opacity,
+                reduce_transparency: theme.reduce_transparency,
+                font_scale_percent: 100,
+                restore_session: false,
+            };
+            if let Err(err) = store.save_preferences(&prefs) {
+                eprintln!("browser: cannot save preferences: {err}");
+            }
+            if let Err(err) = store.save_bookmarks(&self.bookmarks) {
+                eprintln!("browser: cannot save bookmarks: {err}");
+            }
+        }
+    }
+}
+
+impl WindowDelegate for AppDelegate {
+    fn build_frame(&mut self, state: &UiState, viewport: Size) -> PageSurfaceData {
+        let geometry = chrome_geometry(state, viewport);
+        let dy = geometry.tab_bar.height + geometry.toolbar.height;
+        let page_viewport = Size::new(
+            viewport.width,
+            (viewport.height - dy - STATUS_BAR_HEIGHT).max(0.0),
+        );
+        self.ensure_layout(page_viewport);
+        let mut list = build_chrome_display_list(state, viewport);
+        let (tab, scroll) = match self.current_page() {
+            Some(page) => {
+                // Clip page content to the area below the chrome and
+                // above the status bar so it cannot paint over either.
+                let clipped = page_viewport.height > 0.0 && viewport.width > 0.0;
+                if clipped {
+                    list.push(DisplayCommand::PushClip {
+                        rect: Rect::new(0.0, dy, viewport.width, page_viewport.height),
+                    });
+                }
+                for command in translate_commands(page.surface.display_list.commands(), dy) {
+                    list.push(command);
+                }
+                if clipped {
+                    list.push(DisplayCommand::PopClip);
+                }
+                (page.surface.tab, page.surface.scroll)
+            }
+            None => (
+                state.active_tab_id().unwrap_or_else(|| TabId::new(0)),
+                self.scroller.to_scroll_state(page_viewport.height),
+            ),
+        };
+        PageSurfaceData {
+            tab,
+            display_list: list,
+            scroll,
+        }
+    }
+
+    fn content_click(&mut self, state: &UiState, x: f32, y: f32) {
+        let Some(page) = self.current_page() else {
+            return;
+        };
+        let doc_x = x;
+        // Window coords include the chrome strip at top; page content
+        // is translated down by the chrome height in build_frame.
+        let doc_y = y - state.layout().total_height() + self.scroller.offset();
+        let Some(node) = page.layout_tree.hit_test(doc_x, doc_y) else {
+            return;
+        };
+        let Some(url) = resolve_href(&page.document, node, &page.base_url) else {
+            return;
+        };
+        if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
+            eprintln!("browser: navigation dispatch failed: {err}");
+        }
+    }
+
+    fn scroll(&mut self, _state: &UiState, delta: f32) {
+        self.scroller.scroll_by(delta);
+    }
+
+    fn action(&mut self, state: &mut UiState, action: &UiAction) {
+        match action {
+            UiAction::Navigate { url } => {
+                state.set_address_bar_text(url.to_string());
+            }
+            UiAction::ToggleTheme => {
+                self.save_prefs(state);
+            }
+            UiAction::Reload | UiAction::GoBack | UiAction::GoForward => {
+                self.skip_next_commit = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self, state: &mut UiState) {
+        self.scroller.tick(&self.clock);
+        loop {
+            match self.event_rx.try_recv() {
+                Ok(NavEvent::Committed { tab, url, .. }) => {
+                    if self.skip_next_commit {
+                        self.skip_next_commit = false;
+                    } else {
+                        self.history.push(HistoryEntry {
+                            url,
+                            title: self.titles.get(&tab).cloned().unwrap_or_default(),
+                            visited_at_unix_ms: browser_net::now_unix_ms(),
+                            tab: Some(tab),
+                        });
+                        if let Some(store) = &self.storage {
+                            if let Err(err) = store.save_history(&self.history) {
+                                eprintln!("browser: cannot save history: {err}");
+                            }
+                        }
+                    }
+                }
+                Ok(NavEvent::TitleChanged { tab, title }) => {
+                    self.titles.insert(tab, title);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        while let Ok(page) = self.frame_rx.try_recv() {
+            let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
+            self.scroller.set_max_offset(max);
+            let tab = page.surface.tab;
+            // Sync UiState with the worker tab so tab switching in the
+            // chrome matches the page being shown. Worker and UI tab id
+            // spaces can diverge after Ctrl+T; the worker id wins for
+            // the loaded page's tab (documented Fase 4 limitation).
+            let exists = state.tabs().any(|summary| summary.id == tab);
+            if !exists {
+                state.add_tab(TabSummary {
+                    id: tab,
+                    title: page.title.clone(),
+                    url: Some(page.base_url.clone()),
+                    loading: false,
+                    favicon: None,
+                });
+            }
+            let _ = state.activate_tab(tab);
+            self.current_tab = Some(tab);
+            self.pages.insert(tab, page);
+        }
+    }
+}
+
+fn storage_root_path() -> Result<PathBuf, String> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        // Per XDG spec, relative paths are invalid and must be ignored.
+        let xdg_path = PathBuf::from(&xdg);
+        if xdg_path.is_absolute() {
+            return Ok(xdg_path.join("browser"));
+        }
+    }
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_owned())?;
+    if home.is_empty() {
+        return Err("HOME is empty".to_owned());
+    }
+    Ok(PathBuf::from(home).join(".config").join("browser"))
+}
+
+fn open_storage() -> Option<Arc<browser_storage::JsonStore<browser_storage::FsStorageBackend>>> {
+    match storage_root_path() {
+        Ok(root) => Some(Arc::new(browser_storage::JsonStore::new(
+            browser_storage::FsStorageBackend::new(root),
+        ))),
+        Err(err) => {
+            eprintln!("browser: storage unavailable ({err}); running without persistence");
+            None
+        }
+    }
+}
+
+#[cfg(feature = "backend-cpu")]
+struct CpuPresenter {
+    surface: std::sync::Mutex<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    inner: std::sync::Mutex<CpuInner>,
+    // Kept alive until after the surface drops (declared last).
+    #[allow(dead_code)]
+    context: softbuffer::Context<Arc<Window>>,
+}
+
+#[cfg(feature = "backend-cpu")]
+struct CpuInner {
+    renderer: CpuRenderer,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(feature = "backend-cpu")]
+impl CpuPresenter {
+    fn new(window: Arc<Window>, width: u32, height: u32) -> Result<Self, UiError> {
+        let context = softbuffer::Context::new(Arc::clone(&window))
+            .map_err(|err| UiError::Present(format!("softbuffer context: {err}")))?;
+        let mut surface = softbuffer::Surface::new(&context, window)
+            .map_err(|err| UiError::Present(format!("softbuffer surface: {err}")))?;
+        let nonzero = |value: u32| {
+            std::num::NonZeroU32::new(value)
+                .ok_or_else(|| UiError::Present("zero surface dimension".to_owned()))
+        };
+        surface
+            .resize(nonzero(width)?, nonzero(height)?)
+            .map_err(|err| UiError::Present(format!("softbuffer resize: {err}")))?;
+        let mut renderer =
+            CpuRenderer::new(width, height).map_err(|err| UiError::Paint(err.to_string()))?;
+        let _ = renderer.load_system_font();
+        Ok(Self {
+            context,
+            surface: std::sync::Mutex::new(surface),
+            inner: std::sync::Mutex::new(CpuInner {
+                renderer,
+                width,
+                height,
+            }),
+        })
+    }
+}
+
+#[cfg(feature = "backend-cpu")]
+impl FramePresenter for CpuPresenter {
+    fn present(&self, surface: &PageSurfaceData) -> Result<browser_paint::FrameStatus, UiError> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| UiError::Present("presenter lock poisoned".to_owned()))?;
+        let pixmap = inner
+            .renderer
+            .render_to_owned_pixmap(&surface.display_list)
+            .map_err(|err| UiError::Paint(err.to_string()))?;
+        let pixels = pixmap.data().to_vec();
+        drop(inner);
+
+        let mut buffer_surface = self
+            .surface
+            .lock()
+            .map_err(|_| UiError::Present("surface lock poisoned".to_owned()))?;
+        let mut buffer = buffer_surface
+            .buffer_mut()
+            .map_err(|err| UiError::Present(format!("softbuffer buffer: {err}")))?;
+        for (index, dst) in buffer.iter_mut().enumerate() {
+            let Some(src) = pixels.get(index * 4..index * 4 + 4) else {
+                continue;
+            };
+            *dst = ((u32::from(src[3])) << 24)
+                | ((u32::from(src[0])) << 16)
+                | ((u32::from(src[1])) << 8)
+                | u32::from(src[2]);
+        }
+        buffer
+            .present()
+            .map_err(|err| UiError::Present(format!("softbuffer present: {err}")))?;
+        Ok(browser_paint::FrameStatus::Presented)
+    }
+
+    fn resize(&self, width: u32, height: u32) -> Result<browser_paint::FrameStatus, UiError> {
+        if width == 0 || height == 0 {
+            return Ok(browser_paint::FrameStatus::Skipped);
+        }
+        let nonzero = |value: u32| {
+            std::num::NonZeroU32::new(value)
+                .ok_or_else(|| UiError::Present("zero surface dimension".to_owned()))
+        };
+        {
+            let mut buffer_surface = self
+                .surface
+                .lock()
+                .map_err(|_| UiError::Present("surface lock poisoned".to_owned()))?;
+            buffer_surface
+                .resize(nonzero(width)?, nonzero(height)?)
+                .map_err(|err| UiError::Present(format!("softbuffer resize: {err}")))?;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| UiError::Present("presenter lock poisoned".to_owned()))?;
+        inner
+            .renderer
+            .resize(width, height)
+            .map_err(|err| UiError::Paint(err.to_string()))?;
+        inner.width = width;
+        inner.height = height;
+        Ok(browser_paint::FrameStatus::Reconfigured)
+    }
+}
+
+#[cfg(feature = "backend-gpu")]
+struct GpuPresenter {
+    // Drop order is declaration order: the renderer (holding the
+    // surface) drops FIRST, and _window/_instance drop last, so the
+    // native window outlives the surface it backs (safety contract of
+    // create_surface_from_raw).
+    inner: std::sync::Mutex<GpuInner>,
+    _instance: wgpu::Instance,
+    _window: Arc<Window>,
+}
+
+#[cfg(feature = "backend-gpu")]
+struct GpuInner {
+    renderer: browser_paint::gpu::GpuRenderer,
+    #[allow(dead_code)]
+    width: u32,
+    #[allow(dead_code)]
+    height: u32,
+}
+
+#[cfg(feature = "backend-gpu")]
+impl GpuPresenter {
+    fn new(window: Arc<Window>, width: u32, height: u32, high_perf: bool) -> Result<Self, UiError> {
+        use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let display = window
+            .display_handle()
+            .map_err(|err| UiError::Present(format!("display handle: {err}")))?;
+        let window_handle = window
+            .window_handle()
+            .map_err(|err| UiError::Present(format!("window handle: {err}")))?;
+        // SAFETY: the Arc<Window> is kept alive in this presenter for
+        // as long as the surface exists (the `_window` field).
+        let surface = unsafe {
+            browser_paint::gpu::GpuRenderer::create_surface_from_raw(
+                &instance,
+                display.as_raw(),
+                window_handle.as_raw(),
+            )
+        }
+        .map_err(|err| UiError::Present(err.to_string()))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|err| UiError::Present(format!("tokio runtime: {err}")))?;
+        let renderer = runtime
+            .block_on(browser_paint::gpu::GpuRenderer::new_with_config(
+                &instance,
+                surface,
+                width,
+                height,
+                browser_paint::gpu::GpuConfig {
+                    high_perf,
+                    transparent_surface: true,
+                },
+            ))
+            .map_err(|err| UiError::Present(err.to_string()))?;
+        Ok(Self {
+            _window: window,
+            _instance: instance,
+            inner: std::sync::Mutex::new(GpuInner {
+                renderer,
+                width,
+                height,
+            }),
+        })
+    }
+}
+
+#[cfg(feature = "backend-gpu")]
+impl FramePresenter for GpuPresenter {
+    fn present(&self, surface: &PageSurfaceData) -> Result<browser_paint::FrameStatus, UiError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| UiError::Present("presenter lock poisoned".to_owned()))?;
+        inner
+            .renderer
+            .render(&surface.display_list)
+            .map_err(|err| UiError::Paint(err.to_string()))
+    }
+
+    fn resize(&self, width: u32, height: u32) -> Result<browser_paint::FrameStatus, UiError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| UiError::Present("presenter lock poisoned".to_owned()))?;
+        let status = inner.renderer.resize(width, height);
+        inner.width = width;
+        inner.height = height;
+        Ok(status)
+    }
+}
+
+#[cfg(feature = "backend-cpu")]
+fn make_cpu_presenter(
+    window: Arc<Window>,
+    width: u32,
+    height: u32,
+) -> Result<Box<dyn FramePresenter>, UiError> {
+    Ok(Box::new(CpuPresenter::new(window, width, height)?))
+}
+
+#[cfg(not(feature = "backend-cpu"))]
+fn make_cpu_presenter(
+    _window: Arc<Window>,
+    _width: u32,
+    _height: u32,
+) -> Result<Box<dyn FramePresenter>, UiError> {
+    Err(UiError::BackendUnavailable(
+        "cpu presenter requires backend-cpu feature".to_owned(),
+    ))
+}
+
+#[cfg(feature = "backend-gpu")]
+fn make_gpu_presenter(
+    window: Arc<Window>,
+    width: u32,
+    height: u32,
+    high_perf: bool,
+) -> Result<Box<dyn FramePresenter>, UiError> {
+    Ok(Box::new(GpuPresenter::new(
+        window, width, height, high_perf,
+    )?))
+}
+
+#[cfg(not(feature = "backend-gpu"))]
+fn make_gpu_presenter(
+    _window: Arc<Window>,
+    _width: u32,
+    _height: u32,
+    _high_perf: bool,
+) -> Result<Box<dyn FramePresenter>, UiError> {
+    Err(UiError::BackendUnavailable(
+        "gpu presenter requires backend-gpu feature".to_owned(),
+    ))
+}
+
+pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String> {
+    let (cmd_tx, cmd_rx) = bounded_channel::<WorkerCommand>(32);
+    let (event_tx, event_rx) = bounded_channel::<NavEvent>(32);
+    let (frame_tx, frame_rx) = bounded_channel::<LoadedPage>(8);
+    let _worker_thread = std::thread::spawn(move || worker_loop(cmd_rx, event_tx, frame_tx));
+
+    let transport_concrete = Arc::new(ChannelNavTransport { tx: cmd_tx });
+    let transport: Arc<dyn NavTransport> = transport_concrete.clone();
+
+    let storage = open_storage();
+    let mut state = UiState::new();
+    state.set_backend(options.backend);
+    state.set_gpu_preference(options.gpu_preference);
+    if let Some(store) = &storage {
+        if let Ok(Some(prefs)) = store.load_preferences() {
+            let mut theme = state.theme();
+            theme.dark = prefs.dark_theme;
+            theme.glass_opacity = prefs.glass_opacity;
+            theme.reduce_transparency = prefs.reduce_transparency;
+            state.set_theme(theme);
+        }
+    }
+    let mut delegate = AppDelegate::new(transport.clone(), event_rx, frame_rx, storage.clone());
+    if let Some(store) = &storage {
+        if let Ok(list) = store.load_history() {
+            delegate.history = list;
+        }
+        if let Ok(list) = store.load_bookmarks() {
+            delegate.bookmarks = list;
+        }
+    }
+    if let Some(url) = &options.url {
+        state.open_tab(Some(url.clone()));
+        if let Err(err) = transport.dispatch(&UiAction::Navigate { url: url.clone() }) {
+            eprintln!("browser: initial navigation dispatch failed: {err}");
+        }
+    }
+
+    let config = WindowConfig {
+        title: "Browser".to_owned(),
+        width: options.viewport_width as u32,
+        height: options.viewport_height as u32,
+        transparent: true,
+    };
+    let backend = options.backend;
+    let high_perf = matches!(options.gpu_preference, GpuPreference::HighPerformance);
+    let result = browser_ui::run_window_loop(
+        config,
+        state,
+        transport,
+        Box::new(delegate),
+        move |window, width, height| match backend {
+            BackendKind::Cpu => make_cpu_presenter(window, width, height),
+            BackendKind::Gpu => make_gpu_presenter(window, width, height, high_perf),
+        },
+    );
+    transport_concrete.shutdown();
+    result.map_err(|err| err.to_string())
+}

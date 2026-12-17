@@ -50,10 +50,10 @@ feature.
 | `browser-dom` | `browser-core` | `DomError`, arena-backed `Document` implementing `DomTree`; Fase 2: `Html5Parser` (custom tolerant tokenizer/tree-builder) + internal `builder` helpers. |
 | `browser-css` | `browser-core` only | `CssError`, `Specificity`, typed property enums, `ComputedStyle`, `StyleMap`; Fase 2: `StandardCssParser`, selector/media/value modules, `CascadeResolver` (cascade + inheritance over `&dyn DomTree` via signature callback). Must not depend on `browser-dom`. |
 | `browser-layout` | `browser-core`, `browser-css`, `browser-paint` (default features off), `taffy` 0.17 (std/taffy_tree/flexbox/block_layout), `cosmic-text` 0.19 (std/monospace_fallback, no C fontconfig) | `LayoutInput`, `LayoutBox`, `LayoutTree`, `LayoutFrame`, `LayoutEngine` trait over `&dyn DomTree`; Fase 3: `TaffyLayoutEngine` (taffy backend + cosmic-text shaping, deterministic fallback) emitting a back-to-front `DisplayList`. No taffy/cosmic types in the public API. |
-| `browser-paint` | `browser-core`, `thiserror` | `DisplayList`, `DisplayCommand`, `FrameStatus`, `PaintError`; `cpu` and `gpu` modules behind features. No `winit` dependency. |
+| `browser-paint` | `browser-core`, `thiserror`, `tiny-skia` + `fontdue` (`backend-cpu`), `wgpu`/`bytemuck`/`raw-window-handle` (`backend-gpu`) | `DisplayList`, `DisplayCommand`, `FrameStatus`, `PaintError`; `cpu` (tiny-skia rasterizer with fontdue text + image registry) and `gpu` (wgpu SDF rounded rects, scissor clips, `GpuConfig`) modules behind features. No `winit` dependency. |
 | `browser-js` | (stub) | `ScriptEngine` trait, `JsValue`, `JsError`, `NullScriptEngine`. |
-| `browser-ui` | `browser-core`, `browser-paint` (default features off) | `UiError`, `ChromeTheme`, `ChromeLayout`, `UiState`, `UiAction`, transport/presenter/clock traits. No `wgpu`, no `browser-layout` dependency. |
-| `browser` (app bin) | `browser-core`, `browser-paint`, `browser-ui` (dev-only: `browser-dom`, `browser-css` for integration tests) | Application entry point. |
+| `browser-ui` | `browser-core`, `browser-paint` (default features off), `winit` (optional, feature `window`) | `UiError`, `ChromeTheme`, `ChromeLayout`, `UiState`, `UiAction`, transport/presenter/clock traits; Fase 4: glass `chrome`, smooth `scroll`, address-bar `input`, and the `winit` event loop (`window`, feature-gated). No `wgpu`, no `browser-layout` dependency. |
+| `browser` (app bin) | `browser-core`, `browser-css`, `browser-dom`, `browser-layout`, `browser-net`, `browser-paint`, `browser-storage`, `browser-ui` (+ optional `winit`/`softbuffer`/`tokio` behind `window`, `wgpu` behind `backend-gpu`) | Application entry point: headless-dump pipeline and, behind `--features window`, the interactive window with worker thread and CPU/GPU presenters. |
 
 Forbidden edges, enforced by the manifests:
 
@@ -74,7 +74,8 @@ edge exists solely under `[dev-dependencies]`.)
 
 Locked versions include `wgpu 31.0.1`, `tiny-skia 0.12.0`, `tokio 1.54.2`,
 `url 2.5.9`, `thiserror 2.0.21`, `serde 1.0.230`, `bytemuck 1.25.2`,
-`raw-window-handle 0.6.2`, `taffy 0.17.0`, and `cosmic-text 0.19.0`.
+`raw-window-handle 0.6.2`, `taffy 0.17.0`, `cosmic-text 0.19.0`,
+`winit 0.30.13`, `softbuffer 0.4.8`, and `fontdue 0.9.5`.
 
 ## DisplayList contract
 
@@ -92,9 +93,9 @@ Contract rules:
 - Commands are stored and painted back-to-front: the first command is the
   furthest back, and later commands draw over earlier ones.
 - `PushClip` and `PopClip` are expected to be correctly paired in stack
-  order by the layout emitter. Phase 0 backends are lenient: the CPU path
-  ignores an unbalanced `PopClip`, and the GPU path ignores clip commands
-  entirely.
+  order by the layout emitter. Backends are lenient: the CPU path
+  ignores an unbalanced `PopClip`; the GPU path applies clips as
+  clamped scissor rects per segment.
 - Because the enum is `#[non_exhaustive]`, consumers outside `browser-paint`
   must include a wildcard arm; new variants may be added without a breaking
   change for downstream matches.
@@ -138,8 +139,9 @@ fallback chain:
   `HighPerformance` is an explicit opt-in exposed through `browser-ui`'s
   `GpuPreference` (forwarded to paint; the UI itself never depends on
   `wgpu`).
-- Surface alpha: try `CompositeAlphaMode::PreMultiplied`, then
-  `PostMultiplied`, then `Auto`.
+- Surface alpha: with `GpuConfig::transparent_surface` (the glass UI
+  default) try `CompositeAlphaMode::PreMultiplied`, then
+  `PostMultiplied`, then `Auto`; opaque configs try `Auto` first.
 - Present mode: try `AutoVsync`, then fall back to `Fifo`.
 - `desired_maximum_frame_latency` is 2, so at most two frames may be in
   flight, which bounds input-to-photon latency on a 165 Hz display.
@@ -257,14 +259,12 @@ Phase 0 is contracts and stubs, not a working browser:
   uses a polynomial DP (no exponential backtracking); pseudo-classes
   never match in Fase 2. `browser-layout` still provides only
   `LayoutTree` queries over the trait surface.
-- The GPU backend is a partial implementation: `TextRun`, `Image`, and clip
-  (`PushClip`/`PopClip`) commands are no-ops on GPU in Phase 0. Rounded
-  rectangles are the only command actually drawn by the GPU path. The CPU
-  path likewise no-ops `TextRun`/`Image` (tiny-skia has no text rasterizer
-  without fonts, and images have no registry yet), does not clear the
-  caller's pixmap, while the GPU path clears to transparent black each
-  frame; clearing/clip semantics must be unified before layout emits
-  clips, text, or images.
+- Paint backends (Fase 4): the CPU path rasterizes rounded rects,
+  fontdue text, registered images, and clip masks; it does not clear
+  the caller's pixmap. The GPU path draws SDF rounded rects with
+  scissor clips and clears to transparent black each frame; GPU
+  `TextRun`/`Image` remain a documented staged fallback (no glyph
+  atlas/texture pipeline yet), so text is invisible on the GPU path.
 - `browser-js` ships `NullScriptEngine` only. Scripts do not execute; the
   real engine is planned for Phase 5.
 - The fuzz crate is a set of plain stdin-driven binaries that exercise
@@ -297,6 +297,26 @@ Phase 0 is contracts and stubs, not a working browser:
   frozen `DomTree` trait exposes no attributes. The app's
   `--headless-dump` pipeline (local path/`file://` -> DOM -> CSS ->
   layout) prints the tree dump and display-list summary.
+- Fase 4 completed both paint backends and added the interactive
+  window (feature `window`, off by default so the headless build
+  links anywhere): CPU rasterizes text via fontdue (system-font
+  loading inside paint, no font files needed by callers) and images
+  via a `DecodedImage` registry with nearest-neighbor premultiplied
+  blending; GPU draws SDF rounded rects in clip-segmented passes with
+  clamped fixed-function scissor rects (`PushClip`/`PopClip`) and a
+  `GpuConfig` (power preference + transparent-surface alpha chain).
+  GPU `TextRun`/`Image` remain a documented staged fallback (no glyph
+  atlas/texture pipeline yet). The UI gained a transparent-glass
+  chrome generator, clock-driven smooth scrolling, an address-bar
+  editor, and a winit event loop behind the `FramePresenter` trait
+  (no wgpu in the UI crate). The app wires a worker thread (tokio,
+  bounded `NavCommand`/`NavEvent` channels plus a loaded-page
+  channel), `ContentClick` -> `LayoutTree::hit_test` -> ancestor
+  `href` resolution -> `Navigate`, softbuffer CPU and wgpu GPU
+  presenters behind `--features window`, and XDG persistence
+  (preferences/bookmarks/history via `JsonStore` on
+  `FsStorageBackend`). Requesting an uncompiled backend fails with
+  `UiError::BackendUnavailable` and a non-zero exit.
   Still open: cookie `Domain` verification against the request host,
   cache `Vary`/`Authorization` separation, directory fsync after
   rename, and a private/loopback-address policy decision.

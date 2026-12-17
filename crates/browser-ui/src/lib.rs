@@ -14,6 +14,25 @@ use browser_core::{Color, ResourceId, TabId, Url};
 use browser_paint::{DisplayList, FrameStatus};
 use thiserror::Error;
 
+/// Transparent-glass chrome display-list generation and hit testing.
+pub mod chrome;
+/// Address-bar text editing and shortcut mapping.
+pub mod input;
+/// Clock-driven smooth scrolling.
+pub mod scroll;
+/// `winit` event loop hosting (feature `window`).
+#[cfg(feature = "window")]
+pub mod window;
+
+pub use chrome::{
+    build_chrome_display_list, chrome_geometry, hit_test_chrome, ChromeGeometry, ChromeHit,
+    STATUS_BAR_HEIGHT,
+};
+pub use input::{cycle_tab, shortcut_action, AddressBarEditor, AddressBarKeyOutcome};
+pub use scroll::SmoothScroller;
+#[cfg(feature = "window")]
+pub use window::{run_window_loop, BasicDelegate, WindowConfig, WindowDelegate};
+
 /// Errors reported by the UI layer.
 #[derive(Debug, Error)]
 pub enum UiError {
@@ -27,6 +46,8 @@ pub enum UiError {
     Present(String),
     #[error("paint failed: {0}")]
     Paint(String),
+    #[error("backend unavailable: {0}")]
+    BackendUnavailable(String),
 }
 
 /// Which paint backend the chrome asks the app to use.
@@ -303,6 +324,13 @@ pub enum UiAction {
     },
     /// Toggle dark/light chrome theme.
     ToggleTheme,
+    /// A click on the page surface at viewport coordinates.
+    ContentClick {
+        /// Viewport x in pixels.
+        x: f32,
+        /// Viewport y in pixels.
+        y: f32,
+    },
 }
 
 /// Whole chrome state (no rendering performed here).
@@ -587,6 +615,9 @@ pub mod mock {
         }
     }
 
+    /// Alias using the Fase 4 naming for the counting presenter.
+    pub type RecordingPresenter = MockFramePresenter;
+
     /// Counts presented frames; resizes report `Reconfigured`.
     #[derive(Debug, Default)]
     pub struct MockFramePresenter {
@@ -647,6 +678,12 @@ pub mod mock {
             self.now_ms
         }
     }
+
+    /// Alias using the Fase 4 naming for the fixed-time clock.
+    pub type FakeClock = MockClock;
+
+    /// One 165 Hz frame interval in seconds (scroll physics tests).
+    pub const FRAME_165HZ_SECS: f32 = 1.0 / 165.0;
 }
 
 #[cfg(test)]

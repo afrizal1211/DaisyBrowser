@@ -7,6 +7,11 @@
 //   location 2: color  vec4<f32>  straight (non-premultiplied) RGBA, 0.0..=1.0
 //
 // Uniform binding 0 (16 bytes): Globals { viewport_size, padding }.
+//
+// TextRun and Image commands are staged (not drawn by this pipeline
+// yet); the GPU backend ignores them safely. Clip rectangles are
+// enforced by the fixed-function scissor test in wgpu, not by this
+// SDF shader, so PushClip/PopClip need no shader changes.
 
 struct Globals {
     viewport_size: vec2<f32>,

@@ -10,8 +10,10 @@ default = ["backend-cpu"]
 backend-cpu = ["browser-paint/backend-cpu"]
 backend-gpu = ["browser-paint/backend-gpu"]
 test-support = []
+window = ["dep:winit"]
 
 [dependencies]
 browser-core = { path = "../browser-core" }
 browser-paint = { path = "../browser-paint", default-features = false }
 thiserror = "2.0.21"
+winit = { version = "0.30.13", optional = true }

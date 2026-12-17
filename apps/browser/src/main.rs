@@ -4,8 +4,7 @@
 //! local `--url` (path or `file://` URL) it runs the Fase 3 pipeline
 //! (HTML parse -> CSS resolve -> layout) and prints the layout tree
 //! dump plus a display-list summary; no window is opened. Without
-//! the flag it prints a stub notice; the windowing loop arrives in
-//! Phase 6.
+//! the flag it runs the interactive window loop (`--features window`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +18,7 @@ use browser_css::{
 use browser_dom::{Document, Html5Parser, HtmlParser, NodePayload};
 use browser_layout::{LayoutEngine, LayoutInput, TaffyLayoutEngine};
 use browser_paint::DisplayList;
-use browser_ui::{BackendKind, GpuPreference, UiState};
+use browser_ui::{BackendKind, GpuPreference, UiError, UiState};
 
 const USAGE: &str = "\
 Usage: browser [--url URL] [--backend cpu|gpu] [--gpu low|high-perf] [--headless-dump] [--scroll PX] [--viewport WxH]
@@ -67,6 +66,23 @@ impl Default for CliOptions {
             viewport_height: 600.0,
             help: false,
         }
+    }
+}
+
+/// Validates that the requested paint backend was compiled in.
+///
+/// # Errors
+/// Returns [`UiError::BackendUnavailable`] when `--backend` asks for a
+/// feature that is not part of this build.
+pub fn validate_backend(options: &CliOptions) -> Result<(), UiError> {
+    match options.backend {
+        BackendKind::Cpu if !cfg!(feature = "backend-cpu") => Err(UiError::BackendUnavailable(
+            "cpu backend was not compiled in; rebuild with --features backend-cpu".to_owned(),
+        )),
+        BackendKind::Gpu if !cfg!(feature = "backend-gpu") => Err(UiError::BackendUnavailable(
+            "gpu backend was not compiled in; rebuild with --features backend-gpu".to_owned(),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -170,11 +186,6 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             other => return Err(format!("unknown argument: {other}")),
         }
-    }
-    if options.backend == BackendKind::Gpu && !cfg!(feature = "backend-gpu") {
-        return Err(
-            "backend 'gpu' was not compiled in; rebuild with --features backend-gpu".to_owned(),
-        );
     }
     Ok(options)
 }
@@ -352,6 +363,7 @@ fn run_headless_dump(options: &CliOptions, url: &Url) -> Result<(), String> {
 }
 
 fn run(options: &CliOptions) -> Result<(), String> {
+    validate_backend(options).map_err(|err| err.to_string())?;
     let mut state = UiState::new();
     state.set_backend(options.backend);
     state.set_gpu_preference(options.gpu_preference);
@@ -377,9 +389,22 @@ fn run(options: &CliOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    println!("browser stub: windowing arrives in Phase 6; use --headless-dump for CI");
+    run_dispatch(options)
+}
+
+#[cfg(feature = "window")]
+fn run_dispatch(options: &CliOptions) -> Result<(), String> {
+    window_app::run_window_path(options)
+}
+
+#[cfg(not(feature = "window"))]
+fn run_dispatch(_options: &CliOptions) -> Result<(), String> {
+    println!("browser stub: windowing requires --features window; use --headless-dump for CI");
     Ok(())
 }
+
+#[cfg(feature = "window")]
+mod window_app;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -445,6 +470,21 @@ mod tests {
         assert!(parse_args(&argv(&["--scroll", "-1"])).is_err());
         assert!(parse_args(&argv(&["--viewport", "800"])).is_err());
         assert!(parse_args(&argv(&["--viewport", "0x600"])).is_err());
+    }
+
+    #[test]
+    fn backend_feature_validation() {
+        let mut options = CliOptions::default();
+        if cfg!(feature = "backend-cpu") {
+            assert!(validate_backend(&options).is_ok());
+        }
+        options.backend = BackendKind::Gpu;
+        if !cfg!(feature = "backend-gpu") {
+            assert!(matches!(
+                validate_backend(&options),
+                Err(UiError::BackendUnavailable(_))
+            ));
+        }
     }
 
     #[test]
