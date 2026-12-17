@@ -127,11 +127,27 @@ impl Worker {
         }
     }
 
-    fn try_recv_command(&mut self) -> Option<WorkerCommand> {
-        match self.pending.pop_front() {
-            Some(command) => Some(command),
-            None => self.cmd_rx.try_recv().ok(),
+    /// Drains every currently-queued command (pending stash first,
+    /// then the channel) looking for `StopActive`. Non-stop commands
+    /// are restored to `pending` in FIFO order. Returns true when a
+    /// stop was consumed. Polling the stash alone would starve stops
+    /// arriving later on the channel behind a rotating pending entry.
+    fn poll_stop(&mut self) -> bool {
+        let mut queued: VecDeque<WorkerCommand> = std::mem::take(&mut self.pending);
+        while let Ok(command) = self.cmd_rx.try_recv() {
+            queued.push_back(command);
         }
+        let mut saw_stop = false;
+        let mut keep: VecDeque<WorkerCommand> = VecDeque::new();
+        for command in queued {
+            if matches!(command, WorkerCommand::StopActive) {
+                saw_stop = true;
+            } else {
+                keep.push_back(command);
+            }
+        }
+        self.pending = keep;
+        saw_stop
     }
 
     /// Fetches an http(s) URL as a cancellable task: polls completion
@@ -175,16 +191,11 @@ impl Worker {
                 self.current_cancel = None;
                 return Err("cancelled by user".to_owned());
             }
-            if let Some(command) = self.try_recv_command() {
-                match command {
-                    WorkerCommand::StopActive => {
-                        token.cancel();
-                        handle.abort();
-                        self.current_cancel = None;
-                        return Err("cancelled by user".to_owned());
-                    }
-                    other => self.pending.push_back(other),
-                }
+            if self.poll_stop() {
+                token.cancel();
+                handle.abort();
+                self.current_cancel = None;
+                return Err("cancelled by user".to_owned());
             }
         }
     }
@@ -1279,5 +1290,89 @@ mod tests {
             }
         }
         assert!(saw_finished);
+    }
+}
+
+#[cfg(test)]
+mod stop_regression_tests {
+    use super::*;
+    use browser_net::{BoxFuture, HttpTransport, RawHttpResponse};
+
+    struct SlowTransport2;
+
+    impl HttpTransport for SlowTransport2 {
+        fn fetch<'a>(
+            &'a self,
+            request: browser_core::FetchRequest,
+        ) -> BoxFuture<'a, Result<RawHttpResponse, browser_net::NetError>> {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(RawHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"slow".to_vec(),
+                    final_url: request.url.clone(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn stop_after_other_command_still_cancels() {
+        let (cmd_tx, cmd_rx) = bounded_channel::<WorkerCommand>(32);
+        let (event_tx, mut event_rx) = bounded_channel::<NavEvent>(32);
+        let (frame_tx, mut frame_rx) = bounded_channel::<LoadedPage>(8);
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        else {
+            return;
+        };
+        let limits = ResourceLimits::default();
+        let mut worker = Worker {
+            tabs: BTreeMap::new(),
+            active: None,
+            next_tab: TabIdGenerator::new(),
+            limits,
+            client: Arc::new(browser_net::TabbedNetClient::new(
+                Arc::new(SlowTransport2),
+                limits,
+            )),
+            runtime,
+            cmd_rx,
+            pending: VecDeque::new(),
+            current_cancel: None,
+            event_tx,
+            frame_tx,
+        };
+        let Some(url) = Url::parse("https://example.com/slow").ok() else {
+            return;
+        };
+        let reload_tx = cmd_tx.clone();
+        let stop_tx = cmd_tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _ = reload_tx.try_send(WorkerCommand::ReloadActive);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = stop_tx.try_send(WorkerCommand::StopActive);
+        });
+        let tab = worker.next_tab.next_id();
+        let started = std::time::Instant::now();
+        worker.navigate(tab, url, true);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let mut saw_failed = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(event, NavEvent::Failed { .. }) {
+                saw_failed = true;
+            }
+        }
+        assert!(saw_failed);
+        assert!(frame_rx.try_recv().is_err());
+        // The Reload received mid-flight is preserved for later processing.
+        assert!(worker
+            .pending
+            .iter()
+            .any(|cmd| matches!(cmd, WorkerCommand::ReloadActive)));
     }
 }
