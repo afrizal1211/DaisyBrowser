@@ -63,6 +63,10 @@ pub enum NetError {
     UnsupportedFormat(String),
     #[error("transport failure: {0}")]
     Transport(String),
+    #[error("fetch cancelled")]
+    Cancelled,
+    #[error("blocked non-public address for page-initiated fetch: {0}")]
+    BlockedAddress(String),
 }
 
 /// Validates a URL for fetching: `http`/`https`, a host, and no
@@ -210,10 +214,7 @@ impl CookieJar {
         if name.len() > 4096 || value.trim().len() > 4096 {
             return;
         }
-        let request_host = request_url
-            .host_str()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let request_host = normalize_host(request_url.host_str().unwrap_or_default());
         if request_host.is_empty() {
             return;
         }
@@ -312,7 +313,7 @@ impl CookieJar {
     /// `Cookie` header value for a URL (empty string when nothing matches).
     #[must_use]
     pub fn header_for(&self, url: &Url) -> String {
-        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        let host = normalize_host(url.host_str().unwrap_or_default());
         let path = if url.path().is_empty() {
             "/"
         } else {
@@ -373,6 +374,20 @@ impl CookieJar {
     }
 }
 
+/// Normalizes a `Url::host_str()` value for cookie matching:
+/// lowercases and strips the brackets around IPv6 literals
+/// (`host_str` returns `"[::1]"`, cookie domains use `"::1"`).
+fn normalize_host(raw: &str) -> String {
+    let lowered = raw.to_ascii_lowercase();
+    match lowered
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(stripped) => stripped.to_owned(),
+        None => lowered,
+    }
+}
+
 /// RFC 6265 default-path for a cookie set from `url_path`.
 fn default_cookie_path(url_path: &str) -> String {
     if url_path.is_empty() || !url_path.starts_with('/') {
@@ -406,6 +421,9 @@ fn parse_http_date(value: &str) -> Option<i64> {
     if year < 100 {
         year += if year < 70 { 2000 } else { 1900 };
     }
+    if !(1900..=9999).contains(&year) {
+        return None;
+    }
     let time_token = tokens.get(month_index + 2)?;
     let mut time_parts = time_token.split(':').map(|part| part.parse::<i64>().ok());
     let (hour, minute, second) = (
@@ -413,8 +431,20 @@ fn parse_http_date(value: &str) -> Option<i64> {
         time_parts.next().flatten()?,
         time_parts.next().flatten()?,
     );
+    if !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
     let days = days_from_civil(year, month, day);
-    Some(((days * 86400 + hour * 3600 + minute * 60 + second) * 1000).max(0))
+    let secs = days
+        .checked_mul(86400)?
+        .checked_add(hour.checked_mul(3600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?;
+    Some(secs.checked_mul(1000)?.max(0))
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date
@@ -805,6 +835,34 @@ mod tests {
     }
 
     #[test]
+    fn cookie_expires_huge_year_does_not_panic() {
+        let Some(origin) = parse_url("https://example.com/login") else {
+            return;
+        };
+        let mut jar = CookieJar::new();
+        // Year overflow must be rejected gracefully (treated as a
+        // session cookie), never panic on i64 arithmetic.
+        jar.set_from_header(
+            "huge=1; Expires=Wed, 01 Jan 9999999999 00:00:00 GMT; Path=/",
+            &origin,
+        );
+        assert!(jar.header_for(&origin).contains("huge=1"));
+    }
+
+    #[test]
+    fn cookie_expires_huge_day_does_not_panic() {
+        let Some(origin) = parse_url("https://example.com/login") else {
+            return;
+        };
+        let mut jar = CookieJar::new();
+        jar.set_from_header(
+            "huge=1; Expires=Wed, 9223372036854775807 Jan 2026 00:00:00 GMT; Path=/",
+            &origin,
+        );
+        assert!(jar.header_for(&origin).contains("huge=1"));
+    }
+
+    #[test]
     fn cookie_domain_and_path_rules() {
         let (Some(origin), Some(page), Some(sub), Some(other_path)) = (
             parse_url("https://example.com/login"),
@@ -850,6 +908,29 @@ mod tests {
             assert_eq!(ip_jar.header_for(&ip_origin), "");
             ip_jar.set_from_header("b=1; Domain=127.0.0.1; Path=/", &ip_origin);
             assert!(ip_jar.header_for(&ip_origin).contains("b=1"));
+        }
+    }
+
+    #[test]
+    fn cookie_ipv6_and_trailing_dot_rules() {
+        // IPv6 literal: exact Domain match accepted, partial rejected.
+        if let Some(origin) = parse_url("http://[::1]/login") {
+            let mut jar = CookieJar::new();
+            jar.set_from_header("a=1; Domain=::1; Path=/", &origin);
+            assert!(jar.header_for(&origin).contains("a=1"));
+            let mut fresh = CookieJar::new();
+            fresh.set_from_header("b=1; Domain=0:1; Path=/", &origin);
+            assert!(!fresh.header_for(&origin).contains("b=1"));
+            assert_eq!(fresh.header_for(&origin), "");
+        }
+        // Trailing-dot host: fail closed when the URL crate keeps the
+        // dot (host_str ends with '.'); skip when it normalizes away.
+        if let Some(origin) = parse_url("https://example.com./login") {
+            if origin.host_str() == Some("example.com.") {
+                let mut jar = CookieJar::new();
+                jar.set_from_header("t=1; Domain=example.com; Path=/", &origin);
+                assert!(!jar.header_for(&origin).contains("t=1"));
+            }
         }
     }
 

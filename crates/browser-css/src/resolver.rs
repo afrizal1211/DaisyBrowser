@@ -15,15 +15,48 @@ use crate::{
     Stylesheet, TextAlign,
 };
 
+const MAX_CACHED_SELECTORS: usize = 4096;
+
 /// Standard cascade resolver.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CascadeResolver;
+#[derive(Default)]
+pub struct CascadeResolver {
+    selector_cache: std::sync::Mutex<
+        std::collections::BTreeMap<String, std::sync::Arc<crate::selector::ComplexSelector>>,
+    >,
+}
+
+impl std::fmt::Debug for CascadeResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CascadeResolver").finish_non_exhaustive()
+    }
+}
 
 impl CascadeResolver {
     /// Creates a resolver.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            selector_cache: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    fn cached_complex(
+        &self,
+        selector: &str,
+    ) -> Option<std::sync::Arc<crate::selector::ComplexSelector>> {
+        let mut cache = match self.selector_cache.lock() {
+            Ok(cache) => cache,
+            Err(_) => return None,
+        };
+        if let Some(complex) = cache.get(selector) {
+            return Some(std::sync::Arc::clone(complex));
+        }
+        let complex = std::sync::Arc::new(crate::selector::parse_complex(selector)?);
+        if cache.len() >= MAX_CACHED_SELECTORS {
+            cache.clear();
+        }
+        cache.insert(selector.to_owned(), std::sync::Arc::clone(&complex));
+        Some(complex)
     }
 
     fn apply_ua_defaults(style: &mut ComputedStyle, tag: &str) {
@@ -330,7 +363,19 @@ impl CascadeResolver {
                 if !rule.media.matches(ctx) {
                     continue;
                 }
-                if !crate::selector::matches_selector(&rule.selector, element, ancestors) {
+                let matched = if rule.selector.contains(',') {
+                    crate::selector::matches_selector(&rule.selector, element, ancestors)
+                } else {
+                    match self.cached_complex(&rule.selector) {
+                        Some(complex) => {
+                            crate::selector::matches_complex(&complex, element, ancestors)
+                        }
+                        None => {
+                            crate::selector::matches_selector(&rule.selector, element, ancestors)
+                        }
+                    }
+                };
+                if !matched {
                     continue;
                 }
                 for declaration in &rule.declarations {
@@ -504,7 +549,9 @@ impl StyleResolver for CascadeResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CssParser, LengthValue, StandardCssParser};
+    use crate::{
+        CssParser, Declaration, LengthValue, MediaCondition, StandardCssParser, StyleRule,
+    };
     use browser_core::{NodeKind, ResourceLimits, Url};
     use std::collections::BTreeMap;
 
@@ -799,5 +846,62 @@ mod tests {
                 LengthValue::Px(2.0)
             ])
         );
+    }
+
+    #[test]
+    fn cached_selector_resolution_is_stable() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let mut dom = sample_dom();
+        if let Some(node) = dom.nodes.get_mut(&nid(4)) {
+            node.inline_style_text = String::new();
+            node.attributes.remove("style");
+        }
+        let sheets = vec![parse(
+            "p { color: red } .intro { color: green } #main p { color: blue }",
+        )];
+        let resolver = CascadeResolver::new();
+        let first = resolver.resolve_tree(&dom, &|id: NodeId| dom.signature(id), &sheets, &ctx);
+        let cached_len = match resolver.selector_cache.lock() {
+            Ok(cache) => cache.len(),
+            Err(_) => 0,
+        };
+        assert!(cached_len > 0);
+        let second = resolver.resolve_tree(&dom, &|id: NodeId| dom.signature(id), &sheets, &ctx);
+        assert_eq!(first, second);
+        assert_eq!(color_of(&second, 4), Some(Color::from_rgba(0, 0, 255, 255)));
+    }
+
+    #[test]
+    fn malformed_selector_rule_never_matches() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let mut dom = sample_dom();
+        if let Some(node) = dom.nodes.get_mut(&nid(4)) {
+            node.inline_style_text = String::new();
+            node.attributes.remove("style");
+        }
+        let sheets = vec![Stylesheet::new(
+            vec![StyleRule {
+                selector: "p >".to_owned(),
+                specificity: Specificity::new(0, 0, 1),
+                declarations: vec![Declaration {
+                    property: "color".to_owned(),
+                    value: "red".to_owned(),
+                }],
+                media: MediaCondition::All,
+                order: 0,
+            }],
+            None,
+        )];
+        let resolver = CascadeResolver::new();
+        let first = resolver.resolve_tree(&dom, &|id: NodeId| dom.signature(id), &sheets, &ctx);
+        assert_eq!(color_of(&first, 4), Some(Color::BLACK));
+        let second = resolver.resolve_tree(&dom, &|id: NodeId| dom.signature(id), &sheets, &ctx);
+        assert_eq!(color_of(&second, 4), Some(Color::BLACK));
+        assert_eq!(first, second);
+        let malformed_cached = match resolver.selector_cache.lock() {
+            Ok(cache) => cache.contains_key("p >"),
+            Err(_) => false,
+        };
+        assert!(!malformed_cached);
     }
 }

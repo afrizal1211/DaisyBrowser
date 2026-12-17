@@ -8,14 +8,14 @@
 //! register the UI-provided id on first sight, while tab-less commands
 //! resolve against the worker's active tab.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use browser_core::async_rt::{bounded_channel, BoundedReceiver, BoundedSender};
 use browser_core::{
-    Bookmark, DomTree, HistoryEntry, NavEvent, NodeId, Rect, ResourceLimits, Size, TabId,
-    TabIdGenerator, UiPreferences, Url,
+    Bookmark, CancellationToken, DomTree, HistoryEntry, NavEvent, NodeId, Rect, ResourceLimits,
+    Size, TabId, TabIdGenerator, UiPreferences, Url,
 };
 use browser_css::{MediaContext, StyleMap};
 use browser_dom::HtmlParser as _;
@@ -82,8 +82,11 @@ struct Worker {
     active: Option<TabId>,
     next_tab: TabIdGenerator,
     limits: ResourceLimits,
-    client: browser_net::TabbedNetClient,
+    client: Arc<browser_net::TabbedNetClient>,
     runtime: tokio::runtime::Runtime,
+    cmd_rx: BoundedReceiver<WorkerCommand>,
+    pending: VecDeque<WorkerCommand>,
+    current_cancel: Option<(TabId, CancellationToken)>,
     event_tx: BoundedSender<NavEvent>,
     frame_tx: BoundedSender<LoadedPage>,
 }
@@ -117,6 +120,75 @@ impl Worker {
         Err(format!("unsupported URL scheme: {}", url.scheme()))
     }
 
+    fn next_command(&mut self) -> Option<WorkerCommand> {
+        match self.pending.pop_front() {
+            Some(command) => Some(command),
+            None => self.cmd_rx.blocking_recv(),
+        }
+    }
+
+    fn try_recv_command(&mut self) -> Option<WorkerCommand> {
+        match self.pending.pop_front() {
+            Some(command) => Some(command),
+            None => self.cmd_rx.try_recv().ok(),
+        }
+    }
+
+    /// Fetches an http(s) URL as a cancellable task: polls completion
+    /// every 10ms so a queued `StopActive` cancels the token and aborts
+    /// the task; other commands received mid-flight are stashed in
+    /// `pending` and processed after this navigation settles.
+    fn fetch_remote_cancellable(
+        &mut self,
+        tab: TabId,
+        url: &Url,
+    ) -> Result<(Vec<u8>, Url, u16), String> {
+        let token = CancellationToken::new();
+        self.current_cancel = Some((tab, token.clone()));
+        let client = Arc::clone(&self.client);
+        let request = browser_core::FetchRequest::get(url.clone());
+        let task_token = token.clone();
+        let handle = self.runtime.spawn(async move {
+            client
+                .fetch_for_tab_ctx(
+                    tab,
+                    &request,
+                    browser_net::client::FetchContext::UserInitiated,
+                    &task_token,
+                )
+                .await
+        });
+
+        loop {
+            if handle.is_finished() {
+                self.current_cancel = None;
+                let joined = self.runtime.block_on(handle);
+                return match joined {
+                    Ok(Ok(response)) => Ok((response.body, response.final_url, response.status)),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(join_err) => Err(format!("fetch task ended: {join_err}")),
+                };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if token.is_cancelled() {
+                handle.abort();
+                self.current_cancel = None;
+                return Err("cancelled by user".to_owned());
+            }
+            if let Some(command) = self.try_recv_command() {
+                match command {
+                    WorkerCommand::StopActive => {
+                        token.cancel();
+                        handle.abort();
+                        self.current_cancel = None;
+                        return Err("cancelled by user".to_owned());
+                    }
+                    other => self.pending.push_back(other),
+                }
+            }
+        }
+    }
+
     fn navigate(&mut self, tab: TabId, url: Url, push_history: bool) {
         let started = std::time::Instant::now();
         self.register_tab(tab);
@@ -134,7 +206,12 @@ impl Worker {
             });
         };
 
-        let (bytes, final_url, status) = match self.fetch_url(tab, &url) {
+        let fetched = if url.scheme() == "http" || url.scheme() == "https" {
+            self.fetch_remote_cancellable(tab, &url)
+        } else {
+            self.fetch_url(tab, &url)
+        };
+        let (bytes, final_url, status) = match fetched {
             Ok(fetched) => fetched,
             Err(message) => {
                 failed(self, message);
@@ -272,12 +349,12 @@ impl Worker {
 }
 
 fn worker_loop(
-    mut cmd_rx: BoundedReceiver<WorkerCommand>,
+    cmd_rx: BoundedReceiver<WorkerCommand>,
     event_tx: BoundedSender<NavEvent>,
     frame_tx: BoundedSender<LoadedPage>,
 ) {
     let limits = ResourceLimits::default();
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_io()
         .enable_time()
         .build()
@@ -300,13 +377,19 @@ fn worker_loop(
         active: None,
         next_tab: TabIdGenerator::new(),
         limits,
-        client: browser_net::TabbedNetClient::new(Arc::new(transport), limits),
+        client: Arc::new(browser_net::TabbedNetClient::new(
+            Arc::new(transport),
+            limits,
+        )),
         runtime,
+        cmd_rx,
+        pending: VecDeque::new(),
+        current_cancel: None,
         event_tx,
         frame_tx,
     };
 
-    while let Some(command) = cmd_rx.blocking_recv() {
+    while let Some(command) = worker.next_command() {
         match command {
             WorkerCommand::Shutdown => break,
             WorkerCommand::NavigateActive { url } => {
@@ -335,7 +418,12 @@ fn worker_loop(
                 }
             }
             WorkerCommand::StopActive => {
-                // Loads are synchronous between commands; nothing to stop.
+                // In-flight fetches poll the command channel themselves
+                // (see fetch_remote_cancellable); a Stop reaching the
+                // main loop cancels the active token if one is live.
+                if let Some((_, token)) = &worker.current_cancel {
+                    token.cancel();
+                }
             }
             WorkerCommand::NewTab { url } => {
                 let tab = worker.next_tab.next_id();
@@ -893,7 +981,7 @@ impl GpuPresenter {
             )
         }
         .map_err(|err| UiError::Present(err.to_string()))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_io()
             .enable_time()
             .build()
@@ -1049,4 +1137,147 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     );
     transport_concrete.shutdown();
     result.map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use browser_net::{BoxFuture, HttpTransport, RawHttpResponse};
+
+    struct SlowTransport;
+
+    impl HttpTransport for SlowTransport {
+        fn fetch<'a>(
+            &'a self,
+            request: browser_core::FetchRequest,
+        ) -> BoxFuture<'a, Result<RawHttpResponse, browser_net::NetError>> {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(RawHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"slow".to_vec(),
+                    final_url: request.url.clone(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn stop_cancels_inflight_fetch() {
+        let (cmd_tx, cmd_rx) = bounded_channel::<WorkerCommand>(32);
+        let (event_tx, mut event_rx) = bounded_channel::<NavEvent>(32);
+        let (frame_tx, mut frame_rx) = bounded_channel::<LoadedPage>(8);
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        else {
+            return;
+        };
+        let limits = ResourceLimits::default();
+        let mut worker = Worker {
+            tabs: BTreeMap::new(),
+            active: None,
+            next_tab: TabIdGenerator::new(),
+            limits,
+            client: Arc::new(browser_net::TabbedNetClient::new(
+                Arc::new(SlowTransport),
+                limits,
+            )),
+            runtime,
+            cmd_rx,
+            pending: VecDeque::new(),
+            current_cancel: None,
+            event_tx,
+            frame_tx,
+        };
+        let Some(url) = Url::parse("https://example.com/slow").ok() else {
+            return;
+        };
+        let stop_tx = cmd_tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = stop_tx.try_send(WorkerCommand::StopActive);
+        });
+        let tab = worker.next_tab.next_id();
+        let started = std::time::Instant::now();
+        worker.navigate(tab, url, true);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let mut saw_failed = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(event, NavEvent::Failed { .. }) {
+                saw_failed = true;
+            }
+        }
+        assert!(saw_failed);
+        assert!(frame_rx.try_recv().is_err());
+    }
+
+    struct FastTransport;
+
+    impl HttpTransport for FastTransport {
+        fn fetch<'a>(
+            &'a self,
+            request: browser_core::FetchRequest,
+        ) -> BoxFuture<'a, Result<RawHttpResponse, browser_net::NetError>> {
+            Box::pin(async move {
+                Ok(RawHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"<html><head><title>Fast</title></head><body>ok</body></html>".to_vec(),
+                    final_url: request.url.clone(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn successful_http_navigation_completes() {
+        // Regression for the current-thread deadlock: a spawned fetch
+        // task must actually run to completion under block_on polling.
+        let (cmd_tx, cmd_rx) = bounded_channel::<WorkerCommand>(32);
+        let (event_tx, mut event_rx) = bounded_channel::<NavEvent>(32);
+        let (frame_tx, mut frame_rx) = bounded_channel::<LoadedPage>(8);
+        let _ = cmd_tx;
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        else {
+            return;
+        };
+        let limits = ResourceLimits::default();
+        let mut worker = Worker {
+            tabs: BTreeMap::new(),
+            active: None,
+            next_tab: TabIdGenerator::new(),
+            limits,
+            client: Arc::new(browser_net::TabbedNetClient::new(
+                Arc::new(FastTransport),
+                limits,
+            )),
+            runtime,
+            cmd_rx,
+            pending: VecDeque::new(),
+            current_cancel: None,
+            event_tx,
+            frame_tx,
+        };
+        let Some(url) = Url::parse("https://example.com/fast").ok() else {
+            return;
+        };
+        let tab = worker.next_tab.next_id();
+        let started = std::time::Instant::now();
+        worker.navigate(tab, url, true);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(frame_rx.try_recv().is_ok());
+        let mut saw_finished = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(event, NavEvent::Finished { .. }) {
+                saw_finished = true;
+            }
+        }
+        assert!(saw_finished);
+    }
 }
