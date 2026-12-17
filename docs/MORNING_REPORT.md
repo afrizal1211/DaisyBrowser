@@ -1,7 +1,7 @@
 # Morning Report
 
 Tanggal: 2026-12-18 (sesi lanjutan). Branch terakhir:
-`phase-7/rquickjs-sandbox`, HEAD `859cb91`, Draft PR #2.
+`phase-7/rquickjs-sandbox`, HEAD `9eac507`, Draft PR #2.
 
 ## 1. Status Queue
 
@@ -10,20 +10,23 @@ Tanggal: 2026-12-18 (sesi lanjutan). Branch terakhir:
 | Q1 dry-run release & fuzz | **DONE** | `release.yml` 50137824221 dan `fuzz.yml` 50137824276 sukses di `main`. |
 | Q2 full audit baseline | **DONE** | `docs/AUDIT_REPORT.md` berisi matriks fitur, Blocker yang sudah diperbaiki, Major tersisa, dan status invarian. |
 | Q3 Fase 6 hardening | **DONE** | Sudah di-merge ke `main` (`43ed261`); delta re-audit GO. |
-| Q4 Fase 7 rquickjs sandbox | **IN_PROGRESS** | Implementasi dan gate lokal lulus. Audit `sa-auditor` dan CI/Fuzz untuk HEAD terakhir belum selesai. |
+| Q4 Fase 7 rquickjs sandbox | **IN_PROGRESS** | Implementasi dan gate lokal lulus. Audit ronde 1 NO-GO (1 Blocker + 3 Major); semua diperbaiki. Re-audit dan CI HEAD terakhir masih pending. |
 | Q5 Fase 8 | **SKIPPED** | Syarat masuk Q5 belum terpenuhi: audit Q4 belum GO dan CI HEAD belum hijau. |
 | Q6 fallback | **SEBAGIAN** | `js_eval` fuzz target, `SECURITY.md`, `CHANGELOG.md` draft, dan PR template ditambahkan. |
 
 ## 2. Branch, Commit, dan URL
 
 - Branch: `phase-7/rquickjs-sandbox`
-- HEAD: `859cb91` (`test: reject cross-origin fetch before the host bridge`)
+- HEAD: `9eac507` (`fix: stop script collection and execution when the tab token is cancelled`)
 - Draft PR: https://github.com/afrizal1211/browser/pull/2
-- CI sukses terakhir untuk commit sampai `f0f2a3a`:
+- CI sukses untuk commit sampai `9b4b4b6` (HEAD terbaru masih pending):
   - https://github.com/afrizal1211/browser/actions/runs/50148428909
   - https://github.com/afrizal1211/browser/actions/runs/50148601713
   - https://github.com/afrizal1211/browser/actions/runs/50148759364
-- Fuzz dispatch (matriks kini termasuk `js_eval`, in progress):
+  - https://github.com/afrizal1211/browser/actions/runs/50149451046
+  - https://github.com/afrizal1211/browser/actions/runs/50149641615
+  - https://github.com/afrizal1211/browser/actions/runs/50149906881
+- Fuzz dispatch (matriks termasuk `js_eval`) **success**:
   https://github.com/afrizal1211/browser/actions/runs/50148552357
 - Release dry-run `main`: https://github.com/afrizal1211/browser/actions/runs/50137824221
 - Fuzz `main`: https://github.com/afrizal1211/browser/actions/runs/50137824276
@@ -54,20 +57,24 @@ Smoke test di Bazzite Wayland 165 Hz:
 
 Sudah diperbaiki di branch Q4:
 
-- Interrupt handler tidak lagi bisa deadlock saat mengambil lock shared state.
-- `fetch` mendaftarkan promise sebelum memanggil host, dan menolak URL lintas origin di engine.
-- Host juga menolak fetch lintas origin (defense in depth).
+- Interrupt handler memakai `try_lock`, jadi tidak bisa deadlock saat lock shared state dipegang callback native.
+- Redirect fetch dari JS dibatasi same-origin sebelum hop berikutnya dikirim; cookie/credential origin tujuan tidak pernah terpakai. Host juga menolak fetch lintas origin (defense in depth).
+- `fetch` mendaftarkan promise sebelum memanggil host, dan satu antrean hasil fetch dipakai bersama oleh semua turn halaman.
 - Header sensitif tidak diteruskan ke JavaScript.
-- Antrean mutasi DOM dibatasi, bukan hanya diperiksa setelah tumbuh.
+- Snapshot DOM hanya menyimpan teks pada node teks; teks elemen diturunkan dari children.
+- Nama tag, nama atribut, nilai atribut, listener, dan antrean mutasi DOM dibatasi saat ditulis.
+- `textContent` tidak lagi terpotong di 256 karakter.
+- Tab yang ditutup membuang engine, heap JS, dan dokumen.
+- `<script>` non-JS tidak dieksekusi; `setInterval`/`clearInterval` tersedia.
 - Layout ditandai dirty hanya jika JS benar-benar memutasi DOM.
 
 Masih terbuka:
 
-- Hasil audit keamanan independen `sa-auditor` belum diterima.
-- `js_eval` belum bisa dibangun lokal karena environment tidak punya header C++ standar; CI Fuzz yang memvalidasi.
+- Re-audit `sa-auditor` untuk `454fa1d`/`9eac507` belum diterima; verdict GO belum ada.
+- Minor audit yang belum ditutup: isolasi handle `__handle` bisa dipalsukan, belum ada `removeEventListener`/bubbling, Stop belum memutus fetch script yang sedang blocking, dan guard SSRF memblokir halaman lokal same-origin.
 - Isolasi tab masih thread-level, bukan process-level.
 - CORS/CSP/blocker adalah lingkup Fase 9.
-- CI dan Fuzz untuk HEAD `859cb91` belum selesai saat laporan ditulis.
+- CI untuk HEAD `9eac507` belum selesai saat laporan ditulis.
 
 ## 5. Perintah Pagi
 
