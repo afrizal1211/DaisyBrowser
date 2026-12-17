@@ -1,3 +1,5 @@
+#![no_main]
+
 //! HTML parsing fuzz target.
 //!
 //! Invariants: never panic on arbitrary input. Inputs above the

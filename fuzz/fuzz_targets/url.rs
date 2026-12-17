@@ -1,3 +1,5 @@
+#![no_main]
+
 //! URL parsing and HTTP URL validation fuzz target.
 //!
 //! Invariants: never panic on arbitrary input. Inputs above the

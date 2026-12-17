@@ -1,3 +1,5 @@
+#![no_main]
+
 //! CSS parsing and cascade resolution fuzz target.
 //!
 //! Invariants: never panic on arbitrary input. Inputs above the

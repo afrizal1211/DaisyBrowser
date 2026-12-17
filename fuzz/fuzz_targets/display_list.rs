@@ -1,3 +1,5 @@
+#![no_main]
+
 //! Display-list construction and CPU paint fuzz target.
 //!
 //! Invariants: never panic on arbitrary input. Inputs above the
