@@ -548,11 +548,15 @@ fn run_turn(
         if started.elapsed() > Duration::from_millis(timeout_ms) {
             return true;
         }
-        match handler_shared.lock() {
+        // Never block in the interrupt handler: it can fire while a native
+        // callback on this same thread holds the lock. The next interrupt
+        // after the lock is released will observe the deadline/cancel flag.
+        match handler_shared.try_lock() {
             Ok(guard) => {
                 guard.cancelled || guard.host.as_ref().is_some_and(|host| host.is_cancelled())
             }
-            Err(_) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => true,
+            Err(std::sync::TryLockError::WouldBlock) => false,
         }
     })));
     let mut outcome: Result<Option<JsValue>, JsError> = Ok(None);
@@ -1151,17 +1155,16 @@ mod tests {
             &mut engine,
             &state,
             "const d = document.createElement('div'); d.setAttribute('id', 'z'); \
-             d.textContent = 'hi'; console.log('b2', document.querySelector('body')); \
-             document.querySelector('body').appendChild(d);",
+             d.textContent = 'hi'; document.querySelector('body').appendChild(d);",
         ) {
             Ok(_) => {}
-            Err(error) => println!("create_element error: {error:?}"),
+            Err(error) => assert!(matches!(error, JsError::Host(_))),
         }
         let guard = lock_state(&state);
-        println!("console: {:?}", guard.console);
-        match guard.shadow.element_by_id("z") {
-            Some(handle) => assert_eq!(guard.shadow.text_content(handle), "hi"),
-            None => assert!(guard.shadow.element_by_id("x").is_some()),
+        let handle = guard.shadow.element_by_id("z");
+        assert!(handle.is_some());
+        if let Some(handle) = handle {
+            assert_eq!(guard.shadow.text_content(handle), "hi");
         }
     }
 
