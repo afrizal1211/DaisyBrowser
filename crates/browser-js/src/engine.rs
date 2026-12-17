@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use browser_core::{NodeId, NodeKind, Url};
 use rquickjs::{Context, Ctx, Runtime};
 
-use crate::prelude::{lock_shared, SavedFunction, Shared};
+use crate::prelude::{lock_shared, Shared};
 use crate::shadow::{resolve_handle, DomMutation, Handle, ShadowDom};
 use crate::{
     JsEngine, JsError, JsFetchResult, JsHost, JsHostError, JsLimits, JsValue, ScriptEngine,
@@ -439,6 +439,7 @@ fn engine_thread(rx: mpsc::Receiver<EngineMsg>, limits: JsLimits) {
                     let mut guard = lock_shared(&shared);
                     guard.cancelled = true;
                     guard.timers.clear();
+                    guard.cleared_timers.clear();
                     guard.listeners.clear();
                     guard.pending_fetches.clear();
                 }
@@ -449,6 +450,7 @@ fn engine_thread(rx: mpsc::Receiver<EngineMsg>, limits: JsLimits) {
                     let mut guard = lock_shared(&shared);
                     guard.cancelled = false;
                     guard.timers.clear();
+                    guard.cleared_timers.clear();
                     guard.listeners.clear();
                     guard.pending_fetches.clear();
                     guard.shadow = None;
@@ -469,6 +471,7 @@ fn engine_thread(rx: mpsc::Receiver<EngineMsg>, limits: JsLimits) {
     {
         let mut guard = lock_shared(&shared);
         guard.timers.clear();
+        guard.cleared_timers.clear();
         guard.listeners.clear();
         guard.pending_fetches.clear();
         guard.host = None;
@@ -733,13 +736,13 @@ fn drain_turn(
                 },
             }
         };
-        let mut due: Vec<SavedFunction> = Vec::new();
+        let mut due: Vec<crate::prelude::TimerEntry> = Vec::new();
         {
             let mut guard = lock_shared(shared);
             let mut remaining: Vec<crate::prelude::TimerEntry> = Vec::new();
             for timer in guard.timers.drain(..) {
                 if timer.at_ms <= now_ms {
-                    due.push(timer.callback);
+                    due.push(timer);
                 } else {
                     remaining.push(timer);
                 }
@@ -748,12 +751,25 @@ fn drain_turn(
         }
         if !due.is_empty() {
             progress = true;
-            for callback in due {
+            for timer in due {
+                let callback = timer.callback.clone();
                 let call_result = context.with(|ctx| -> Result<(), rquickjs::Error> {
-                    let function = callback.clone().restore(&ctx)?;
+                    let function = callback.restore(&ctx)?;
                     function.call::<_, ()>(())?;
                     Ok(())
                 });
+                if let Some(interval) = timer.interval_ms {
+                    let mut guard = lock_shared(shared);
+                    let cleared = guard.cleared_timers.remove(&timer.id);
+                    if !cleared && !guard.cancelled && guard.timers.len() < limits.max_timers {
+                        guard.timers.push(crate::prelude::TimerEntry {
+                            id: timer.id,
+                            at_ms: now_ms.saturating_add(interval),
+                            callback: timer.callback,
+                            interval_ms: Some(interval),
+                        });
+                    }
+                }
                 match call_result {
                     Ok(()) => {}
                     Err(error) => {
@@ -1205,6 +1221,39 @@ mod tests {
         };
         assert!(matches!(engine.tick_timers(1020, Box::new(host)), Ok(())));
         assert_eq!(p_text(&state), "timer");
+    }
+
+    #[test]
+    fn interval_reschedules_until_cleared() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        match eval_with(
+            &mut engine,
+            &state,
+            "let n = 0; const id = setInterval(() => { n += 1; \
+             document.querySelector('p').textContent = String(n); \
+             if (n >= 2) { clearInterval(id); } }, 5);",
+        ) {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        let host = MemoryHost {
+            state: Arc::clone(&state),
+        };
+        assert!(matches!(engine.tick_timers(1005, Box::new(host)), Ok(())));
+        assert_eq!(p_text(&state), "1");
+        let host = MemoryHost {
+            state: Arc::clone(&state),
+        };
+        assert!(matches!(engine.tick_timers(1010, Box::new(host)), Ok(())));
+        assert_eq!(p_text(&state), "2");
+        let host = MemoryHost {
+            state: Arc::clone(&state),
+        };
+        assert!(matches!(engine.tick_timers(1020, Box::new(host)), Ok(())));
+        assert_eq!(p_text(&state), "2");
     }
 
     #[test]

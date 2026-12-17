@@ -247,6 +247,32 @@ impl Document {
         if !is_element {
             return Err(DomError::InvalidNode(node));
         }
+        // Reuse a single existing text child instead of appending a new one
+        // on every `textContent` write. Detached nodes stay in the arena, so
+        // replacing the payload keeps repeated writes bounded.
+        let single_text = match self.nodes.get(&node) {
+            Some(target) if target.children.len() == 1 => {
+                let child = target.children[0];
+                match self.nodes.get(&child).map(|found| &found.payload) {
+                    Some(NodePayload::Text(_)) => Some(child),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(child) = single_text {
+            if text.is_empty() {
+                if let Some(target) = self.nodes.get_mut(&node) {
+                    target.children.clear();
+                }
+                if let Some(child_node) = self.nodes.get_mut(&child) {
+                    child_node.parent = None;
+                }
+            } else if let Some(child_node) = self.nodes.get_mut(&child) {
+                child_node.payload = NodePayload::Text(text.to_owned());
+            }
+            return Ok(());
+        }
         let old_children = match self.nodes.get_mut(&node) {
             Some(target) => std::mem::take(&mut target.children),
             None => return Err(DomError::InvalidNode(node)),
@@ -576,7 +602,9 @@ mod tests {
         };
         assert!(doc.set_text(paragraph, "new").is_ok());
         assert_eq!(doc.text_content(paragraph), Some("new".to_owned()));
-        assert_eq!(doc.parent_id(old_text), None);
+        // The single text child is reused so repeated writes do not leak
+        // detached nodes into the arena.
+        assert_eq!(doc.parent_id(old_text), Some(paragraph));
         assert!(doc.set_attribute(div, "ID", "Main").is_ok());
         let id_value = doc.node(div).and_then(|found| match &found.payload {
             NodePayload::Element(data) => data.get_attribute("id").map(ToOwned::to_owned),

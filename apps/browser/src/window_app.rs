@@ -59,6 +59,7 @@ struct LoadedPage {
     document: Arc<Mutex<browser_dom::Document>>,
     engine: Option<Arc<Mutex<QuickJsEngine>>>,
     js_token: CancellationToken,
+    js_pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
     styles: StyleMap,
     base_url: Url,
     surface: PageSurfaceData,
@@ -271,14 +272,16 @@ impl JsHost for AppJsHost {
         let pending = Arc::clone(&self.pending);
         let token = self.token.clone();
         let tab = self.tab;
+        let origin = origin.clone();
         self.runtime.spawn(async move {
             let request = browser_core::FetchRequest::get(url);
             let result = client
-                .fetch_for_tab_ctx(
+                .fetch_for_tab_ctx_same_origin(
                     tab,
                     &request,
                     browser_net::client::FetchContext::PageInitiated,
                     &token,
+                    &origin,
                 )
                 .await;
             let js_result = match result {
@@ -464,6 +467,13 @@ impl Worker {
             if let Some(node) = doc.node(id) {
                 if let browser_dom::NodePayload::Element(data) = &node.payload {
                     if data.tag.eq_ignore_ascii_case("script") {
+                        let script_type = data.get_attribute("type").unwrap_or("text/javascript");
+                        let is_classic = script_type.is_empty()
+                            || script_type.eq_ignore_ascii_case("text/javascript")
+                            || script_type.eq_ignore_ascii_case("application/javascript");
+                        if !is_classic {
+                            continue;
+                        }
                         if let Some(src) = data.get_attribute("src") {
                             if !src.is_empty() {
                                 if let Ok(resolved) = base.join(src) {
@@ -517,6 +527,7 @@ impl Worker {
         base: &Url,
         tab: TabId,
         token: &CancellationToken,
+        pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
     ) -> Option<Arc<Mutex<QuickJsEngine>>> {
         let scripts = {
             let doc = match doc_arc.lock() {
@@ -535,10 +546,9 @@ impl Worker {
                 return None;
             }
         };
-        let pending: Arc<Mutex<VecDeque<JsFetchResult>>> = Arc::new(Mutex::new(VecDeque::new()));
         let mutated = Arc::new(AtomicBool::new(false));
         let mut ran_any = false;
-        for (source, script_origin) in &scripts {
+        for (source, _script_origin) in &scripts {
             ran_any = true;
             let host = AppJsHost {
                 client: Arc::clone(&self.client),
@@ -546,7 +556,7 @@ impl Worker {
                 token: token.clone(),
                 runtime: self.runtime.handle().clone(),
                 doc: Arc::clone(doc_arc),
-                origin: script_origin.clone(),
+                origin: base.clone(),
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
             };
@@ -634,7 +644,14 @@ impl Worker {
         let script_token = CancellationToken::new();
         self.current_cancel = Some((tab, script_token.clone()));
         let doc_arc = Arc::new(Mutex::new(doc));
-        let engine_arc = self.run_page_scripts(&doc_arc, &final_url, tab, &script_token);
+        let js_pending: Arc<Mutex<VecDeque<JsFetchResult>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let engine_arc = self.run_page_scripts(
+            &doc_arc,
+            &final_url,
+            tab,
+            &script_token,
+            Arc::clone(&js_pending),
+        );
         self.current_cancel = None;
         let doc = match Arc::try_unwrap(doc_arc) {
             Ok(mutex) => match mutex.into_inner() {
@@ -711,6 +728,7 @@ impl Worker {
             document: Arc::new(Mutex::new(doc)),
             engine: engine_arc,
             js_token: script_token,
+            js_pending,
             styles,
             base_url: final_url.clone(),
             surface,
@@ -1114,12 +1132,14 @@ impl WindowDelegate for AppDelegate {
                 page.engine.clone(),
                 Arc::clone(&page.document),
                 page.js_token.clone(),
+                Arc::clone(&page.js_pending),
                 page.base_url.clone(),
                 page.surface.tab,
                 page.layout_tree.clone(),
             )
         });
-        let Some((engine_arc, doc_arc, token, base_url, tab, layout_tree)) = page_snapshot else {
+        let Some((engine_arc, doc_arc, token, pending, base_url, tab, layout_tree)) = page_snapshot
+        else {
             return;
         };
         let doc_x = x;
@@ -1140,7 +1160,7 @@ impl WindowDelegate for AppDelegate {
                 runtime: self.js_runtime.clone(),
                 doc: Arc::clone(&doc_arc),
                 origin: base_url.clone(),
-                pending: Arc::new(Mutex::new(VecDeque::new())),
+                pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
             };
             if let Ok(mut engine) = engine_arc.lock() {
@@ -1182,6 +1202,14 @@ impl WindowDelegate for AppDelegate {
             }
             UiAction::Reload | UiAction::GoBack | UiAction::GoForward => {
                 self.skip_next_commit = true;
+            }
+            UiAction::CloseTab { tab } => {
+                if let Some(page) = self.pages.remove(tab) {
+                    page.js_token.cancel();
+                }
+                if self.current_tab == Some(*tab) {
+                    self.current_tab = None;
+                }
             }
             _ => {}
         }
@@ -1244,12 +1272,13 @@ impl WindowDelegate for AppDelegate {
                     Arc::clone(engine_arc),
                     Arc::clone(&page.document),
                     page.js_token.clone(),
+                    Arc::clone(&page.js_pending),
                     page.base_url.clone(),
                     page.surface.tab,
                 )
             })
         });
-        if let Some((engine_arc, doc_arc, token, base_url, tab)) = js_work {
+        if let Some((engine_arc, doc_arc, token, pending, base_url, tab)) = js_work {
             let mutated = Arc::new(AtomicBool::new(false));
             let host = AppJsHost {
                 client: Arc::clone(&self.js_client),
@@ -1258,7 +1287,7 @@ impl WindowDelegate for AppDelegate {
                 runtime: self.js_runtime.clone(),
                 doc: doc_arc,
                 origin: base_url,
-                pending: Arc::new(Mutex::new(VecDeque::new())),
+                pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
             };
             if let Ok(mut engine) = engine_arc.lock() {

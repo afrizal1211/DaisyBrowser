@@ -17,6 +17,10 @@ pub(crate) type Handle = u64;
 
 pub(crate) const NO_HANDLE: Handle = 0;
 
+pub(crate) const MAX_TAG_BYTES: usize = 128;
+pub(crate) const MAX_ATTRIBUTE_NAME_BYTES: usize = 256;
+pub(crate) const MAX_ATTRIBUTE_VALUE_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug)]
 pub(crate) struct ShadowNode {
     pub(crate) parent: Option<Handle>,
@@ -84,7 +88,13 @@ impl ShadowDom {
             }
             let kind = host.node_kind(id).unwrap_or(NodeKind::Element);
             let tag = host.node_tag(id).unwrap_or_default();
-            let text = host.node_text(id).unwrap_or_default();
+            // Only text nodes own text. Element text is derived from children
+            // so a deep document costs O(nodes), not O(text * depth).
+            let text = if kind == NodeKind::Text {
+                host.node_text(id).unwrap_or_default()
+            } else {
+                String::new()
+            };
             let attributes = host.node_attributes(id).into_iter().collect();
             let child_ids = host.node_children(id);
             let children: Vec<Handle> = child_ids.iter().map(|child| child.get()).collect();
@@ -255,7 +265,7 @@ impl ShadowDom {
         })
     }
 
-    pub(crate) fn create_element(&mut self, tag: &str) -> Handle {
+    fn alloc_handle(&mut self) -> Handle {
         // Skip handles already present in the snapshot (temp handles
         // descend from MAX, so a fresh snapshot's next_temp=MAX would
         // otherwise collide with the first created element).
@@ -264,6 +274,14 @@ impl ShadowDom {
             handle -= 1;
         }
         self.next_temp = handle.saturating_sub(1).max(1);
+        handle
+    }
+
+    pub(crate) fn create_element(&mut self, tag: &str) -> Handle {
+        if tag.is_empty() || tag.len() > MAX_TAG_BYTES {
+            return NO_HANDLE;
+        }
+        let handle = self.alloc_handle();
         let stored_tag = tag.to_ascii_lowercase();
         self.nodes.insert(
             handle,
@@ -285,32 +303,72 @@ impl ShadowDom {
     }
 
     pub(crate) fn set_text(&mut self, handle: Handle, text: &str) -> bool {
-        let child_handles: Vec<Handle> = match self.nodes.get(&handle) {
-            Some(node) => node.children.clone(),
+        let kind = match self.nodes.get(&handle) {
+            Some(node) => node.kind,
             None => return false,
         };
-        for child in child_handles {
-            if let Some(node) = self.nodes.get_mut(&child) {
-                node.parent = None;
+        if kind == NodeKind::Text {
+            match self.nodes.get_mut(&handle) {
+                Some(node) => node.text = text.to_owned(),
+                None => return false,
             }
-        }
-        let ok = if let Some(node) = self.nodes.get_mut(&handle) {
-            node.text = text.to_owned();
-            node.children.clear();
-            true
-        } else {
-            false
-        };
-        if ok {
             self.record_mutation(DomMutation::SetText {
                 handle,
                 text: text.to_owned(),
             });
+            return true;
         }
-        ok
+        if kind != NodeKind::Element {
+            return false;
+        }
+        let text_handle = if text.is_empty() {
+            None
+        } else {
+            let text_handle = self.alloc_handle();
+            self.nodes.insert(
+                text_handle,
+                ShadowNode {
+                    parent: Some(handle),
+                    children: Vec::new(),
+                    kind: NodeKind::Text,
+                    tag: String::new(),
+                    text: text.to_owned(),
+                    attributes: BTreeMap::new(),
+                    existing: None,
+                },
+            );
+            Some(text_handle)
+        };
+        let old_children = {
+            let Some(node) = self.nodes.get_mut(&handle) else {
+                return false;
+            };
+            let old_children = std::mem::take(&mut node.children);
+            node.text.clear();
+            if let Some(text_handle) = text_handle {
+                node.children.push(text_handle);
+            }
+            old_children
+        };
+        for child in old_children {
+            if let Some(child) = self.nodes.get_mut(&child) {
+                child.parent = None;
+            }
+        }
+        self.record_mutation(DomMutation::SetText {
+            handle,
+            text: text.to_owned(),
+        });
+        true
     }
 
     pub(crate) fn set_attribute(&mut self, handle: Handle, name: &str, value: &str) -> bool {
+        if name.is_empty()
+            || name.len() > MAX_ATTRIBUTE_NAME_BYTES
+            || value.len() > MAX_ATTRIBUTE_VALUE_BYTES
+        {
+            return false;
+        }
         let ok = match self.nodes.get_mut(&handle) {
             Some(node) => {
                 node.attributes

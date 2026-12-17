@@ -5,7 +5,7 @@
 //! `JsHost::console` / `JsHost::request_fetch`, which only record or queue
 //! work on the host and never call back into the engine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
@@ -21,10 +21,13 @@ use crate::{
 
 pub(crate) type SavedFunction = Persistent<Function<'static>>;
 
+const MAX_LISTENERS_PER_TARGET: usize = 256;
+
 pub(crate) struct TimerEntry {
     pub(crate) id: u64,
     pub(crate) at_ms: u64,
     pub(crate) callback: SavedFunction,
+    pub(crate) interval_ms: Option<u64>,
 }
 
 /// State shared between the engine thread and installed JS closures.
@@ -34,6 +37,7 @@ pub(crate) struct Shared {
     pub(crate) current_origin: Option<Url>,
     pub(crate) now_override_ms: Option<u64>,
     pub(crate) timers: Vec<TimerEntry>,
+    pub(crate) cleared_timers: BTreeSet<u64>,
     pub(crate) listeners: BTreeMap<(Handle, String), Vec<SavedFunction>>,
     pub(crate) pending_fetches: BTreeMap<FetchId, (SavedFunction, SavedFunction)>,
     pub(crate) next_timer_id: u64,
@@ -51,6 +55,7 @@ impl Shared {
             current_origin: None,
             now_override_ms: None,
             timers: Vec::new(),
+            cleared_timers: BTreeSet::new(),
             listeners: BTreeMap::new(),
             pending_fetches: BTreeMap::new(),
             next_timer_id: 1,
@@ -338,7 +343,10 @@ pub(crate) fn make_element<'js>(
     };
     let shared_set = Rc::clone(shared);
     let setter = move |value: Value<'js>| {
-        let text = format_value(&value);
+        let text = match value.as_string() {
+            Some(text) => text.to_string().unwrap_or_default(),
+            None => format_value(&value),
+        };
         let mut guard = lock_shared(&shared_set);
         if let Some(shadow) = guard.shadow.as_mut() {
             if shadow.set_text(handle, &text) {}
@@ -382,20 +390,22 @@ pub(crate) fn make_element<'js>(
     let shared_set_attr = Rc::clone(shared);
     object.set(
         "setAttribute",
-        Function::new(ctx.clone(), move |name: String, value: String| {
+        Function::new(ctx.clone(), move |name: String, value: String| -> bool {
             let mut guard = lock_shared(&shared_set_attr);
-            if let Some(shadow) = guard.shadow.as_mut() {
-                if shadow.set_attribute(handle, &name, &value) {}
+            match guard.shadow.as_mut() {
+                Some(shadow) => shadow.set_attribute(handle, &name, &value),
+                None => false,
             }
         })?,
     )?;
     let shared_remove_attr = Rc::clone(shared);
     object.set(
         "removeAttribute",
-        Function::new(ctx.clone(), move |name: String| {
+        Function::new(ctx.clone(), move |name: String| -> bool {
             let mut guard = lock_shared(&shared_remove_attr);
-            if let Some(shadow) = guard.shadow.as_mut() {
-                if shadow.remove_attribute(handle, &name) {}
+            match guard.shadow.as_mut() {
+                Some(shadow) => shadow.remove_attribute(handle, &name),
+                None => false,
             }
         })?,
     )?;
@@ -406,11 +416,18 @@ pub(crate) fn make_element<'js>(
             ctx.clone(),
             move |child: Object<'js>| -> Result<Object<'js>, rquickjs::Error> {
                 let child_handle = element_handle(&child)?;
-                let mut guard = lock_shared(&shared_append);
-                if let Some(shadow) = guard.shadow.as_mut() {
-                    if shadow.append_child(handle, child_handle) {}
+                let appended = {
+                    let mut guard = lock_shared(&shared_append);
+                    match guard.shadow.as_mut() {
+                        Some(shadow) => shadow.append_child(handle, child_handle),
+                        None => false,
+                    }
+                };
+                if appended {
+                    Ok(child)
+                } else {
+                    Err(rquickjs::Error::Unknown)
                 }
-                Ok(child)
             },
         )?,
     )?;
@@ -421,11 +438,18 @@ pub(crate) fn make_element<'js>(
             ctx.clone(),
             move |child: Object<'js>| -> Result<Object<'js>, rquickjs::Error> {
                 let child_handle = element_handle(&child)?;
-                let mut guard = lock_shared(&shared_remove);
-                if let Some(shadow) = guard.shadow.as_mut() {
-                    if shadow.remove_child(handle, child_handle) {}
+                let removed = {
+                    let mut guard = lock_shared(&shared_remove);
+                    match guard.shadow.as_mut() {
+                        Some(shadow) => shadow.remove_child(handle, child_handle),
+                        None => false,
+                    }
+                };
+                if removed {
+                    Ok(child)
+                } else {
+                    Err(rquickjs::Error::Unknown)
                 }
-                Ok(child)
             },
         )?,
     )?;
@@ -435,12 +459,12 @@ pub(crate) fn make_element<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, event_type: String, callback: Function<'js>| {
+                let saved = Persistent::save(&ctx, callback);
                 let mut guard = lock_shared(&shared_add);
-                guard
-                    .listeners
-                    .entry((handle, event_type))
-                    .or_default()
-                    .push(Persistent::save(&ctx, callback));
+                let listeners = guard.listeners.entry((handle, event_type)).or_default();
+                if listeners.len() < MAX_LISTENERS_PER_TARGET {
+                    listeners.push(saved);
+                }
             },
         )?,
     )?;
@@ -566,6 +590,9 @@ fn make_document<'js>(
                         None => return Err(rquickjs::Error::Unknown),
                     }
                 };
+                if handle == 0 {
+                    return Err(rquickjs::Error::Unknown);
+                }
                 make_element(&ctx, &shared_create, handle)
             },
         )?,
@@ -663,6 +690,40 @@ fn make_console<'js>(
     Ok(console)
 }
 
+fn schedule_timer<'js>(
+    ctx: &Ctx<'js>,
+    shared: &Rc<Mutex<Shared>>,
+    limits: JsLimits,
+    callback: Function<'js>,
+    delay: Opt<f64>,
+    repeat: bool,
+) -> u64 {
+    let delay_ms = match delay.0 {
+        Some(value) if value > 0.0 => value.min(86_400_000.0) as u64,
+        _ => 0,
+    };
+    let mut guard = lock_shared(shared);
+    if guard.timers.len() >= limits.max_timers {
+        return 0;
+    }
+    let id = guard.next_timer_id;
+    guard.next_timer_id = guard.next_timer_id.saturating_add(1);
+    let now = match guard.now_override_ms {
+        Some(found) => found,
+        None => match guard.host.as_ref() {
+            Some(host) => host.now_ms(),
+            None => 0,
+        },
+    };
+    guard.timers.push(TimerEntry {
+        id,
+        at_ms: now.saturating_add(delay_ms),
+        callback: Persistent::save(ctx, callback),
+        interval_ms: repeat.then_some(delay_ms.max(1)),
+    });
+    id
+}
+
 fn install_inner<'js>(
     ctx: &Ctx<'js>,
     shared: Rc<Mutex<Shared>>,
@@ -671,51 +732,46 @@ fn install_inner<'js>(
     let globals = ctx.globals();
     globals.set("console", make_console(ctx, &shared, limits)?)?;
     globals.set("document", make_document(ctx, &shared)?)?;
-    let shared_timer = Rc::clone(&shared);
+    let shared_timeout = Rc::clone(&shared);
     globals.set(
         "setTimeout",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, callback: Function<'js>, delay: Opt<f64>| -> u64 {
-                let delay_ms = match delay.0 {
-                    Some(value) if value > 0.0 => value.min(86_400_000.0) as u64,
-                    _ => 0,
-                };
-                let mut guard = lock_shared(&shared_timer);
-                if guard.timers.len() >= limits.max_timers {
-                    return 0;
-                }
-                let id = guard.next_timer_id;
-                guard.next_timer_id = guard.next_timer_id.saturating_add(1);
-                let now = match guard.now_override_ms {
-                    Some(found) => found,
-                    None => match guard.host.as_ref() {
-                        Some(host) => host.now_ms(),
-                        None => 0,
-                    },
-                };
-                guard.timers.push(TimerEntry {
-                    id,
-                    at_ms: now.saturating_add(delay_ms),
-                    callback: Persistent::save(&ctx, callback),
-                });
-                id
+                schedule_timer(&ctx, &shared_timeout, limits, callback, delay, false)
+            },
+        )?,
+    )?;
+    let shared_interval = Rc::clone(&shared);
+    globals.set(
+        "setInterval",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, callback: Function<'js>, delay: Opt<f64>| -> u64 {
+                schedule_timer(&ctx, &shared_interval, limits, callback, delay, true)
             },
         )?,
     )?;
     let shared_clear = Rc::clone(&shared);
-    globals.set(
-        "clearTimeout",
-        Function::new(ctx.clone(), move |id: Opt<f64>| {
-            if let Some(value) = id.0 {
-                if value >= 0.0 {
-                    let wanted = value as u64;
-                    let mut guard = lock_shared(&shared_clear);
-                    guard.timers.retain(|timer| timer.id != wanted);
+    let clear = Function::new(ctx.clone(), move |id: Opt<f64>| {
+        if let Some(value) = id.0 {
+            if value >= 0.0 {
+                let wanted = value as u64;
+                let mut guard = lock_shared(&shared_clear);
+                match guard.timers.iter().position(|timer| timer.id == wanted) {
+                    Some(index) => {
+                        guard.timers.remove(index);
+                    }
+                    None if guard.cleared_timers.len() < limits.max_timers => {
+                        guard.cleared_timers.insert(wanted);
+                    }
+                    None => {}
                 }
             }
-        })?,
-    )?;
+        }
+    })?;
+    globals.set("clearTimeout", clear.clone())?;
+    globals.set("clearInterval", clear)?;
     let shared_fetch = Rc::clone(&shared);
     globals.set(
         "fetch",
