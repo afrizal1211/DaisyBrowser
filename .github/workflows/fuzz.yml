@@ -40,7 +40,10 @@ jobs:
         with:
           components: rust-src
 
-      - uses: taiki-e/install-action@cargo-fuzz
+      - name: Install cargo-fuzz
+        run: |
+          cargo install cargo-fuzz --locked
+          cargo fuzz --version
 
       - uses: Swatinem/rust-cache@v2
         with:
