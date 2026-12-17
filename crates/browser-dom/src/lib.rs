@@ -247,46 +247,54 @@ impl Document {
         if !is_element {
             return Err(DomError::InvalidNode(node));
         }
-        // Reuse a single existing text child instead of appending a new one
-        // on every `textContent` write. Detached nodes stay in the arena, so
-        // replacing the payload keeps repeated writes bounded.
-        let single_text = match self.nodes.get(&node) {
-            Some(target) if target.children.len() == 1 => {
-                let child = target.children[0];
-                match self.nodes.get(&child).map(|found| &found.payload) {
-                    Some(NodePayload::Text(_)) => Some(child),
-                    _ => None,
-                }
+        // Reuse any direct text child instead of appending a new one on every
+        // `textContent` write. Detached nodes stay in the arena, so replacing
+        // the payload keeps repeated writes bounded even when the element has
+        // other children.
+        let (children, reusable_text) = match self.nodes.get(&node) {
+            Some(target) => {
+                let children = target.children.clone();
+                let reusable = children.iter().copied().find(|child| {
+                    matches!(
+                        self.nodes.get(child).map(|found| &found.payload),
+                        Some(NodePayload::Text(_))
+                    )
+                });
+                (children, reusable)
             }
-            _ => None,
+            None => return Err(DomError::InvalidNode(node)),
         };
-        if let Some(child) = single_text {
-            if text.is_empty() {
-                if let Some(target) = self.nodes.get_mut(&node) {
-                    target.children.clear();
+        let mut kept_text = None;
+        for child in children {
+            if Some(child) == reusable_text && !text.is_empty() {
+                if let Some(child_node) = self.nodes.get_mut(&child) {
+                    child_node.payload = NodePayload::Text(text.to_owned());
                 }
+                kept_text = Some(child);
+            } else {
                 if let Some(child_node) = self.nodes.get_mut(&child) {
                     child_node.parent = None;
                 }
-            } else if let Some(child_node) = self.nodes.get_mut(&child) {
-                child_node.payload = NodePayload::Text(text.to_owned());
-            }
-            return Ok(());
-        }
-        let old_children = match self.nodes.get_mut(&node) {
-            Some(target) => std::mem::take(&mut target.children),
-            None => return Err(DomError::InvalidNode(node)),
-        };
-        for child in old_children {
-            if let Some(child_node) = self.nodes.get_mut(&child) {
-                child_node.parent = None;
+                let is_text = matches!(
+                    self.nodes.get(&child).map(|found| &found.payload),
+                    Some(NodePayload::Text(_))
+                );
+                if is_text {
+                    self.nodes.remove(&child);
+                }
             }
         }
-        if text.is_empty() {
-            return Ok(());
+        if let Some(target) = self.nodes.get_mut(&node) {
+            target.children.clear();
+            if let Some(child) = kept_text {
+                target.children.push(child);
+            }
         }
-        self.append_child(node, NodePayload::Text(text.to_owned()))
-            .map(|_| ())
+        if kept_text.is_none() && !text.is_empty() {
+            self.append_child(node, NodePayload::Text(text.to_owned()))
+                .map(|_| ())?;
+        }
+        Ok(())
     }
 
     /// Sets an attribute on an element node (name lowercased).
@@ -627,5 +635,32 @@ mod tests {
         });
         assert_eq!(tag, Some("span".to_owned()));
         assert_eq!(doc.parent_id(span), Some(root));
+    }
+
+    #[test]
+    fn set_text_reuses_text_child_with_siblings() {
+        let mut doc = Document::with_default_limits(None);
+        let root = doc.root_id();
+        let Ok(div) = doc.append_child(
+            root,
+            NodePayload::Element(ElementData::new("div", BTreeMap::new())),
+        ) else {
+            return;
+        };
+        let Ok(text) = doc.append_child(div, NodePayload::Text("old".to_owned())) else {
+            return;
+        };
+        let Ok(span) = doc.append_child(
+            div,
+            NodePayload::Element(ElementData::new("span", BTreeMap::new())),
+        ) else {
+            return;
+        };
+        let before = doc.node_count();
+        assert!(doc.set_text(div, "new").is_ok());
+        assert_eq!(doc.text_content(div), Some("new".to_owned()));
+        assert_eq!(doc.parent_id(text), Some(div));
+        assert_eq!(doc.parent_id(span), None);
+        assert_eq!(doc.node_count(), before);
     }
 }

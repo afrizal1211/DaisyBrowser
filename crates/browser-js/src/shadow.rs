@@ -83,6 +83,7 @@ impl ShadowDom {
         let mut nodes: BTreeMap<Handle, ShadowNode> = BTreeMap::new();
         let mut seen: BTreeSet<Handle> = BTreeSet::new();
         let mut text_bytes = 0usize;
+        let mut attribute_bytes = 0usize;
         let mut stack = vec![host.root_node()];
         while let Some(id) = stack.pop() {
             let handle = id.get();
@@ -102,7 +103,13 @@ impl ShadowDom {
                 String::new()
             };
             text_bytes = text_bytes.saturating_add(text.len());
-            let attributes = host.node_attributes(id).into_iter().collect();
+            let attributes: BTreeMap<String, String> =
+                host.node_attributes(id).into_iter().collect();
+            for (name, value) in &attributes {
+                attribute_bytes = attribute_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+            }
             let child_ids = host.node_children(id);
             let children: Vec<Handle> = child_ids.iter().map(|child| child.get()).collect();
             for child in child_ids.into_iter().rev() {
@@ -128,7 +135,7 @@ impl ShadowDom {
             mutations: Vec::new(),
             mutation_cap: usize::MAX,
             mutation_limit_hit: false,
-            attribute_bytes: 0,
+            attribute_bytes,
             text_bytes,
         }
     }
@@ -451,6 +458,9 @@ impl ShadowDom {
     }
 
     pub(crate) fn remove_attribute(&mut self, handle: Handle, name: &str) -> bool {
+        if self.mutation_limit_hit || name.is_empty() || name.len() > MAX_ATTRIBUTE_NAME_BYTES {
+            return false;
+        }
         let key = name.to_ascii_lowercase();
         let old_len = self
             .nodes
