@@ -29,6 +29,14 @@ pub const KEY_HISTORY: &str = "history";
 /// Storage key for the previous session's open URLs.
 pub const KEY_SESSION: &str = "session";
 
+/// Disk backend with atomic writes (Fase 1).
+pub mod fs_backend;
+/// Typed JSON store over a [`StorageBackend`] (Fase 1).
+pub mod json_store;
+
+pub use fs_backend::{FsStorageBackend, DEFAULT_MAX_FILE_BYTES};
+pub use json_store::JsonStore;
+
 /// Errors reported by the storage layer.
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -364,10 +372,62 @@ impl StorageStore for InMemoryStorage {
 /// Available under `cfg(test)` or the `test-support` feature.
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock {
-    use super::{InMemoryStorage, StorageBackend};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{InMemoryStorage, StorageBackend, StorageError};
 
     /// Mock backend: the in-memory store under a test-friendly name.
     pub type MockStorage = InMemoryStorage;
+
+    /// In-memory backend (via [`InMemoryStorage`]) with one-shot write
+    /// fault injection for error-path tests.
+    #[derive(Debug, Default)]
+    pub struct MockStorageBackend {
+        inner: InMemoryStorage,
+        fail_next: AtomicBool,
+    }
+
+    impl MockStorageBackend {
+        /// Creates an empty mock backend.
+        #[must_use]
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Makes the next write (`put`/`delete`) fail once with
+        /// [`StorageError::Backend`]; subsequent writes delegate again.
+        pub fn fail_next_write(&self) {
+            self.fail_next.store(true, Ordering::SeqCst);
+        }
+
+        fn take_failure(&self) -> bool {
+            self.fail_next.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    impl StorageBackend for MockStorageBackend {
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+            self.inner.get(key)
+        }
+
+        fn put(&self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            if self.take_failure() {
+                return Err(StorageError::Backend("injected write failure".to_owned()));
+            }
+            self.inner.put(key, value)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), StorageError> {
+            if self.take_failure() {
+                return Err(StorageError::Backend("injected write failure".to_owned()));
+            }
+            self.inner.delete(key)
+        }
+
+        fn keys(&self) -> Result<Vec<String>, StorageError> {
+            self.inner.keys()
+        }
+    }
 
     /// Creates a mock storage pre-seeded with the schema marker key.
     #[must_use]

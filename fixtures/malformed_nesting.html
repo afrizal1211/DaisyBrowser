@@ -1,0 +1,22 @@
+<!--
+Intentionally malformed fixture for parser error-recovery tests.
+Do not fix to valid HTML. Specific malformations:
+1. Crossing inline tags: <b>/<i> closed out of order.
+2. <div> closed before its child <p> is closed.
+3. Stray closing tags: </section> with no opener, </span> inside text.
+4. List closed out of order: </ul> before </li>.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Malformed Nesting Fixture</title>
+</head>
+<body>
+<p><b>bold <i>both</b> italic</i></p>
+<div><p>Paragraph inside div.</div></p>
+</section>
+<p>Text with stray </span> closing tag.</p>
+<ul><li>one<li>two</ul></li>
+</body>
+</html>

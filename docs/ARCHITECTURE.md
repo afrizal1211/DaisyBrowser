@@ -45,8 +45,8 @@ feature.
 | Crate | Workspace dependencies | Notes |
 | --- | --- | --- |
 | `browser-core` | none (`thiserror`, `url`; optional `tokio` under `async-rt`) | Shared types, limits, error enum, `DomTree` trait. |
-| `browser-net` | `browser-core` (`async-rt`) | `BoxFuture`, `NetError`, `validate_http_url`, `RawHttpResponse`, `CacheEntry`, `HttpTransport`, `CookieJar`, `ResponseCache`, `ImageDecoder`, `NetClient`; test doubles under `cfg(test)` / feature `test-support`. |
-| `browser-storage` | `browser-core` (default features off), `serde` (derive) | Schema envelope v1, sanitized DTOs, `StorageBackend`, `InMemoryStorage`. |
+| `browser-net` | `browser-core` (`async-rt`), `reqwest` (rustls, stream), `http`, `image` (png/jpeg/webp/gif), `futures-util`, `tracing`, `bytes` | `BoxFuture`, `NetError`, `validate_http_url`, `RawHttpResponse`, `CacheEntry`, `HttpTransport`, `CookieJar`, `ResponseCache`, `ImageDecoder`, `NetClient`; Fase 1: `ReqwestTransport`, `TabbedNetClient`, `TabCookieJars`, `ByteLruCache`, `ImageCrateDecoder`, manual redirect loop; test doubles under `cfg(test)` / feature `test-support`. |
+| `browser-storage` | `browser-core` (default features off), `serde` (derive), `serde_json` | Schema envelope v1, sanitized DTOs, `StorageBackend`, `InMemoryStorage`; Fase 1: `JsonStore` (typed JSON + retention) and `FsStorageBackend` (atomic disk writes). |
 | `browser-dom` | `browser-core` | `DomError`, arena-backed `Document` implementing `DomTree`, `HtmlParser` trait. |
 | `browser-css` | `browser-core` only | `CssError`, `Specificity`, typed property enums, `ComputedStyle`, `StyleMap`, `CssParser` and `StyleResolver` traits. Must not depend on `browser-dom`. |
 | `browser-layout` | `browser-core`, `browser-css`, `browser-paint` (default features off) | `LayoutInput`, `LayoutBox`, `LayoutTree`, `LayoutFrame`, `LayoutEngine` trait over `&dyn DomTree`. |
@@ -176,9 +176,9 @@ obligation whose enforcer lands with that implementation in Phase 1.
 
 | Limit | Default | Enforced by |
 | --- | --- | --- |
-| Response body size | 16 MiB | `browser-net` after the transport returns a body; streaming enforcement lands with the Phase 1 transport contract. |
-| Redirects | 8 | `browser-net` Phase 1 redirect loop (not enforced yet; no real transport exists in Phase 0). |
-| Fetch timeout | 15 s | `browser-net` request deadline. |
+| Response body size | 16 MiB | `browser-net` streaming read in `ReqwestTransport` (aborts mid-body past the cap); `NetClient::fetch` also post-checks mock/other transports. |
+| Redirects | 8 | `browser-net` manual loop in `client.rs` (`fetch_with_redirects`, `TabbedNetClient`); reqwest auto-redirect is off. |
+| Fetch timeout | 15 s | `browser-net` per-hop deadline (reqwest timeout + tokio wrapper per hop; a full redirect chain can take up to (redirects+1) x timeout). |
 | Decoded image pixels | 64,000,000 | `browser-core` `DecodedImage::validate` before any image is handed to layout/paint. |
 | DOM nodes | 100,000 | `browser-dom` `Document::append_child`. |
 | DOM depth | 256 | `browser-dom` `Document::append_child`. |
@@ -194,29 +194,32 @@ Exceeding a limit fails with the owning crate's error type (`NetError`,
 `browser-storage` defines versioned payloads wrapped in a schema
 envelope: `SchemaEnvelope` carries `CURRENT_SCHEMA_VERSION = 1`, the
 record kind, and the payload bytes, so a future migration can recognize
-and upgrade older data. DTOs derive `serde` traits, but there is no
-`serde_json` dependency or save/load repository layer yet; that lands in
-Phase 1. Well-known keys are
+and upgrade older data. Fase 1 adds `JsonStore<B: StorageBackend>`
+(prefs/bookmarks/history/session typed load/save, retention caps applied
+on save: bookmarks first N, history most-recent tail; bookmark ids are
+reassigned positionally on load since DTOs carry none) and
+`FsStorageBackend` (atomic write: temp file in the same directory,
+`sync_all`, rename; size checked against `max_file_bytes` before parse;
+parent directory is not fsynced yet). Well-known keys are
 `KEY_SCHEMA`, `KEY_PREFERENCES`, `KEY_BOOKMARKS`, `KEY_HISTORY`, and
 `KEY_SESSION`.
 
 Stored shapes are DTOs (`StoredBookmark`, `StoredHistoryEntry`,
 `StoredPreferences`, `StoredSession`) kept separate from the in-memory types
 in `browser-core`. DTO conversion alone does not sanitize;
-`StorageConfig::sanitize_preferences` must be applied by the caller
-(the Phase 1 load path will enforce it at the boundary):
+`JsonStore` applies `StorageConfig::sanitize_preferences` on BOTH save
+and load, so the boundary is enforced on the typed path:
 
 - Preferences: glass opacity is clamped to `0..=1`; font size is clamped to
   `50..=300`.
 - Floats: any non-finite stored float (NaN or infinite) is replaced by a
   finite fallback (`sanitize_f32`); out-of-range finite values are clamped.
 
-Once the Phase 1 load path exists, sanitization at that boundary will
-keep a corrupt or hand-edited store from pushing invalid values into
-the UI or layout layers. Retention caps (`max_history_entries`,
-`max_bookmarks`) are defined on `StorageConfig` but not yet applied.
-`InMemoryStorage` implements the `StorageBackend` trait for tests and
-ephemeral profiles.
+Sanitization at that boundary keeps a corrupt or hand-edited store from
+pushing invalid values into the UI or layout layers. Retention caps
+(`max_history_entries`, `max_bookmarks`) are applied by `JsonStore` on
+save. `InMemoryStorage` implements the `StorageBackend` trait for tests
+and ephemeral profiles.
 
 ## Build and CI hygiene
 
@@ -262,6 +265,19 @@ Phase 0 is contracts and stubs, not a working browser:
   limit arithmetic only. See `fuzz/README.md`.
 - Fixtures in `fixtures/` are smoke-test seeds; no parser consumes them yet.
   See `fixtures/README.md`.
+- Fase 1 implemented core/net/storage in depth: `browser-core` gained
+  atomic `TabId`/`ResourceId` generators and a bounded-channel helper
+  (`async_rt`, feature `async-rt`); `browser-net` gained the reqwest
+  (rustls, streaming-capped) transport, manual bounded redirect loop
+  with cross-origin sensitive-header stripping, per-tab cookie jars,
+  a byte-bounded LRU cache, and an `image`-crate decoder that checks
+  header dimensions against `max_image_pixels` before allocating;
+  `browser-storage` gained `JsonStore` (sanitize on save AND load,
+  retention on save) and `FsStorageBackend` (atomic temp-file +
+  `sync_all` + rename writes, `max_file_bytes` check before parse).
+  Still open: cookie `Domain` verification against the request host,
+  cache `Vary`/`Authorization` separation, directory fsync after
+  rename, and a private/loopback-address policy decision.
 
 ## Security notes
 
@@ -269,13 +285,18 @@ Phase 0 is contracts and stubs, not a working browser:
   a host, and rejects URLs with embedded credentials (userinfo), so saved
   or navigated URLs cannot smuggle credentials into request headers or logs.
 - Sensitive headers (for example `Authorization` and `Cookie`) are classified
-  by `is_sensitive_header`; redirect and cross-origin handling must not leak
-  them to a new origin. That stripping, redirect counting (8), cookie
-  `Domain` verification against the request host, and a private/loopback
-  address (SSRF) policy are Phase 1 obligations: no real transport exists
-  in Phase 0, so none of them are enforced yet. The response cache is
-  URL-keyed and enforces only a per-entry size cap so far; Vary/`Authorization`
-  separation and a total cache budget land with the transport.
+  by `is_sensitive_header`. Since Fase 1 the manual redirect loop strips
+  them on cross-origin hops (and always recomputes `Cookie` from the jar),
+  and `ReqwestTransport` never logs sensitive header values. Still open:
+  cookie `Domain` verification against the request host, cache
+  `Vary`/`Authorization` separation (caches remain URL-keyed; the Fase 1
+  `ByteLruCache` adds a total byte budget on the tabbed path), and a
+  private/loopback-address (SSRF) policy decision — loopback stays
+  allowed today because local development and tests depend on it.
+- TLS verification is ON for the reqwest transport (rustls, platform
+  roots; no `danger_accept_invalid_*` anywhere), automatic redirects are
+  OFF (`Policy::none()`), and reqwest has no cookie store compiled in
+  (manual jars are authoritative).
 - Unsafe code is forbidden (`#![forbid(unsafe_code)]`) in every crate except
   the single surface-creation helper in `browser-paint`'s GPU module, where
   `wgpu` requires it to build a surface from a raw window handle. That

@@ -672,9 +672,110 @@ pub trait DomTree: Send + Sync {
     fn document_url(&self) -> Option<Url>;
 }
 
+/// Monotonic atomic [`TabId`] generator. Ids start at 1; 0 is never
+/// issued (the counter wraps past `u64::MAX` back to 1).
+#[derive(Debug)]
+pub struct TabIdGenerator {
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl TabIdGenerator {
+    /// Creates a generator whose next id is 1.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Allocates the next identifier.
+    #[must_use]
+    pub fn next_id(&self) -> TabId {
+        loop {
+            let value = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if value != 0 {
+                return TabId::new(value);
+            }
+        }
+    }
+}
+
+impl Default for TabIdGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Monotonic atomic [`ResourceId`] generator. Same allocation rules as
+/// [`TabIdGenerator`].
+#[derive(Debug)]
+pub struct ResourceIdGenerator {
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl ResourceIdGenerator {
+    /// Creates a generator whose next id is 1.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Allocates the next identifier.
+    #[must_use]
+    pub fn next_id(&self) -> ResourceId {
+        loop {
+            let value = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if value != 0 {
+                return ResourceId::new(value);
+            }
+        }
+    }
+}
+
+impl Default for ResourceIdGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Bounded async channel helpers, available with the `async-rt` feature.
+#[cfg(feature = "async-rt")]
+pub mod async_rt {
+    /// Bounded sender half.
+    pub type BoundedSender<T> = tokio::sync::mpsc::Sender<T>;
+    /// Bounded receiver half.
+    pub type BoundedReceiver<T> = tokio::sync::mpsc::Receiver<T>;
+
+    /// Creates a bounded channel. `capacity` is clamped to at least 1
+    /// (`tokio::sync::mpsc::channel(0)` would panic).
+    #[must_use]
+    pub fn bounded_channel<T>(capacity: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
+        tokio::sync::mpsc::channel(capacity.max(1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn id_generators_are_monotonic_and_skip_zero() {
+        let tabs = TabIdGenerator::new();
+        assert_eq!(tabs.next_id(), TabId::new(1));
+        assert_eq!(tabs.next_id(), TabId::new(2));
+        let resources = ResourceIdGenerator::default();
+        assert_eq!(resources.next_id(), ResourceId::new(1));
+    }
+
+    #[cfg(feature = "async-rt")]
+    #[test]
+    fn bounded_channel_clamps_zero_capacity() {
+        let (tx, mut rx) = async_rt::bounded_channel(0);
+        assert!(tx.blocking_send(42).is_ok());
+        assert_eq!(rx.blocking_recv(), Some(42));
+    }
 
     #[test]
     fn default_limits_match_spec() {

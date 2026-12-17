@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Unclosed Tags Fixture</title>
+</head>
+<body>
+<!-- EOF with open elements: parser should implicitly close all open
+     elements at EOF. This file intentionally ends without closing
+     the body or html elements. -->
+<div>
+<div>
+<p>Paragraph with <b>bold text
+<span>span text
+<ul>
+<li>Item one
+<li>Item two

@@ -3,7 +3,7 @@
 //! Security posture: only `http`/`https` URLs without embedded
 //! credentials are accepted ([`validate_http_url`]); sensitive headers
 //! ([`is_sensitive_header`]) are stripped from cross-origin redirects
-//! by the client layer in later phases. Response sizes, redirect
+//! by the manual redirect loop in [`client`]. Response sizes, redirect
 //! counts, and timeouts are governed by
 //! [`browser_core::ResourceLimits`].
 
@@ -17,6 +17,23 @@ use std::time::Duration;
 
 use browser_core::{DecodedImage, FetchRequest, FetchResponse, ResourceLimits, Url};
 use thiserror::Error;
+
+/// Byte-bounded LRU response cache (Fase 1).
+pub mod cache;
+/// Manual redirect loop and per-tab client (Fase 1).
+pub mod client;
+/// Per-tab cookie isolation (Fase 1).
+pub mod cookie_jar;
+/// `image`-crate decoder with pre-allocation dimension guards (Fase 1).
+pub mod image_decoder;
+/// Production `reqwest` (rustls) transport (Fase 1).
+pub mod reqwest_transport;
+
+pub use cache::ByteLruCache;
+pub use client::TabbedNetClient;
+pub use cookie_jar::TabCookieJars;
+pub use image_decoder::ImageCrateDecoder;
+pub use reqwest_transport::ReqwestTransport;
 
 /// Boxed sendable future used by the transport trait (object-safe async).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -517,6 +534,9 @@ pub fn now_unix_ms() -> i64 {
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock {
     use super::*;
+
+    /// Alias using the Phase 1 naming for the canned-response transport.
+    pub type MockHttpTransport = MockTransport;
 
     /// Canned-response transport keyed by exact URL string.
     #[derive(Clone, Debug, Default)]
