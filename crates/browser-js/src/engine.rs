@@ -528,7 +528,8 @@ fn run_turn(
     if host_box.is_cancelled() {
         return Err(JsError::Terminated);
     }
-    let shadow = ShadowDom::from_host(&*host_box);
+    let mut shadow = ShadowDom::from_host(&*host_box);
+    shadow.set_mutation_cap(limits.max_dom_mutations_per_tick);
     {
         let mut guard = lock_shared(shared);
         guard.host = Some(host_box);
@@ -775,7 +776,7 @@ fn flush_shadow(
     limits: &JsLimits,
 ) -> Result<(), JsError> {
     let mutations = shadow.mutations();
-    if mutations.len() > limits.max_dom_mutations_per_tick {
+    if shadow.mutation_limit_hit() || mutations.len() > limits.max_dom_mutations_per_tick {
         return Err(JsError::LimitExceeded(
             "DOM mutation limit exceeded".to_owned(),
         ));

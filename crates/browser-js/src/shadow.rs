@@ -63,6 +63,8 @@ pub(crate) struct ShadowDom {
     root: Handle,
     next_temp: Handle,
     mutations: Vec<DomMutation>,
+    mutation_cap: usize,
+    mutation_limit_hit: bool,
 }
 
 impl ShadowDom {
@@ -107,6 +109,8 @@ impl ShadowDom {
             root,
             next_temp: Handle::MAX,
             mutations: Vec::new(),
+            mutation_cap: usize::MAX,
+            mutation_limit_hit: false,
         }
     }
 
@@ -132,7 +136,25 @@ impl ShadowDom {
             root: handle,
             next_temp: Handle::MAX,
             mutations: Vec::new(),
+            mutation_cap: usize::MAX,
+            mutation_limit_hit: false,
         }
+    }
+
+    pub(crate) fn set_mutation_cap(&mut self, cap: usize) {
+        self.mutation_cap = cap;
+    }
+
+    pub(crate) fn mutation_limit_hit(&self) -> bool {
+        self.mutation_limit_hit
+    }
+
+    fn record_mutation(&mut self, mutation: DomMutation) {
+        if self.mutations.len() >= self.mutation_cap {
+            self.mutation_limit_hit = true;
+            return;
+        }
+        self.mutations.push(mutation);
     }
 
     pub(crate) fn mutations(&self) -> &[DomMutation] {
@@ -255,7 +277,7 @@ impl ShadowDom {
                 existing: None,
             },
         );
-        self.mutations.push(DomMutation::CreateElement {
+        self.record_mutation(DomMutation::CreateElement {
             handle,
             tag: stored_tag,
         });
@@ -280,7 +302,7 @@ impl ShadowDom {
             false
         };
         if ok {
-            self.mutations.push(DomMutation::SetText {
+            self.record_mutation(DomMutation::SetText {
                 handle,
                 text: text.to_owned(),
             });
@@ -298,7 +320,7 @@ impl ShadowDom {
             None => false,
         };
         if ok {
-            self.mutations.push(DomMutation::SetAttribute {
+            self.record_mutation(DomMutation::SetAttribute {
                 handle,
                 name: name.to_ascii_lowercase(),
                 value: value.to_owned(),
@@ -316,7 +338,7 @@ impl ShadowDom {
             None => false,
         };
         if ok {
-            self.mutations.push(DomMutation::RemoveAttribute {
+            self.record_mutation(DomMutation::RemoveAttribute {
                 handle,
                 name: name.to_ascii_lowercase(),
             });
@@ -345,8 +367,7 @@ impl ShadowDom {
                 node.children.push(child);
             }
         }
-        self.mutations
-            .push(DomMutation::AppendChild { parent, child });
+        self.record_mutation(DomMutation::AppendChild { parent, child });
         true
     }
 
@@ -364,8 +385,7 @@ impl ShadowDom {
         if let Some(node) = self.nodes.get_mut(&child) {
             node.parent = None;
         }
-        self.mutations
-            .push(DomMutation::RemoveChild { parent, child });
+        self.record_mutation(DomMutation::RemoveChild { parent, child });
         true
     }
 

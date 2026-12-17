@@ -189,59 +189,66 @@ fn fetch_impl<'js>(
     limits: JsLimits,
     raw_url: &str,
 ) -> Result<Promise<'js>, rquickjs::Error> {
-    let mut guard = lock_shared(shared);
-    if guard.fetch_count_this_turn >= limits.max_pending_fetches
-        || guard.pending_fetches.len() >= limits.max_pending_fetches
-    {
-        drop(guard);
-        return rejected_promise(ctx, "too many pending fetches");
-    }
-    let parsed: Url = match Url::parse(raw_url) {
-        Ok(url) => url,
-        Err(_) => match guard.current_origin.as_ref() {
-            Some(origin) => match origin.join(raw_url) {
+    let (id, origin, parsed) = {
+        let mut guard = lock_shared(shared);
+        if guard.fetch_count_this_turn >= limits.max_pending_fetches
+            || guard.pending_fetches.len() >= limits.max_pending_fetches
+        {
+            drop(guard);
+            return rejected_promise(ctx, "too many pending fetches");
+        }
+        let Some(origin) = guard.current_origin.clone() else {
+            drop(guard);
+            return rejected_promise(ctx, "no document origin");
+        };
+        let parsed = match Url::parse(raw_url) {
+            Ok(url) => url,
+            Err(_) => match origin.join(raw_url) {
                 Ok(url) => url,
                 Err(_) => {
                     drop(guard);
                     return rejected_promise(ctx, "invalid url");
                 }
             },
-            None => {
-                drop(guard);
-                return rejected_promise(ctx, "invalid url");
-            }
-        },
-    };
-    guard.fetch_count_this_turn = guard.fetch_count_this_turn.saturating_add(1);
-    let id = guard.next_fetch_id;
-    guard.next_fetch_id = guard.next_fetch_id.saturating_add(1);
-    let origin = match &guard.current_origin {
-        Some(found) => found.clone(),
-        None => parsed.clone(),
-    };
-    let request_result = match guard.host.as_mut() {
-        Some(host) => host.request_fetch(id, parsed, &origin),
-        None => Err(JsHostError {
-            message: "no host".to_owned(),
-        }),
-    };
-    match request_result {
-        Err(error) => {
+        };
+        if !same_origin(&origin, &parsed) {
             drop(guard);
-            rejected_promise(ctx, &error.message)
+            return rejected_promise(ctx, "cross-origin fetch blocked");
         }
-        Ok(()) => {
-            let (promise, resolve, reject) = Promise::new(ctx)?;
-            guard.pending_fetches.insert(
-                id,
-                (
-                    Persistent::save(ctx, resolve),
-                    Persistent::save(ctx, reject),
-                ),
-            );
-            Ok(promise)
+        guard.fetch_count_this_turn = guard.fetch_count_this_turn.saturating_add(1);
+        let id = guard.next_fetch_id;
+        guard.next_fetch_id = guard.next_fetch_id.saturating_add(1);
+        (id, origin, parsed)
+    };
+
+    let (promise, resolve, reject) = Promise::new(ctx)?;
+    let request_result = {
+        let mut guard = lock_shared(shared);
+        guard.pending_fetches.insert(
+            id,
+            (
+                Persistent::save(ctx, resolve),
+                Persistent::save(ctx, reject.clone()),
+            ),
+        );
+        match guard.host.as_mut() {
+            Some(host) => host.request_fetch(id, parsed, &origin),
+            None => Err(JsHostError {
+                message: "no host".to_owned(),
+            }),
         }
+    };
+    if let Err(error) = request_result {
+        let _ = lock_shared(shared).pending_fetches.remove(&id);
+        let _ = reject.call::<_, ()>((error.message,));
     }
+    Ok(promise)
+}
+
+fn same_origin(left: &Url, right: &Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
 }
 
 /// Builds the JS `Response` object for a settled fetch.
