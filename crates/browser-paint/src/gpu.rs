@@ -62,8 +62,8 @@ impl Default for GpuConfig {
 
 /// `wgpu` renderer presenting rounded rectangles to a surface.
 pub struct GpuRenderer {
-    _instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
+    _instance: wgpu::Instance,
     _device: wgpu::Device,
     _queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,

@@ -9,27 +9,41 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# Fase 0 stub: no external dependencies yet on purpose.
-# TODO(adopt cargo-fuzz): add libfuzzer-sys and wire the workspace crates
-# (browser-core, browser-net's URL validation, browser-dom, browser-css,
-# browser-paint) once cargo-fuzz is adopted. At that point each target
-# switches from a plain `fn main()` binary to libfuzzer-sys with the
-# `fuzz_target!` macro, and each [[bin]] below gains `harness = false`.
-# Plain binaries with `fn main()` must NOT set `harness = false` today:
-# the default harness is correct for them.
+[dependencies]
+libfuzzer-sys = "0.4"
+browser-core = { path = "../crates/browser-core" }
+browser-dom = { path = "../crates/browser-dom" }
+browser-css = { path = "../crates/browser-css" }
+browser-net = { path = "../crates/browser-net", features = ["test-support"] }
+browser-paint = { path = "../crates/browser-paint", default-features = false, features = ["backend-cpu"] }
+# Direct dep only so display_list can name tiny_skia::Pixmap for
+# CpuRenderer::render (browser-paint does not re-export it). Version
+# matches browser-paint's own tiny-skia dep so a single copy is linked.
+tiny-skia = "0.12"
+
+# Deliberately no browser-layout / taffy / cosmic-text deps: the
+# display_list target exercises browser-paint directly, keeping the
+# fuzz build graph light (no layout engine, no text stack, no GPU).
 
 [[bin]]
 name = "url"
 path = "fuzz_targets/url.rs"
+harness = false
 
 [[bin]]
 name = "html"
 path = "fuzz_targets/html.rs"
+harness = false
 
 [[bin]]
 name = "css"
 path = "fuzz_targets/css.rs"
+harness = false
 
 [[bin]]
 name = "display_list"
 path = "fuzz_targets/display_list.rs"
+harness = false
+
+[package.metadata]
+cargo-fuzz = true

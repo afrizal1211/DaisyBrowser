@@ -229,6 +229,39 @@ fn parse_viewport(value: &str) -> Result<(f32, f32), String> {
     Ok((width, height))
 }
 
+/// Reads a regular file with a hard byte cap (rejects non-regular
+/// files such as FIFOs/devices, which would otherwise block or grow
+/// without bound).
+pub(crate) fn read_bounded_bytes(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let metadata =
+        std::fs::metadata(path).map_err(|err| format!("cannot stat {}: {err}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    let mut buf: Vec<u8> = Vec::new();
+    file.by_ref()
+        .take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    if buf.len() > cap {
+        return Err(format!(
+            "file {} exceeds the {cap} byte cap",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+/// Bounded read + strict UTF-8 decode for HTML/CSS text inputs.
+pub(crate) fn read_bounded_text(path: &Path, cap: usize) -> Result<String, String> {
+    let bytes = read_bounded_bytes(path, cap)?;
+    String::from_utf8(bytes).map_err(|err| format!("{} is not valid UTF-8: {err}", path.display()))
+}
+
 fn resolve_local_path(url: &Url) -> Result<PathBuf, String> {
     if url.scheme() == "file" {
         return url
@@ -246,15 +279,21 @@ fn signature_of(doc: &Document, id: NodeId) -> Option<ElementSignature> {
     let NodePayload::Element(data) = &node.payload else {
         return None;
     };
-    let inline_declarations = data
+    let inline_too_large = data
         .get_attribute("style")
-        .map(|style| {
-            StandardCssParser::new()
-                .parse_declarations(style)
-                .ok()
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+        .is_some_and(|style| style.len() > ResourceLimits::default().max_css_bytes);
+    let inline_declarations = if inline_too_large {
+        Vec::new()
+    } else {
+        data.get_attribute("style")
+            .map(|style| {
+                StandardCssParser::new()
+                    .parse_declarations(style)
+                    .ok()
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    };
     Some(ElementSignature {
         tag: data.tag.clone(),
         id: data.get_attribute("id").map(ToOwned::to_owned),
@@ -303,8 +342,7 @@ fn load_stylesheets(
             .join(href)
             .map_err(|err| format!("invalid stylesheet href {href:?}: {err}"))?;
         let path = resolve_local_path(&href_url)?;
-        let css = std::fs::read_to_string(&path)
-            .map_err(|err| format!("cannot read stylesheet {}: {err}", path.display()))?;
+        let css = read_bounded_text(&path, limits.max_css_bytes)?;
         let sheet = css_parser
             .parse(&css, limits)
             .map_err(|err| format!("stylesheet {} failed to parse: {err}", path.display()))?;
@@ -321,8 +359,7 @@ fn load_stylesheets(
 
 fn run_headless_dump(options: &CliOptions, url: &Url) -> Result<(), String> {
     let path = resolve_local_path(url)?;
-    let html = std::fs::read_to_string(&path)
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let html = read_bounded_text(&path, ResourceLimits::default().max_response_bytes)?;
     let limits = ResourceLimits::default();
     let doc = Html5Parser::new()
         .parse(&html, Some(url.clone()), &limits)

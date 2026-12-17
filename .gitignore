@@ -5,3 +5,4 @@
 *.tar.gz
 *.zip
 *.sha256
+/fuzz/artifacts

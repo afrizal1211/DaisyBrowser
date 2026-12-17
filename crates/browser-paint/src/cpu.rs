@@ -39,12 +39,16 @@ const FONT_CANDIDATES: &[&str] = &[
 /// [`CpuRenderer::load_system_font`] and do not need a direct
 /// `fontdue` dependency. Registered images are keyed by
 /// [`ResourceId`].
+/// Maximum total bytes held by the registered-image registry.
+const MAX_REGISTERED_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct CpuRenderer {
     width: u32,
     height: u32,
     font: Option<fontdue::Font>,
     images: BTreeMap<ResourceId, DecodedImage>,
+    images_bytes: usize,
 }
 
 impl CpuRenderer {
@@ -62,6 +66,7 @@ impl CpuRenderer {
             height,
             font: None,
             images: BTreeMap::new(),
+            images_bytes: 0,
         })
     }
 
@@ -108,7 +113,33 @@ impl CpuRenderer {
     /// No validation happens here; rendering skips images whose
     /// dimensions do not match their RGBA buffer.
     pub fn register_image(&mut self, resource: ResourceId, image: DecodedImage) {
-        self.images.insert(resource, image);
+        // Validate dimensions/buffer and enforce a total registry byte
+        // budget so crafted inputs cannot accumulate unbounded memory.
+        if image.width == 0 || image.height == 0 {
+            return;
+        }
+        let wanted = (image.width as usize)
+            .checked_mul(image.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if wanted != Some(image.rgba.len()) {
+            return;
+        }
+        let new_bytes = image.rgba.len();
+        let old_bytes = self
+            .images
+            .get(&resource)
+            .map(|old| old.rgba.len())
+            .unwrap_or(0);
+        let prospective = self
+            .images_bytes
+            .checked_sub(old_bytes)
+            .and_then(|remaining| remaining.checked_add(new_bytes));
+        if let Some(total) = prospective {
+            if total <= MAX_REGISTERED_IMAGE_BYTES {
+                self.images_bytes = total;
+                self.images.insert(resource, image);
+            }
+        }
     }
 
     /// Number of registered images.
@@ -140,7 +171,8 @@ impl CpuRenderer {
             });
         }
 
-        let mut clip_stack: Vec<tiny_skia::Mask> = Vec::new();
+        let mut clip_stack: Vec<browser_core::Rect> = Vec::new();
+        let mut clip_mask_cache: Option<tiny_skia::Mask> = None;
 
         for command in list.commands() {
             match command {
@@ -164,20 +196,38 @@ impl CpuRenderer {
                         &paint,
                         tiny_skia::FillRule::Winding,
                         tiny_skia::Transform::identity(),
-                        clip_stack.last(),
+                        clip_mask_cache.as_ref(),
                     );
                 }
                 DisplayCommand::PushClip { rect } => {
-                    let Some(mask) = clip_mask(rect, self.width, self.height) else {
-                        return Err(PaintError::Resource(
-                            "clip mask allocation failed".to_string(),
-                        ));
+                    // Fold clips to a single intersection rect (like the
+                    // GPU scissor stack): at most one mask allocation is
+                    // retained regardless of nesting depth.
+                    let folded = match clip_stack.last() {
+                        Some(parent) => parent.intersect(rect),
+                        None => *rect,
                     };
-                    clip_stack.push(intersect_with_parent(mask, clip_stack.last()));
+                    clip_stack.push(folded);
+                    clip_mask_cache = match clip_stack.last() {
+                        Some(current) => {
+                            Some(clip_mask(current, self.width, self.height).ok_or_else(|| {
+                                PaintError::Resource("clip mask allocation failed".to_string())
+                            })?)
+                        }
+                        None => None,
+                    };
                 }
                 DisplayCommand::PopClip => {
                     // An unbalanced pop is ignored.
                     clip_stack.pop();
+                    clip_mask_cache = match clip_stack.last() {
+                        Some(current) => {
+                            Some(clip_mask(current, self.width, self.height).ok_or_else(|| {
+                                PaintError::Resource("clip mask allocation failed".to_string())
+                            })?)
+                        }
+                        None => None,
+                    };
                 }
                 DisplayCommand::TextRun {
                     x,
@@ -258,21 +308,19 @@ fn rect_is_finite(rect: &browser_core::Rect) -> bool {
     rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
 }
 
-/// Returns true when `mask` allows the pixel at (`x`, `y`).
-///
-/// A missing mask allows every pixel. A mask with no entry for a
-/// pixel (out of range) rejects it.
-fn clip_allows(mask: Option<&tiny_skia::Mask>, width: u32, x: u32, y: u32) -> bool {
-    let Some(mask) = mask else {
+/// Returns true when `clip` allows the pixel at (`x`, `y`), tested at
+/// the pixel center. A missing clip allows every pixel; a non-finite
+/// clip rect rejects every pixel.
+fn clip_allows(clip: Option<&browser_core::Rect>, x: u32, y: u32) -> bool {
+    let Some(rect) = clip else {
         return true;
     };
-    let Some(index) = (y as usize)
-        .checked_mul(width as usize)
-        .and_then(|row| row.checked_add(x as usize))
-    else {
+    if !rect_is_finite(rect) {
         return false;
-    };
-    matches!(mask.data().get(index), Some(&value) if value > 0)
+    }
+    let cx = x as f32 + 0.5;
+    let cy = y as f32 + 0.5;
+    cx >= rect.x && cx < rect.right() && cy >= rect.y && cy < rect.bottom()
 }
 
 /// Widens a `usize` to `i64`, saturating at `i64::MAX`.
@@ -331,7 +379,7 @@ fn draw_text_run(
     text: &str,
     color: &browser_core::Color,
     font_size: f32,
-    clip: Option<&tiny_skia::Mask>,
+    clip: Option<&browser_core::Rect>,
 ) {
     if !x.is_finite() || !y.is_finite() || !font_size.is_finite() || font_size <= 0.0 {
         return;
@@ -385,7 +433,7 @@ fn draw_text_run(
                 let (Ok(px), Ok(py)) = (u32::try_from(pixel_x), u32::try_from(pixel_y)) else {
                     continue;
                 };
-                if !clip_allows(clip, pixmap.width(), px, py) {
+                if !clip_allows(clip, px, py) {
                     continue;
                 }
                 let src_a = u32::from(coverage_value) * u32::from(color.a) / 255;
@@ -432,7 +480,7 @@ fn draw_image(
     image: &DecodedImage,
     dest: &browser_core::Rect,
     opacity: f32,
-    clip: Option<&tiny_skia::Mask>,
+    clip: Option<&browser_core::Rect>,
 ) {
     if image.width == 0 || image.height == 0 || dest.is_empty() || !rect_is_finite(dest) {
         return;
@@ -479,7 +527,7 @@ fn draw_image(
             let (Ok(px), Ok(py)) = (u32::try_from(dx), u32::try_from(dy)) else {
                 continue;
             };
-            if !clip_allows(clip, pixmap.width(), px, py) {
+            if !clip_allows(clip, px, py) {
                 continue;
             }
             let Some(src_index) = (sy as usize)
@@ -579,22 +627,6 @@ fn clip_mask(rect: &browser_core::Rect, width: u32, height: u32) -> Option<tiny_
         }
     }
     Some(mask)
-}
-
-/// Intersects `mask` with the parent clip mask, pixel by pixel.
-///
-/// Both masks are hard-edge (values 0 or 255), so per-pixel minimum is
-/// exact set intersection.
-fn intersect_with_parent(
-    mut mask: tiny_skia::Mask,
-    parent: Option<&tiny_skia::Mask>,
-) -> tiny_skia::Mask {
-    if let Some(parent) = parent {
-        for (dst, src) in mask.data_mut().iter_mut().zip(parent.data().iter()) {
-            *dst = (*dst).min(*src);
-        }
-    }
-    mask
 }
 
 #[cfg(test)]

@@ -317,9 +317,28 @@ Phase 0 is contracts and stubs, not a working browser:
   (preferences/bookmarks/history via `JsonStore` on
   `FsStorageBackend`). Requesting an uncompiled backend fails with
   `UiError::BackendUnavailable` and a non-zero exit.
-  Still open: cookie `Domain` verification against the request host,
+- Fase 5 hardened the MVP and added fuzzing (JS integration deferred:
+  the full security audit returned NO-GO with three blockers, all
+  fixed and regression-tested before this commit — a delta re-audit
+  is the gate for the JS iteration). Fixes: bounded regular-file
+  reads for all local HTML/CSS inputs (no FIFO/device hangs),
+  RFC 6265 cookie domain-match with host-only isolation, and the
+  windowed worker now fetches through the per-tab client whose cache
+  is byte-budgeted and never stores credentialed/`Set-Cookie`/
+  redirect responses. `cargo audit` reports zero vulnerabilities
+  (one allowed unmaintained warning for transitive `ttf-parser`).
+  `fuzz/` now contains real `cargo-fuzz` targets (url/html/css/
+  display_list) with conservative limits and corpus seeds from
+  `fixtures/`; `.github/workflows/fuzz.yml` runs them weekly on
+  nightly. The chosen future JS engine is `rquickjs` (probe:
+  `cargo check` 5.4s / 277 MB RSS vs boa 15s / 823 MB; it exposes
+  `set_memory_limit`, `set_max_stack_size`, and an interrupt handler
+  for quotas) behind the existing sandboxed `ScriptEngine` trait —
+  integration is deferred until a clean re-audit.
+  Still open:
   cache `Vary`/`Authorization` separation, directory fsync after
-  rename, and a private/loopback-address policy decision.
+  rename, and the private-address guard for page-initiated fetching
+  (see Security notes).
 
 ## Security notes
 
@@ -329,12 +348,20 @@ Phase 0 is contracts and stubs, not a working browser:
 - Sensitive headers (for example `Authorization` and `Cookie`) are classified
   by `is_sensitive_header`. Since Fase 1 the manual redirect loop strips
   them on cross-origin hops (and always recomputes `Cookie` from the jar),
-  and `ReqwestTransport` never logs sensitive header values. Still open:
-  cookie `Domain` verification against the request host, cache
-  `Vary`/`Authorization` separation (caches remain URL-keyed; the Fase 1
-  `ByteLruCache` adds a total byte budget on the tabbed path), and a
-  private/loopback-address (SSRF) policy decision — loopback stays
-  allowed today because local development and tests depend on it.
+  and `ReqwestTransport` never logs sensitive header values. Cookie
+  domain handling follows RFC 6265 since Fase 5: `Domain` attributes
+  not matching the request host (or a parent of it) are rejected,
+  host-only cookies never leak to subdomains, path matching requires a
+  `/` boundary, `Max-Age<=0` deletes, `Expires` is parsed, and jars are
+  capped (3000 cookies, 4 KiB name/value each). The windowed worker
+  fetches through the per-tab client whose cache never stores
+  credentialed, `Set-Cookie`, or redirect responses. Still open:
+  cache `Vary` separation (caches remain URL-keyed), and a
+  private-address guard for *page-initiated* fetching — top-level
+  address-bar navigation to loopback/private hosts stays allowed by
+  user intent, but subresource/JS-initiated requests to public→private
+  addresses must be blocked (with DNS-rebinding defense) before
+  Fase 6 enables subresource loading or script network access.
 - TLS verification is ON for the reqwest transport (rustls, platform
   roots; no `danger_accept_invalid_*` anywhere), automatic redirects are
   OFF (`Policy::none()`), and reqwest has no cookie store compiled in

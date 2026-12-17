@@ -29,7 +29,7 @@ pub(crate) fn resolve_font_px(style: &ComputedStyle, parent_font_px: f32, viewpo
         LengthValue::Vh(value) => Some(value / 100.0 * viewport.height),
     };
     match resolved {
-        Some(value) if value.is_finite() && value > 0.0 => value,
+        Some(value) if value.is_finite() && value > 0.0 => value.min(1024.0),
         _ => 16.0,
     }
 }
@@ -50,7 +50,7 @@ pub(crate) fn resolve_fixed_px(
         LengthValue::Vh(vh) => Some(vh / 100.0 * viewport.height),
     };
     match resolved {
-        Some(value) if value.is_finite() && value > 0.0 => value,
+        Some(value) if value.is_finite() && value > 0.0 => value.min(1024.0),
         _ => 0.0,
     }
 }

@@ -60,6 +60,7 @@ impl TextShaper {
         {
             return fallback_wrap(text, font_size_px, width_cap);
         }
+        let font_size_px = font_size_px.min(1024.0);
         match self.shape_with_cosmic(text, font_size_px, width_cap) {
             Some(lines) if !lines.is_empty() => lines,
             _ => fallback_wrap(text, font_size_px, width_cap),
@@ -77,6 +78,11 @@ impl TextShaper {
         max_width: Option<f32>,
     ) -> (f32, f32) {
         let cap = max_width.unwrap_or(10000.0);
+        let font_size_px = if font_size_px.is_finite() {
+            font_size_px.min(1024.0)
+        } else {
+            font_size_px
+        };
         let lines = self.shape(text, font_size_px, cap);
         let width = lines.iter().map(|line| line.width).fold(0.0f32, f32::max);
         let height = if font_size_px.is_finite() {

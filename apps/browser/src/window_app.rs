@@ -82,7 +82,7 @@ struct Worker {
     active: Option<TabId>,
     next_tab: TabIdGenerator,
     limits: ResourceLimits,
-    client: browser_net::NetClient,
+    client: browser_net::TabbedNetClient,
     runtime: tokio::runtime::Runtime,
     event_tx: BoundedSender<NavEvent>,
     frame_tx: BoundedSender<LoadedPage>,
@@ -100,18 +100,17 @@ impl Worker {
         let _ = self.event_tx.blocking_send(event);
     }
 
-    fn fetch_url(&self, url: &Url) -> Result<(Vec<u8>, Url, u16), String> {
+    fn fetch_url(&self, tab: TabId, url: &Url) -> Result<(Vec<u8>, Url, u16), String> {
         if url.scheme() == "file" {
             let path = resolve_local_path(url)?;
-            let bytes = std::fs::read(&path)
-                .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            let bytes = super::read_bounded_bytes(&path, self.limits.max_response_bytes)?;
             return Ok((bytes, url.clone(), 200));
         }
         if url.scheme() == "http" || url.scheme() == "https" {
             let request = browser_core::FetchRequest::get(url.clone());
             let response = self
                 .runtime
-                .block_on(self.client.fetch_with_redirects(&request))
+                .block_on(self.client.fetch_for_tab(tab, &request))
                 .map_err(|err| err.to_string())?;
             return Ok((response.body, response.final_url, response.status));
         }
@@ -119,6 +118,7 @@ impl Worker {
     }
 
     fn navigate(&mut self, tab: TabId, url: Url, push_history: bool) {
+        let started = std::time::Instant::now();
         self.register_tab(tab);
         self.active = Some(tab);
         self.send_event(NavEvent::Started {
@@ -134,13 +134,20 @@ impl Worker {
             });
         };
 
-        let (bytes, final_url, status) = match self.fetch_url(&url) {
+        let (bytes, final_url, status) = match self.fetch_url(tab, &url) {
             Ok(fetched) => fetched,
             Err(message) => {
                 failed(self, message);
                 return;
             }
         };
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            failed(
+                self,
+                "navigation deadline exceeded before parsing".to_owned(),
+            );
+            return;
+        }
         let html = String::from_utf8_lossy(&bytes).into_owned();
         let doc = match browser_dom::Html5Parser::new().parse(
             &html,
@@ -169,6 +176,13 @@ impl Worker {
         );
         let viewport = Size::new(800.0, 600.0);
         let input = browser_layout::LayoutInput::new(doc.root_id(), viewport, styles.clone());
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            failed(
+                self,
+                "navigation deadline exceeded before layout".to_owned(),
+            );
+            return;
+        }
         let frame = match engine.layout(&doc, &input) {
             Ok(laid_out) => laid_out,
             Err(err) => {
@@ -286,7 +300,7 @@ fn worker_loop(
         active: None,
         next_tab: TabIdGenerator::new(),
         limits,
-        client: browser_net::NetClient::new(Arc::new(transport), limits),
+        client: browser_net::TabbedNetClient::new(Arc::new(transport), limits),
         runtime,
         event_tx,
         frame_tx,

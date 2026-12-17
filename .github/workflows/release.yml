@@ -44,7 +44,7 @@ jobs:
       - name: Build release binary
         env:
           CARGO_BUILD_JOBS: "4"
-        run: cargo build --release --locked -p browser --features backend-cpu,backend-gpu
+        run: cargo build --release --locked -p browser --features backend-cpu,backend-gpu,window
 
       - name: Package archive (Linux)
         if: runner.os == 'Linux'

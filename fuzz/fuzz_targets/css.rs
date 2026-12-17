@@ -1,56 +1,48 @@
-//! Fase 0 stub for CSS handling.
+//! CSS parsing and cascade resolution fuzz target.
 //!
-//! Placeholder exercise only: no CSS parser is wired into this isolated
-//! crate yet. This target counts braces and reports byte length against
-//! the documented CSS limits (4 MiB, 50k rules, nesting depth 64) as
-//! plain numbers; it performs no real parsing. It must exit 0 and never
-//! panic on arbitrary input bytes.
+//! Invariants: never panic on arbitrary input. Inputs above the
+//! 64 KiB byte cap are ignored before parsing. Stylesheet size is
+//! additionally capped by conservative `ResourceLimits` (64 KiB,
+//! 2000 rules, nesting depth 16). Rule iteration and cascade
+//! resolution are bounded to the rule cap and a single synthetic
+//! element. Parse errors are expected outcomes and are ignored.
 
-use std::io::{self, Read, Write};
+use browser_core::ResourceLimits;
+use browser_css::{
+    CascadeResolver, CssParser, ElementSignature, MediaContext, StandardCssParser, StyleResolver,
+};
+use libfuzzer_sys::fuzz_target;
 
-// Documented limits from browser-core ResourceLimits (for reporting only).
-const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CSS_RULES: usize = 50_000;
-const MAX_CSS_NESTING: usize = 64;
+const MAX_INPUT_BYTES: usize = 65_536;
+const MAX_RULES_VISITED: usize = 2_000;
 
-fn main() {
-    let mut buf: Vec<u8> = Vec::new();
-    // Bounded read: at most the documented CSS byte cap + 1.
-    if io::stdin()
-        .take(u64::try_from(MAX_CSS_BYTES).unwrap_or(u64::MAX))
-        .read_to_end(&mut buf)
-        .is_err()
-    {
+fuzz_target!(|data: &[u8]| {
+    if data.len() > MAX_INPUT_BYTES {
         return;
     }
-    let text = String::from_utf8_lossy(&buf);
-
-    // Track brace balance and maximum nesting depth seen so far.
-    let mut rules: usize = 0;
-    let mut depth: usize = 0;
-    let mut max_depth: usize = 0;
-    for ch in text.chars() {
-        match ch {
-            '{' => {
-                rules = rules.saturating_add(1);
-                depth = depth.saturating_add(1);
-                if depth > max_depth {
-                    max_depth = depth;
-                }
-            }
-            '}' => {
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
+    let text = String::from_utf8_lossy(data);
+    let limits = ResourceLimits {
+        max_css_bytes: 65_536,
+        max_css_rules: 2_000,
+        max_css_nesting_depth: 16,
+        ..Default::default()
+    };
+    let parser = StandardCssParser::new();
+    let _ = parser.parse_declarations(&text);
+    if let Ok(sheet) = parser.parse(&text, &limits) {
+        for rule in sheet.rules().iter().take(MAX_RULES_VISITED) {
+            let _ = rule.specificity;
+            let _ = rule.selector.len();
+            let _ = rule.declarations.len();
+            let _ = rule.order;
         }
+        let signature = ElementSignature {
+            tag: "div".to_owned(),
+            classes: vec!["a".to_owned()],
+            ..Default::default()
+        };
+        let ctx = MediaContext::new(800.0, 600.0);
+        let sheets = vec![sheet];
+        let _ = CascadeResolver::new().resolve(&signature, &sheets, &ctx);
     }
-
-    let line = format!(
-        "css-stub bytes={} rules={} max_nesting={} byte_cap={} rule_cap={} nesting_cap={}\n",
-        buf.len(), rules, max_depth, MAX_CSS_BYTES, MAX_CSS_RULES, MAX_CSS_NESTING
-    );
-    match io::stdout().write_all(line.as_bytes()) {
-        Ok(()) => {}
-        Err(_) => {}
-    }
-}
+});

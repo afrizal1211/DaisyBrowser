@@ -164,8 +164,11 @@ pub struct Cookie {
     pub name: String,
     /// Cookie value.
     pub value: String,
-    /// Domain (host-only when no `Domain` attribute was present).
+    /// Domain scope (request host for host-only cookies).
     pub domain: String,
+    /// True when no `Domain` attribute was present: sent only to the
+    /// exact originating host, never to subdomains.
+    pub host_only: bool,
     /// Path scope.
     pub path: String,
     /// Only send over HTTPS.
@@ -203,31 +206,53 @@ impl CookieJar {
         if name.is_empty() {
             return;
         }
+        // Per-cookie size caps (bounded jar memory).
+        if name.len() > 4096 || value.trim().len() > 4096 {
+            return;
+        }
+        let request_host = request_url
+            .host_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if request_host.is_empty() {
+            return;
+        }
         let mut cookie = Cookie {
             name: name.to_owned(),
             value: value.trim().to_owned(),
-            domain: request_url.host_str().unwrap_or_default().to_owned(),
-            path: "/".to_owned(),
+            domain: request_host.clone(),
+            host_only: true,
+            path: default_cookie_path(request_url.path()),
             secure: false,
             http_only: false,
             expires_at_unix_ms: None,
         };
+        let mut domain_attr: Option<String> = None;
+        let mut max_age_secs: Option<i64> = None;
+        let mut expires_attr: Option<i64> = None;
         for attribute in parts {
             let attribute = attribute.trim();
             if let Some((key, attr_value)) = attribute.split_once('=') {
                 match key.trim().to_ascii_lowercase().as_str() {
                     "domain" => {
-                        cookie.domain = attr_value
-                            .trim()
-                            .trim_start_matches('.')
-                            .to_ascii_lowercase();
+                        domain_attr = Some(
+                            attr_value
+                                .trim()
+                                .trim_start_matches('.')
+                                .to_ascii_lowercase(),
+                        );
                     }
-                    "path" => cookie.path = attr_value.trim().to_owned(),
-                    "max-age" => {
-                        if let Ok(secs) = attr_value.trim().parse::<i64>() {
-                            cookie.expires_at_unix_ms =
-                                Some(now_unix_ms().saturating_add(secs.saturating_mul(1000)));
+                    "path" => {
+                        let candidate = attr_value.trim();
+                        if candidate.starts_with('/') {
+                            cookie.path = candidate.to_owned();
                         }
+                    }
+                    "max-age" => {
+                        max_age_secs = attr_value.trim().parse::<i64>().ok();
+                    }
+                    "expires" => {
+                        expires_attr = parse_http_date(attr_value.trim());
                     }
                     _ => {}
                 }
@@ -237,11 +262,44 @@ impl CookieJar {
                 cookie.http_only = true;
             }
         }
+        // RFC 6265 domain-match on set: a Domain attribute must be the
+        // request host or a parent of it; single-label domains are
+        // rejected unless they equal the host exactly (public-suffix
+        // approximation without a public-suffix list).
+        if let Some(domain) = domain_attr {
+            if !domain.is_empty() {
+                let suffix_match =
+                    request_host == domain || request_host.ends_with(&format!(".{domain}"));
+                let label_count = domain.split('.').filter(|part| !part.is_empty()).count();
+                if !suffix_match || (label_count < 2 && request_host != domain) {
+                    return;
+                }
+                cookie.domain = domain;
+                cookie.host_only = false;
+            }
+        }
+        if let Some(secs) = max_age_secs {
+            if secs <= 0 {
+                self.cookies.remove(&(
+                    cookie.domain.clone(),
+                    cookie.name.clone(),
+                    cookie.path.clone(),
+                ));
+                return;
+            }
+            cookie.expires_at_unix_ms =
+                Some(now_unix_ms().saturating_add(secs.saturating_mul(1000)));
+        } else if let Some(expires) = expires_attr {
+            cookie.expires_at_unix_ms = Some(expires);
+        }
         let key = (
             cookie.domain.clone(),
             cookie.name.clone(),
             cookie.path.clone(),
         );
+        if !self.cookies.contains_key(&key) && self.cookies.len() >= 3000 {
+            return;
+        }
         self.cookies.insert(key, cookie);
     }
 
@@ -256,11 +314,19 @@ impl CookieJar {
         };
         let mut pairs: Vec<String> = Vec::new();
         for cookie in self.cookies.values() {
-            let domain_ok = host == cookie.domain || host.ends_with(&format!(".{}", cookie.domain));
+            let domain_ok = if cookie.host_only {
+                host == cookie.domain
+            } else {
+                host == cookie.domain || host.ends_with(&format!(".{}", cookie.domain))
+            };
             if !domain_ok {
                 continue;
             }
-            if !path.starts_with(cookie.path.as_str()) {
+            let path_ok = path == cookie.path
+                || (path.starts_with(cookie.path.as_str())
+                    && (cookie.path.ends_with('/')
+                        || path.as_bytes().get(cookie.path.len()) == Some(&b'/')));
+            if !path_ok {
                 continue;
             }
             if cookie.secure && url.scheme() != "https" {
@@ -299,6 +365,66 @@ impl CookieJar {
     pub fn clear(&mut self) {
         self.cookies.clear();
     }
+}
+
+/// RFC 6265 default-path for a cookie set from `url_path`.
+fn default_cookie_path(url_path: &str) -> String {
+    if url_path.is_empty() || !url_path.starts_with('/') {
+        return "/".to_owned();
+    }
+    match url_path.rfind('/') {
+        Some(0) | None => "/".to_owned(),
+        Some(index) => url_path[..index].to_owned(),
+    }
+}
+
+/// Parses an HTTP-date (`Expires` attribute) to Unix epoch milliseconds.
+/// Supports IMF-fixdate and RFC 850 style dates; unparsable values
+/// return `None` (attribute ignored).
+fn parse_http_date(value: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let cleaned = value.replace([',', '-'], " ");
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let month_index = tokens
+        .iter()
+        .position(|token| MONTHS.contains(&token.to_ascii_lowercase().as_str()))?;
+    let month_name = tokens.get(month_index)?.to_ascii_lowercase();
+    let month = MONTHS
+        .iter()
+        .position(|name| *name == month_name)
+        .map(|i| i as i64 + 1)?;
+    let day: i64 = tokens.get(month_index.checked_sub(1)?)?.parse().ok()?;
+    let mut year: i64 = tokens.get(month_index + 1)?.parse().ok()?;
+    if year < 100 {
+        year += if year < 70 { 2000 } else { 1900 };
+    }
+    let time_token = tokens.get(month_index + 2)?;
+    let mut time_parts = time_token.split(':').map(|part| part.parse::<i64>().ok());
+    let (hour, minute, second) = (
+        time_parts.next().flatten()?,
+        time_parts.next().flatten()?,
+        time_parts.next().flatten()?,
+    );
+    let days = days_from_civil(year, month, day);
+    Some(((days * 86400 + hour * 3600 + minute * 60 + second) * 1000).max(0))
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date
+/// (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719468
 }
 
 /// In-memory response cache keyed by URL string. Fase 0 enforces only a
@@ -670,6 +796,41 @@ mod tests {
         assert_eq!(jar.len(), 1);
         assert_eq!(jar.header_for(&page), "sid=abc123");
         assert_eq!(jar.header_for(&other), "");
+    }
+
+    #[test]
+    fn cookie_domain_and_path_rules() {
+        let (Some(origin), Some(page), Some(sub), Some(other_path)) = (
+            parse_url("https://example.com/login"),
+            parse_url("https://example.com/foo/bar"),
+            parse_url("https://sub.example.com/foo/bar"),
+            parse_url("https://example.com/foobar"),
+        ) else {
+            return;
+        };
+        let mut jar = CookieJar::new();
+        // Public-suffix style Domain is rejected.
+        jar.set_from_header("a=1; Domain=com; Path=/", &origin);
+        assert_eq!(jar.header_for(&page), "");
+        // Unrelated Domain is rejected.
+        jar.set_from_header("b=1; Domain=other.com; Path=/", &origin);
+        assert_eq!(jar.header_for(&page), "");
+        // Host-only cookie is not sent to subdomains.
+        jar.set_from_header("host=only; Path=/", &origin);
+        assert_eq!(jar.header_for(&page), "host=only");
+        assert_eq!(jar.header_for(&sub), "");
+        // Domain cookie IS sent to subdomains.
+        jar.set_from_header("dom=shared; Domain=example.com; Path=/", &origin);
+        assert!(jar.header_for(&sub).contains("dom=shared"));
+        // Path boundary: /foo matches /foo/bar but not /foobar.
+        jar.set_from_header("p=1; Path=/foo", &origin);
+        assert!(jar.header_for(&page).contains("p=1"));
+        assert!(!jar.header_for(&other_path).contains("p=1"));
+        // Max-Age=0 deletes the cookie.
+        jar.set_from_header("host=gone; Path=/", &origin);
+        assert!(jar.header_for(&page).contains("host=gone"));
+        jar.set_from_header("host=; Max-Age=0; Path=/", &origin);
+        assert!(!jar.header_for(&page).contains("host=gone"));
     }
 
     #[test]

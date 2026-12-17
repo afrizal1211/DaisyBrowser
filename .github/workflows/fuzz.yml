@@ -1,0 +1,60 @@
+# Weekly unauthorized-input regression hunting: fuzz the URL, HTML,
+# CSS parsers and the CPU paint backend with libFuzzer. Crashes are
+# uploaded as artifacts only on failure (see steps below).
+name: Fuzz
+
+on:
+  schedule:
+    # Mondays 03:00 UTC.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [url, html, css, display_list]
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@v4
+
+      # Minimal system deps for the fuzz build graph: browser-paint's
+      # CPU backend is pure Rust (tiny-skia, fontdue), browser-net
+      # uses rustls (no OpenSSL), and cosmic-text/fontconfig are NOT
+      # in the fuzz graph. pkg-config only, so transitive build
+      # scripts that probe for system libraries still work.
+      # System fonts on the runner serve load_system_font in the
+      # display_list target.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config g++
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: taiki-e/install-action@cargo-fuzz
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fuzz
+
+      - name: Fuzz ${{ matrix.target }}
+        # cargo-fuzz discovers fuzz/Cargo.toml relative to the repo
+        # root, so corpus paths are rooted there too.
+        run: cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} -- -max_total_time=120 -max_len=65536 -timeout=10 -rss_limit_mb=1024
+
+      - name: Upload fuzz artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/**
+          if-no-files-found: ignore

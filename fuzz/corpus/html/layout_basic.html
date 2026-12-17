@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<!--
+Purpose: Fase 3 block-layout golden fixture. Deterministic px-only
+geometry for the headless dump (browser --url fixtures/layout_basic.html
+--headless-dump); text sits inside boxes with explicit heights so font
+metrics do not affect element box rects.
+Expected geometry (standard box model, body margin 0):
+- header border box: y=0, height 60 (40 content + 10+10 padding).
+- nav: y=60, height 30. main starts at y=90, padding 20 on all sides.
+- Each article border box: x=20 (main padding-left), width fills the
+  main content box. Article content x offset within the page equals
+  main padding 20 + article border 2 + article padding 10 = 32.
+  Article height is auto: h1 32 + p 24 content, +20 padding, +4 border.
+- aside.hidden must produce NO box (display:none). The visible aside
+  is 200x50 at x=0 after main.
+- footer: y after the visible aside, height 36 including padding
+  (box-sizing: border-box).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Layout basic fixture</title>
+<style>
+body{margin:0;padding:0}
+header{height:40px;padding:10px;background-color:#eeeeee}
+nav{height:30px}
+main{padding:20px}
+article{border:2px solid #333333;padding:10px;margin:0 0 16px 0;box-sizing:border-box}
+h1{height:32px}
+p{height:24px;margin:0}
+footer{height:36px;padding:8px;box-sizing:border-box}
+.hidden{display:none}
+aside{width:200px;height:50px}
+</style>
+</head>
+<body>
+<header>Fixture header</header>
+<nav>Fixture nav</nav>
+<main>
+<article>
+<h1>First article heading</h1>
+<p>First article paragraph.</p>
+</article>
+<article>
+<h1>Second article heading</h1>
+<p>Second article paragraph.</p>
+</article>
+</main>
+<aside class="hidden">Hidden aside, no box expected</aside>
+<aside class="shown">Visible aside</aside>
+<footer>Fixture footer</footer>
+</body>
+</html>

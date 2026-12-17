@@ -39,6 +39,9 @@ jobs:
       - name: Clippy (browser-paint, backend-gpu)
         run: cargo clippy -p browser-paint --all-targets --features backend-gpu -- -D warnings
 
+      - name: Check window feature (Linux)
+        run: cargo check -p browser --features window,backend-gpu
+
       - name: Test workspace
         run: cargo test --workspace
 
@@ -57,3 +60,6 @@ jobs:
 
       - name: Check workspace with browser-paint backend-gpu
         run: cargo check --workspace --features browser-paint/backend-gpu
+
+      - name: Check window + GPU app (Windows)
+        run: cargo check -p browser --features window,backend-gpu

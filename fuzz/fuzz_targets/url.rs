@@ -1,58 +1,48 @@
-//! Fase 0 stub for URL handling.
+//! URL parsing and HTTP URL validation fuzz target.
 //!
-//! Placeholder exercise only: the real `url` crate is not wired into this
-//! isolated crate yet. This target counts scheme-like prefixes manually so
-//! the binary exists and runs today; it says nothing about real URL parsing.
-//! It must exit 0 and never panic on arbitrary input bytes.
+//! Invariants: never panic on arbitrary input. Inputs above the
+//! 64 KiB byte cap are ignored before any allocation proportional
+//! to input size. Lossy UTF-8 conversion is used, so invalid
+//! sequences become U+FFFD instead of an error path. Parse and
+//! validation failures are expected outcomes, not bugs.
 
-use std::io::{self, Read, Write};
+use browser_core::{FetchRequest, Url};
+use libfuzzer_sys::fuzz_target;
 
-fn main() {
-    let mut buf: Vec<u8> = Vec::new();
-    // Bounded read: never buffer unbounded stdin.
-    if io::stdin().take(64 * 1024 + 1).read_to_end(&mut buf).is_err() {
+const MAX_INPUT_BYTES: usize = 65_536;
+const MAX_FALLBACK_BYTES: usize = 4_096;
+
+fn exercise(url: Url) {
+    let _ = browser_net::validate_http_url(&url);
+    let request = FetchRequest::get(url);
+    let _ = request.header("accept");
+    let _ = request.url.to_string();
+    for name in [
+        "Authorization",
+        "Cookie",
+        "Set-Cookie",
+        "X-Api-Key",
+        "Content-Type",
+        "Accept",
+    ] {
+        let _ = browser_net::is_sensitive_header(name);
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    if data.len() > MAX_INPUT_BYTES {
         return;
     }
-    let text = String::from_utf8_lossy(&buf);
-
-    // Split on "://". Every piece except the last is followed by "://", so
-    // its tail (after the last whitespace) is a scheme-like prefix: must be
-    // non-empty, start with an ASCII letter, then letters/digits/+/-/. only.
-    // Placeholder check; replace with url::Url::parse once wired in.
-    let pieces: Vec<&str> = text.split("://").collect();
-    let mut schemes: usize = 0;
-    let mut valid: usize = 0;
-    if pieces.len() > 1 {
-        schemes = pieces.len() - 1;
-        for piece in &pieces[..pieces.len() - 1] {
-            let scheme = match piece
-                .rsplit(|c: char| c.is_whitespace())
-                .next()
-            {
-                Some(s) => s,
-                None => "",
-            };
-            let first_ok = match scheme.bytes().next() {
-                Some(b) => b.is_ascii_alphabetic(),
-                None => false,
-            };
-            let rest_ok = scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.');
-            if first_ok && rest_ok && !scheme.is_empty() {
-                valid = valid.saturating_add(1);
+    let text = String::from_utf8_lossy(data);
+    let trimmed = text.trim();
+    match Url::parse(trimmed) {
+        Ok(url) => exercise(url),
+        Err(_) => {
+            if !trimmed.is_empty() && trimmed.len() < MAX_FALLBACK_BYTES {
+                if let Ok(url) = Url::parse(&format!("https://{trimmed}")) {
+                    exercise(url);
+                }
             }
         }
     }
-
-    let line = format!(
-        "url-stub bytes={} schemes={} valid_schemes={}\n",
-        buf.len(),
-        schemes,
-        valid
-    );
-    match io::stdout().write_all(line.as_bytes()) {
-        Ok(()) => {}
-        Err(_) => {}
-    }
-}
+});
