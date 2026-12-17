@@ -8,9 +8,12 @@
 //! isolation ([`super::cookie_jar::TabCookieJars`]) and the byte-bounded
 //! [`super::cache::ByteLruCache`] on the same rules.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
-use browser_core::{FetchRequest, FetchResponse, HttpMethod, ResourceLimits, TabId, Url};
+use browser_core::{
+    CancellationToken, FetchRequest, FetchResponse, HttpMethod, ResourceLimits, TabId, Url,
+};
 
 use super::cache::ByteLruCache;
 use super::cookie_jar::TabCookieJars;
@@ -79,6 +82,119 @@ fn next_request(current: &FetchRequest, response: &FetchResponse, next_url: Url)
     }
 }
 
+/// Who initiated a fetch. Only page-initiated fetches (scripts,
+/// subresources, redirects they trigger) pass the SSRF guard;
+/// user-initiated navigations are trusted to reach whatever host
+/// the user asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FetchContext {
+    /// Fetch started directly by the user (navigation, typed URL).
+    #[default]
+    UserInitiated,
+    /// Fetch started by page content (script, subresource, redirect).
+    PageInitiated,
+}
+
+fn ipv4_is_blocked(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+/// True when `ip` is not a public unicast address: loopback,
+/// private, link-local, documentation/benchmark ranges, multicast,
+/// unspecified, or reserved. IPv4-mapped IPv6 addresses are judged
+/// by their embedded IPv4 address.
+pub(crate) fn ip_is_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => ipv4_is_blocked(v4),
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
+            if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0xffff {
+                let embedded = Ipv4Addr::new((s6 >> 8) as u8, s6 as u8, (s7 >> 8) as u8, s7 as u8);
+                return ipv4_is_blocked(embedded);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s0 & 0xffc0) == 0xfe80
+                || (s0 & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// SSRF guard for page-initiated fetches: rejects IP-literal targets
+/// that are not public, and hostnames that resolve (any answer) to a
+/// non-public address.
+///
+/// Residual TOCTOU race: this is a check-then-connect guard. DNS is
+/// resolved here for validation, then the transport resolves again
+/// when connecting, so an attacker-controlled resolver can return a
+/// public answer first and a private answer at connect time (DNS
+/// rebinding). The guard narrows that window but does not pin the
+/// validated address; full pinning needs a connector resolve
+/// override in the transport, which is deferred.
+async fn validate_page_target(url: &Url, limits: &ResourceLimits) -> Result<(), NetError> {
+    let Some(host) = url.host_str() else {
+        return Ok(());
+    };
+    if host.is_empty() {
+        return Ok(());
+    }
+    // Url::host_str returns IPv6 literals bracketed ("[::1]").
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        if ip_is_blocked(ip) {
+            return Err(NetError::BlockedAddress(host.to_owned()));
+        }
+        return Ok(());
+    }
+    let port = match url.port_or_known_default() {
+        Some(port) => port,
+        None => {
+            if url.scheme() == "https" {
+                443
+            } else {
+                80
+            }
+        }
+    };
+    let dns_error = || NetError::Transport(format!("DNS resolution failed for host {host}"));
+    let resolved = tokio::time::timeout(
+        limits.request_timeout,
+        tokio::net::lookup_host((host.to_owned(), port)),
+    )
+    .await;
+    let addrs = match resolved {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(_)) => return Err(dns_error()),
+        Err(_) => return Err(NetError::Timeout(limits.request_timeout)),
+    };
+    let mut seen_any = false;
+    for addr in addrs {
+        seen_any = true;
+        let ip = addr.ip();
+        if ip_is_blocked(ip) {
+            return Err(NetError::BlockedAddress(ip.to_string()));
+        }
+    }
+    if !seen_any {
+        return Err(dns_error());
+    }
+    Ok(())
+}
+
 impl NetClient {
     /// Fetches with a manual redirect loop on top of [`NetClient::fetch`].
     ///
@@ -94,10 +210,60 @@ impl NetClient {
         &self,
         request: &FetchRequest,
     ) -> Result<FetchResponse, NetError> {
-        validate_http_url(&request.url)?;
+        self.fetch_loop(request, FetchContext::UserInitiated, None)
+            .await
+    }
+
+    /// Fetches with a manual redirect loop, under an explicit
+    /// [`FetchContext`]. Page-initiated fetches pass the SSRF guard
+    /// on every hop before [`NetClient::fetch`] runs; its root
+    /// response cache is unchanged.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] per [`NetClient::fetch`], plus
+    /// [`NetError::BlockedAddress`] for page-initiated fetches to
+    /// non-public addresses and [`NetError::TooManyRedirects`] when
+    /// the hop budget is exhausted.
+    pub async fn fetch_with_context(
+        &self,
+        request: &FetchRequest,
+        context: FetchContext,
+    ) -> Result<FetchResponse, NetError> {
+        self.fetch_loop(request, context, None).await
+    }
+
+    /// Like [`NetClient::fetch_with_context`], but polls `token`
+    /// before every hop and returns [`NetError::Cancelled`] when it
+    /// has been cancelled.
+    ///
+    /// # Errors
+    /// Returns [`NetError::Cancelled`] when `token` is cancelled,
+    /// plus the errors of [`NetClient::fetch_with_context`].
+    pub async fn fetch_with_context_cancellable(
+        &self,
+        request: &FetchRequest,
+        context: FetchContext,
+        token: &CancellationToken,
+    ) -> Result<FetchResponse, NetError> {
+        self.fetch_loop(request, context, Some(token)).await
+    }
+
+    async fn fetch_loop(
+        &self,
+        request: &FetchRequest,
+        context: FetchContext,
+        token: Option<&CancellationToken>,
+    ) -> Result<FetchResponse, NetError> {
         let mut current = request.clone();
         let mut followed: u32 = 0;
         loop {
+            if token.map(|tok| tok.is_cancelled()) == Some(true) {
+                return Err(NetError::Cancelled);
+            }
+            validate_http_url(&current.url)?;
+            if context == FetchContext::PageInitiated {
+                validate_page_target(&current.url, &self.limits).await?;
+            }
             let response = self.fetch(&current).await?;
             if !is_redirect_status(response.status) {
                 return Ok(response);
@@ -175,16 +341,65 @@ impl TabbedNetClient {
         tab: TabId,
         request: &FetchRequest,
     ) -> Result<FetchResponse, NetError> {
-        validate_http_url(&request.url)?;
+        self.fetch_for_tab_inner(tab, request, FetchContext::UserInitiated, None)
+            .await
+    }
+
+    /// Fetches for one tab under an explicit [`FetchContext`],
+    /// polling `token` before every hop ([`NetError::Cancelled`]
+    /// when cancelled). Page-initiated fetches pass the SSRF guard
+    /// before the cache lookup on every hop.
+    ///
+    /// # Errors
+    /// Returns [`NetError::Cancelled`] when `token` is cancelled,
+    /// plus the errors of [`TabbedNetClient::fetch_for_tab`].
+    pub async fn fetch_for_tab_ctx(
+        &self,
+        tab: TabId,
+        request: &FetchRequest,
+        context: FetchContext,
+        token: &CancellationToken,
+    ) -> Result<FetchResponse, NetError> {
+        self.fetch_for_tab_inner(tab, request, context, Some(token))
+            .await
+    }
+
+    async fn fetch_for_tab_inner(
+        &self,
+        tab: TabId,
+        request: &FetchRequest,
+        context: FetchContext,
+        token: Option<&CancellationToken>,
+    ) -> Result<FetchResponse, NetError> {
         let mut current = request.clone();
         let mut followed: u32 = 0;
         loop {
+            if token.map(|tok| tok.is_cancelled()) == Some(true) {
+                return Err(NetError::Cancelled);
+            }
+            validate_http_url(&current.url)?;
+            if context == FetchContext::PageInitiated {
+                validate_page_target(&current.url, &self.limits).await?;
+            }
             let hop_is_get = matches!(current.method, HttpMethod::Get);
 
+            // Build the wire request before the cache lookup so the
+            // `Vary` snapshot is taken from the headers actually sent.
+            let mut wire = current.clone();
+            wire.headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+            let cookie_header = self.jars.header_for(tab, &current.url);
+            let sent_cookie = !cookie_header.is_empty();
+            if sent_cookie {
+                wire.headers.push(("Cookie".to_owned(), cookie_header));
+            }
+            let snapshot_headers = wire.headers.clone();
+
             // Cache lookup (GET only); guard released before any await.
+            // A hit is a final response: `put` never stores redirects.
             let cached_entry = if hop_is_get {
                 let mut cache = super::lock(&self.cache)?;
-                cache.get(&current.url, now_unix_ms())
+                cache.get(&current.url, &snapshot_headers, now_unix_ms())
             } else {
                 None
             };
@@ -195,15 +410,6 @@ impl TabbedNetClient {
                     body: entry.body,
                     final_url: entry.url,
                 });
-            }
-
-            let mut wire = current.clone();
-            wire.headers
-                .retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
-            let cookie_header = self.jars.header_for(tab, &current.url);
-            let sent_cookie = !cookie_header.is_empty();
-            if sent_cookie {
-                wire.headers.push(("Cookie".to_owned(), cookie_header));
             }
 
             let raw = tokio::time::timeout(self.limits.request_timeout, self.transport.fetch(wire))
@@ -247,7 +453,7 @@ impl TabbedNetClient {
                         max_age_secs: max_age,
                     };
                     let mut cache = super::lock(&self.cache)?;
-                    cache.put(entry);
+                    cache.put(entry, &snapshot_headers);
                 }
             }
 
@@ -660,5 +866,113 @@ mod tests {
         }
         // Both fetches hit the transport for both hops.
         assert_eq!(transport.recorded().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn page_initiated_blocks_loopback_literal() {
+        let Some(ok_response) = raw(200, Vec::new(), b"x".to_vec(), "http://127.0.0.1:9/x") else {
+            return;
+        };
+        let mock = MockHttpTransport::new();
+        mock.respond_with("http://127.0.0.1:9/x", ok_response);
+        let client = NetClient::new(Arc::new(mock), ResourceLimits::default());
+        let Some(start) = parse_url("http://127.0.0.1:9/x") else {
+            return;
+        };
+        let blocked = client
+            .fetch_with_context(
+                &FetchRequest::get(start.clone()),
+                FetchContext::PageInitiated,
+            )
+            .await;
+        assert!(matches!(blocked, Err(NetError::BlockedAddress(_))));
+        // Control: the same fetch as user-initiated reaches the mock.
+        let allowed = client
+            .fetch_with_context(&FetchRequest::get(start), FetchContext::UserInitiated)
+            .await;
+        assert!(allowed.is_ok());
+    }
+
+    #[tokio::test]
+    async fn redirect_to_private_blocked() {
+        // First hop is a public IP literal so the page-initiated
+        // guard passes without DNS; the redirect target is private.
+        let Some(redirect) = raw(
+            301,
+            vec![("Location".to_owned(), "http://10.0.0.1/".to_owned())],
+            Vec::new(),
+            "http://8.8.8.8/",
+        ) else {
+            return;
+        };
+        let mock = MockHttpTransport::new();
+        mock.respond_with("http://8.8.8.8/", redirect);
+        let client = NetClient::new(Arc::new(mock), ResourceLimits::default());
+        let Some(start) = parse_url("http://8.8.8.8/") else {
+            return;
+        };
+        let result = client
+            .fetch_with_context(&FetchRequest::get(start), FetchContext::PageInitiated)
+            .await;
+        assert!(matches!(result, Err(NetError::BlockedAddress(_))));
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_blocked() {
+        let Some(ok_response) = raw(200, Vec::new(), b"x".to_vec(), "http://[::1]:9/x") else {
+            return;
+        };
+        let mock = MockHttpTransport::new();
+        mock.respond_with("http://[::1]:9/x", ok_response);
+        let client = NetClient::new(Arc::new(mock), ResourceLimits::default());
+        let Some(start) = parse_url("http://[::1]:9/x") else {
+            return;
+        };
+        let result = client
+            .fetch_with_context(&FetchRequest::get(start), FetchContext::PageInitiated)
+            .await;
+        assert!(matches!(result, Err(NetError::BlockedAddress(_))));
+    }
+
+    #[tokio::test]
+    async fn page_initiated_blocks_cgnat_metadata() {
+        let Some(ok_response) = raw(200, Vec::new(), b"x".to_vec(), "http://100.100.100.200/x")
+        else {
+            return;
+        };
+        let mock = MockHttpTransport::new();
+        mock.respond_with("http://100.100.100.200/x", ok_response);
+        let client = NetClient::new(Arc::new(mock), ResourceLimits::default());
+        let Some(start) = parse_url("http://100.100.100.200/x") else {
+            return;
+        };
+        let result = client
+            .fetch_with_context(&FetchRequest::get(start), FetchContext::PageInitiated)
+            .await;
+        assert!(matches!(result, Err(NetError::BlockedAddress(_))));
+    }
+
+    #[tokio::test]
+    async fn cancelled_token_aborts_before_fetch() {
+        let Some(ok_response) = raw(200, Vec::new(), b"x".to_vec(), "https://example.com/x") else {
+            return;
+        };
+        let mock = MockHttpTransport::new();
+        mock.respond_with("https://example.com/x", ok_response);
+        let client = TabbedNetClient::new(Arc::new(mock), ResourceLimits::default());
+        let Some(start) = parse_url("https://example.com/x") else {
+            return;
+        };
+        let token = CancellationToken::new();
+        token.cancel();
+        let result = client
+            .fetch_for_tab_ctx(
+                TabId::new(1),
+                &FetchRequest::get(start),
+                FetchContext::UserInitiated,
+                &token,
+            )
+            .await;
+        assert!(matches!(result, Err(NetError::Cancelled)));
     }
 }

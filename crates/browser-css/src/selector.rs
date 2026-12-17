@@ -260,7 +260,7 @@ enum Combinator {
     Child,
 }
 
-struct ComplexSelector {
+pub(crate) struct ComplexSelector {
     compounds: Vec<Compound>,
     combinators: Vec<Combinator>,
 }
@@ -466,7 +466,7 @@ fn parse_compound(chars: &[char], pos: &mut usize) -> Option<Compound> {
     }
 }
 
-fn parse_complex(selector: &str) -> Option<ComplexSelector> {
+pub(crate) fn parse_complex(selector: &str) -> Option<ComplexSelector> {
     let chars: Vec<char> = selector.chars().collect();
     let mut pos: usize = 0;
     let mut compounds: Vec<Compound> = Vec::new();
@@ -563,7 +563,7 @@ fn node_at<'a>(
     }
 }
 
-fn matches_complex(
+pub(crate) fn matches_complex(
     complex: &ComplexSelector,
     element: &ElementSignature,
     ancestors: &[ElementSignature],

@@ -706,6 +706,35 @@ impl Default for TabIdGenerator {
     }
 }
 
+/// Cooperative cancellation token shared between a navigation starter
+/// (UI thread) and the worker performing the fetch. Clones share one
+/// flag; cancelling is idempotent and never blocks.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CancellationToken {
+    /// Creates a fresh (not cancelled) token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation. Safe to call multiple times.
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Returns true once [`CancellationToken::cancel`] was called on
+    /// this token or any clone.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Monotonic atomic [`ResourceId`] generator. Same allocation rules as
 /// [`TabIdGenerator`].
 #[derive(Debug)]

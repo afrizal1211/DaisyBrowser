@@ -178,7 +178,7 @@ have concrete enforcers as of Fase 2.
 | Limit | Default | Enforced by |
 | --- | --- | --- |
 | Response body size | 16 MiB | `browser-net` streaming read in `ReqwestTransport` (aborts mid-body past the cap); `NetClient::fetch` also post-checks mock/other transports. |
-| Redirects | 8 | `browser-net` manual loop in `client.rs` (`fetch_with_redirects`, `TabbedNetClient`); reqwest auto-redirect is off. |
+| Redirects | 8 | `browser-net` manual loop in `client.rs` (`fetch_with_redirects`, `TabbedNetClient`); reqwest auto-redirect is off. `PageInitiated` fetches re-validate resolved IPs at every redirect hop (Fase 6 SSRF guard; the redirect limit itself is unchanged). |
 | Fetch timeout | 15 s | `browser-net` per-hop deadline (reqwest timeout + tokio wrapper per hop; a full redirect chain can take up to (redirects+1) x timeout). |
 | Decoded image pixels | 64,000,000 | `browser-core` `DecodedImage::validate` before any image is handed to layout/paint. |
 | DOM nodes | 100,000 | `browser-dom` `Document::append_child`; `Html5Parser::parse` aborts with `DomError` when exceeded. |
@@ -335,13 +335,28 @@ Phase 0 is contracts and stubs, not a working browser:
   `set_memory_limit`, `set_max_stack_size`, and an interrupt handler
   for quotas) behind the existing sandboxed `ScriptEngine` trait —
   integration is deferred until a clean re-audit.
-  Still open:
-  cache `Vary`/`Authorization` separation, directory fsync after
-  rename, the private-address guard for page-initiated fetching
-  (see Security notes), selector re-parsing per element during
-  resolution (performance), and mid-load `Stop` cancellation
-  (worker loads are synchronous between commands; per-hop timeouts
-  plus 60s stage deadlines bound the worst case).
+- Fase 6 hardening-before-JS: SSRF guard + `Vary` cache + selector
+  cache + real `Stop` cancellation. In `browser-net`, fetch contexts
+  split `UserInitiated` vs `PageInitiated`; `PageInitiated` fetches
+  validate resolved IPs (loopback/private/link-local/metadata/
+  multicast/unspecified/IPv4-mapped rejected) at every redirect hop,
+  while `UserInitiated` (address-bar/link-click top-level) is
+  unchanged. `TabbedNetClient`'s `ByteLruCache` stores variants keyed
+  by `Vary`-request-header snapshots (max 8 variants/URL, `Vary: *`
+  never stored); the root `NetClient` `ResponseCache` remains
+  URL-keyed (documented limitation). `CascadeResolver` caches parsed
+  selectors (bounded 4096) instead of re-parsing per element. `Stop`
+  is real cooperative cancellation in the app worker: fetch runs as
+  a cancellable task with a `CancellationToken` (`browser-core`) plus
+  abort on `Stop`, and stale responses must not overwrite active tab
+  state. The `rquickjs` decision stands (probe: `cargo check` 5.4s /
+  277 MB vs boa 15s / 823 MB; `set_memory_limit`/`set_max_stack_size`
+  and an interrupt handler), but `rquickjs` is NOT integrated pending
+  a delta re-audit GO plus explicit user confirmation.
+  Still open: directory fsync after rename, the root-cache URL-keyed
+  limitation above, and the SSRF guard's DNS TOCTOU residual
+  (validation on resolved IPs, validated IP not pinned through
+  connect — see Security notes).
 
 ## Security notes
 
@@ -358,13 +373,25 @@ Phase 0 is contracts and stubs, not a working browser:
   `/` boundary, `Max-Age<=0` deletes, `Expires` is parsed, and jars are
   capped (3000 cookies, 4 KiB name/value each). The windowed worker
   fetches through the per-tab client whose cache never stores
-  credentialed, `Set-Cookie`, or redirect responses. Still open:
-  cache `Vary` separation (caches remain URL-keyed), and a
-  private-address guard for *page-initiated* fetching — top-level
-  address-bar navigation to loopback/private hosts stays allowed by
-  user intent, but subresource/JS-initiated requests to public→private
-  addresses must be blocked (with DNS-rebinding defense) before
-  Fase 6 enables subresource loading or script network access.
+  credentialed, `Set-Cookie`, or redirect responses. Fase 6 adds an
+  initiator-aware SSRF/private-address guard at the client layer in
+  `browser-net`: fetch contexts split `UserInitiated` vs
+  `PageInitiated`. `PageInitiated` fetches validate resolved IPs —
+  loopback, private, link-local, metadata, multicast, unspecified,
+  and IPv4-mapped addresses are rejected — at every redirect hop.
+  `UserInitiated` (address-bar/link-click top-level navigation) is
+  unchanged, so user-intended loopback/private hosts stay allowed.
+  Residual: DNS TOCTOU — validation runs on resolved IPs, but the
+  validated IP is not pinned through connect, so a rebind between
+  validation and connect remains documented. The tabbed cache
+  (`TabbedNetClient` `ByteLruCache`) stores variants keyed by
+  snapshots of the request headers named by `Vary` (max 8 variants
+  per URL; `Vary: *` is never stored); the root `NetClient`
+  `ResponseCache` remains URL-keyed (documented limitation, not
+  `Vary`-aware). Mid-load `Stop` is cooperative cancellation in the
+  app worker: fetch runs as a cancellable task (`browser-core`
+  `CancellationToken` + abort on `Stop`), and stale responses must
+  not overwrite active tab state.
 - TLS verification is ON for the reqwest transport (rustls, platform
   roots; no `danger_accept_invalid_*` anywhere), automatic redirects are
   OFF (`Policy::none()`), and reqwest has no cookie store compiled in
