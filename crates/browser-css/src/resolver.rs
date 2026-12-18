@@ -153,7 +153,7 @@ impl CascadeResolver {
         }
         if matches!(
             tag,
-            "head" | "title" | "meta" | "link" | "style" | "script" | "base"
+            "head" | "title" | "meta" | "link" | "style" | "script" | "base" | "noscript"
         ) {
             style.display = Display::None;
         }

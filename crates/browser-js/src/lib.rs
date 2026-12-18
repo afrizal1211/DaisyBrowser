@@ -197,6 +197,11 @@ pub trait JsHost: Send {
     /// Changes focus; `None` clears it.
     fn set_focused_node(&mut self, node: Option<NodeId>) -> Result<(), JsError>;
 
+    /// Requests navigation to `url` (from `location.assign`, `location.replace`,
+    /// or assignment to `location.href`). Hosts that can navigate
+    /// override this; the default ignores the request.
+    fn navigate(&mut self, _url: &str) {}
+
     /// Reads one web-storage key for `origin`.
     fn storage_get(
         &mut self,
@@ -279,6 +284,19 @@ pub trait JsEngine {
         event_type: &str,
         host: Box<dyn JsHost>,
     ) -> Result<(), JsError>;
+
+    /// Like [`JsEngine::dispatch_event`], but reports whether any
+    /// listener called `preventDefault()` on the event object.
+    /// Default implementation never reports prevention.
+    fn dispatch_event_prevented(
+        &mut self,
+        node_id: NodeId,
+        event_type: &str,
+        host: Box<dyn JsHost>,
+    ) -> Result<bool, JsError> {
+        self.dispatch_event(node_id, event_type, host)
+            .map(|()| false)
+    }
 
     /// Runs due timers and pending promise jobs.
     fn tick_timers(&mut self, now_ms: u64, host: Box<dyn JsHost>) -> Result<(), JsError>;

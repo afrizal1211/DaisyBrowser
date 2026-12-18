@@ -60,6 +60,7 @@ type JsQueues = (
     Arc<Mutex<VecDeque<JsFetchResult>>>,
     Arc<Mutex<Vec<String>>>,
     Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<VecDeque<Url>>>,
 );
 
 struct HibernatedTab {
@@ -75,6 +76,7 @@ struct LoadedPage {
     engine: Option<Arc<Mutex<QuickJsEngine>>>,
     js_token: CancellationToken,
     js_pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
+    js_nav: Arc<Mutex<VecDeque<Url>>>,
     devtools_console: Arc<Mutex<Vec<String>>>,
     devtools_network: Arc<Mutex<Vec<String>>>,
     styles: StyleMap,
@@ -123,6 +125,7 @@ struct AppJsHost {
     storage_hub: Arc<StorageHub>,
     devtools_console: Arc<Mutex<Vec<String>>>,
     devtools_network: Arc<Mutex<Vec<String>>>,
+    nav_pending: Arc<Mutex<VecDeque<Url>>>,
 }
 
 /// Shared web-storage routing (Fase 9): one persistent instance for
@@ -323,6 +326,17 @@ impl JsHost for AppJsHost {
     fn set_focused_node(&mut self, node: Option<NodeId>) -> Result<(), JsError> {
         self.lock_doc()?.form_state_mut().set_focused(node);
         Ok(())
+    }
+
+    fn navigate(&mut self, url: &str) {
+        if let Ok(absolute) = self.origin.join(url) {
+            if let Ok(mut queue) = self.nav_pending.lock() {
+                if queue.len() >= 8 {
+                    queue.pop_front();
+                }
+                queue.push_back(absolute);
+            }
+        }
     }
 
     fn storage_get(
@@ -853,7 +867,7 @@ impl Worker {
         token: &CancellationToken,
         queues: JsQueues,
     ) -> Option<Arc<Mutex<QuickJsEngine>>> {
-        let (pending, devtools_console, devtools_network) = queues;
+        let (pending, devtools_console, devtools_network, nav_pending) = queues;
         let scripts = {
             let doc = match doc_arc.lock() {
                 Ok(guard) => guard,
@@ -890,6 +904,7 @@ impl Worker {
                 storage_hub: Arc::clone(&self.storage_hub),
                 devtools_console: Arc::clone(&devtools_console),
                 devtools_network: Arc::clone(&devtools_network),
+                nav_pending: Arc::clone(&nav_pending),
             };
             if let Err(err) = engine.eval_script(source, base, Box::new(host)) {
                 eprintln!("script error: {err}");
@@ -909,6 +924,7 @@ impl Worker {
                 storage_hub: Arc::clone(&self.storage_hub),
                 devtools_console: Arc::clone(&devtools_console),
                 devtools_network: Arc::clone(&devtools_network),
+                nav_pending: Arc::clone(&nav_pending),
             };
             if let Err(err) = engine.tick_timers(now_ms_pub(), Box::new(host)) {
                 eprintln!("script timer error: {err}");
@@ -979,6 +995,7 @@ impl Worker {
         self.current_cancel = Some((tab, script_token.clone()));
         let doc_arc = Arc::new(Mutex::new(doc));
         let js_pending: Arc<Mutex<VecDeque<JsFetchResult>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let js_nav: Arc<Mutex<VecDeque<Url>>> = Arc::new(Mutex::new(VecDeque::new()));
         let devtools_console: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let devtools_network: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let engine_arc = self.run_page_scripts(
@@ -990,9 +1007,21 @@ impl Worker {
                 Arc::clone(&js_pending),
                 Arc::clone(&devtools_console),
                 Arc::clone(&devtools_network),
+                Arc::clone(&js_nav),
             ),
         );
         self.current_cancel = None;
+        // Scripts may have requested navigation (location.href=...);
+        // honor the first request instead of laying out this page.
+        if let Ok(mut queue) = js_nav.lock() {
+            if let Some(target) = queue.pop_front() {
+                if file_navigation_allowed(&final_url, &target) {
+                    self.navigate(tab, target, true);
+                    return;
+                }
+                eprintln!("browser: script navigation blocked: {target}");
+            }
+        }
         let doc = match Arc::try_unwrap(doc_arc) {
             Ok(mutex) => match mutex.into_inner() {
                 Ok(document) => document,
@@ -1086,6 +1115,7 @@ impl Worker {
             engine: engine_arc,
             js_token: script_token,
             js_pending,
+            js_nav,
             devtools_console,
             devtools_network,
             styles,
@@ -1414,6 +1444,136 @@ fn form_ancestor(doc: &browser_dom::Document, node: NodeId) -> Option<NodeId> {
     None
 }
 
+/// Percent-encodes one form component (`application/x-www-form-urlencoded`).
+fn form_urlencode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'.' | b'_' | b'-' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{byte:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// Builds the GET submission URL for `form`: action resolved against
+/// `base` plus successful controls in document order (named, enabled;
+/// checkbox/radio only when checked; live form state wins over the
+/// `value` attribute). Returns None for non-GET methods.
+fn build_form_get_url(doc: &browser_dom::Document, form: NodeId, base: &Url) -> Option<Url> {
+    let method = element_attribute(doc, form, "method").unwrap_or_default();
+    if !method.is_empty() && !method.eq_ignore_ascii_case("get") {
+        return None;
+    }
+    let action = element_attribute(doc, form, "action")
+        .filter(|action| !action.is_empty())
+        .and_then(|action| base.join(&action).ok())
+        .unwrap_or_else(|| base.clone());
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut stack: Vec<NodeId> = doc.child_ids(form);
+    stack.reverse();
+    while let Some(id) = stack.pop() {
+        if pairs.len() >= 256 {
+            break;
+        }
+        match element_tag(doc, id).as_deref() {
+            Some("input") => {
+                let name = match element_attribute(doc, id, "name") {
+                    Some(found) if !found.is_empty() => found,
+                    _ => String::new(),
+                };
+                let kind = element_attribute(doc, id, "type")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !name.is_empty()
+                    && element_attribute(doc, id, "disabled").is_none()
+                    && !matches!(
+                        kind.as_str(),
+                        "submit" | "button" | "reset" | "image" | "file"
+                    )
+                {
+                    let live = doc.form_state().controls.get(&id).cloned();
+                    if kind == "checkbox" || kind == "radio" {
+                        let checked = live.as_ref().map_or_else(
+                            || element_attribute(doc, id, "checked").is_some(),
+                            |control| control.checked,
+                        );
+                        if checked {
+                            let value = element_attribute(doc, id, "value")
+                                .unwrap_or_else(|| "on".to_owned());
+                            pairs.push((name, value));
+                        }
+                    } else {
+                        let value = live.map_or_else(
+                            || element_attribute(doc, id, "value").unwrap_or_default(),
+                            |control| control.input_value,
+                        );
+                        pairs.push((name, value));
+                    }
+                }
+            }
+            Some("textarea") => {
+                if let Some(name) = element_attribute(doc, id, "name").filter(|n| !n.is_empty()) {
+                    if element_attribute(doc, id, "disabled").is_none() {
+                        let value = doc.form_state().controls.get(&id).map_or_else(
+                            || doc.text_content(id).unwrap_or_default(),
+                            |control| control.input_value.clone(),
+                        );
+                        pairs.push((name, value));
+                    }
+                }
+            }
+            Some("select") => {
+                if let Some(name) = element_attribute(doc, id, "name").filter(|n| !n.is_empty()) {
+                    if element_attribute(doc, id, "disabled").is_none() {
+                        let selected_index = doc
+                            .form_state()
+                            .controls
+                            .get(&id)
+                            .and_then(|control| control.selected_index)
+                            .unwrap_or(0);
+                        let options: Vec<NodeId> = doc
+                            .child_ids(id)
+                            .into_iter()
+                            .filter(|child| element_tag(doc, *child).as_deref() == Some("option"))
+                            .collect();
+                        if let Some(option) = options.get(selected_index).copied() {
+                            let value =
+                                element_attribute(doc, option, "value").unwrap_or_else(|| {
+                                    doc.text_content(option)
+                                        .unwrap_or_default()
+                                        .trim()
+                                        .to_owned()
+                                });
+                            pairs.push((name, value));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut children = doc.child_ids(id);
+        children.reverse();
+        stack.extend(children);
+    }
+    let mut url = action;
+    if !pairs.is_empty() {
+        let query = pairs
+            .iter()
+            .map(|(name, value)| format!("{}={}", form_urlencode(name), form_urlencode(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query(Some(&query));
+    }
+    Some(url)
+}
+
 fn is_media_url(url: &Url) -> bool {
     let extension = url
         .path()
@@ -1578,15 +1738,62 @@ impl AppDelegate {
         }
     }
 
-    fn dispatch_js_event(&mut self, tab: TabId, node: NodeId, event_type: &str) {
+    /// Executes one queued script navigation request for `tab`
+    /// (from `location.href = ...` / `location.assign(...)`),
+    /// honoring the same file-navigation gate as link clicks.
+    fn drain_js_nav(&mut self, tab: TabId) {
         let Some(page) = self.pages.get(&tab) else {
             return;
         };
-        if !self.js_enabled_for(&page.base_url) {
+        let queue = Arc::clone(&page.js_nav);
+        let base = page.base_url.clone();
+        let url = queue
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.pop_front());
+        let Some(url) = url else {
+            return;
+        };
+        if !file_navigation_allowed(&base, &url) {
+            eprintln!("browser: script navigation blocked: {url}");
             return;
         }
-        let Some(engine_arc) = page.engine.as_ref().map(Arc::clone) else {
+        if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
+            eprintln!("browser: script navigation dispatch failed: {err}");
+        }
+    }
+
+    /// Dispatches a script event; returns true when a listener
+    /// called `preventDefault()` (or the dispatch was contained).
+    /// Performs the default GET form submission: builds the
+    /// successful-control query and navigates to the form action.
+    /// POST forms are left to script handlers (no navigation).
+    fn submit_form_get(&mut self, tab: TabId, form: NodeId) {
+        let Some(page) = self.pages.get(&tab) else {
             return;
+        };
+        let doc_arc = Arc::clone(&page.document);
+        let base = page.base_url.clone();
+        let url = match doc_arc.lock() {
+            Ok(doc) => build_form_get_url(&doc, form, &base),
+            Err(poison) => build_form_get_url(&poison.into_inner(), form, &base),
+        };
+        if let Some(url) = url {
+            if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
+                eprintln!("browser: form submit dispatch failed: {err}");
+            }
+        }
+    }
+
+    fn dispatch_js_event(&mut self, tab: TabId, node: NodeId, event_type: &str) -> bool {
+        let Some(page) = self.pages.get(&tab) else {
+            return false;
+        };
+        if !self.js_enabled_for(&page.base_url) {
+            return false;
+        }
+        let Some(engine_arc) = page.engine.as_ref().map(Arc::clone) else {
+            return false;
         };
         let document = Arc::clone(&page.document);
         let token = page.js_token.clone();
@@ -1595,6 +1802,7 @@ impl AppDelegate {
         let devtools_console = Arc::clone(&page.devtools_console);
         let devtools_network = Arc::clone(&page.devtools_network);
         let mutated = Arc::new(AtomicBool::new(false));
+        let nav_pending = Arc::clone(&page.js_nav);
         let host = AppJsHost {
             client: Arc::clone(&self.js_client),
             tab,
@@ -1607,33 +1815,39 @@ impl AppDelegate {
             storage_hub: Arc::clone(&self.storage_hub),
             devtools_console,
             devtools_network,
+            nav_pending,
         };
         // Fase 9: a panic in script dispatch must not take down the
         // window; contain it like the worker loop does.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Ok(mut engine) = engine_arc.lock() {
-                return engine.dispatch_event(node, event_type, Box::new(host));
+                return engine.dispatch_event_prevented(node, event_type, Box::new(host));
             }
-            Ok(())
+            Ok(false)
         }));
-        match outcome {
-            Ok(Ok(())) => {
+        let prevented = match outcome {
+            Ok(Ok(prevented)) => {
                 if mutated.load(Ordering::Relaxed) {
                     if let Some(page) = self.pages.get_mut(&tab) {
                         page.js_dirty = true;
                     }
                 }
+                prevented
             }
             Ok(Err(err)) => {
-                eprintln!("browser: script {event_type} dispatch error: {err}")
+                eprintln!("browser: script {event_type} dispatch error: {err}");
+                false
             }
             Err(_) => {
                 eprintln!("browser: script {event_type} dispatch panic contained");
                 if let Some(page) = self.pages.get_mut(&tab) {
                     page.js_dirty = true;
                 }
+                false
             }
-        }
+        };
+        self.drain_js_nav(tab);
+        prevented
     }
 
     fn relayout_loaded(&mut self, viewport: Size) {
@@ -2178,7 +2392,15 @@ impl WindowDelegate for AppDelegate {
         }
         // Script listeners run first; they may mutate the DOM or control
         // state. Form value changes then dispatch input/change.
-        self.dispatch_js_event(tab, node, "click");
+        let is_submit_control = (tag.as_deref() == Some("button")
+            && !input_type.as_deref().is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("button") || kind.eq_ignore_ascii_case("reset")
+            }))
+            || (tag.as_deref() == Some("input")
+                && input_type
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("submit")));
+        let click_prevented = self.dispatch_js_event(tab, node, "click");
         if tag.as_deref() == Some("input") {
             let kind = input_type.unwrap_or_else(|| "text".to_owned());
             if kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio") {
@@ -2193,6 +2415,18 @@ impl WindowDelegate for AppDelegate {
                 }
                 self.dispatch_js_event(tab, node, "input");
                 self.dispatch_js_event(tab, node, "change");
+            }
+        }
+        if is_submit_control && !click_prevented {
+            let submit_form = match doc_arc.lock() {
+                Ok(doc) => form_ancestor(&doc, node),
+                Err(poison) => form_ancestor(&poison.into_inner(), node),
+            };
+            if let Some(form) = submit_form {
+                if !self.dispatch_js_event(tab, form, "submit") {
+                    self.submit_form_get(tab, form);
+                }
+                return;
             }
         }
         let doc_guard = match doc_arc.lock() {
@@ -2354,7 +2588,9 @@ impl WindowDelegate for AppDelegate {
                         Err(poison) => form_ancestor(&poison.into_inner(), node),
                     };
                     if let Some(form) = form {
-                        self.dispatch_js_event(tab, form, "submit");
+                        if !self.dispatch_js_event(tab, form, "submit") {
+                            self.submit_form_get(tab, form);
+                        }
                     }
                 }
                 true
@@ -2720,6 +2956,10 @@ impl WindowDelegate for AppDelegate {
         )) = js_work
         {
             let mutated = Arc::new(AtomicBool::new(false));
+            let nav_pending = self.pages.get(&tab).map_or_else(
+                || Arc::new(Mutex::new(VecDeque::new())),
+                |page| Arc::clone(&page.js_nav),
+            );
             let host = AppJsHost {
                 client: Arc::clone(&self.js_client),
                 tab,
@@ -2732,6 +2972,7 @@ impl WindowDelegate for AppDelegate {
                 storage_hub: Arc::clone(&self.storage_hub),
                 devtools_console: Arc::clone(&devtools_console),
                 devtools_network: Arc::clone(&devtools_network),
+                nav_pending,
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Ok(mut engine) = engine_arc.lock() {
@@ -2750,6 +2991,7 @@ impl WindowDelegate for AppDelegate {
                 Ok(Err(err)) => eprintln!("browser: js tick error: {err}"),
                 Err(_) => eprintln!("browser: js tick panic contained"),
             }
+            self.drain_js_nav(tab);
         }
         self.drain_devtools(state);
         self.hibernate_idle_tabs(state);
@@ -3267,6 +3509,88 @@ mod tests {
                 })
             })
         }
+    }
+
+    fn find_by_tag_attr(
+        doc: &browser_dom::Document,
+        tag: &str,
+        attr_name: &str,
+        attr_value: &str,
+    ) -> Option<NodeId> {
+        let mut stack = vec![doc.root_id()];
+        while let Some(id) = stack.pop() {
+            if element_tag(doc, id).as_deref() == Some(tag)
+                && element_attribute(doc, id, attr_name).as_deref() == Some(attr_value)
+            {
+                return Some(id);
+            }
+            let mut children = doc.child_ids(id);
+            children.reverse();
+            stack.extend(children);
+        }
+        None
+    }
+
+    #[test]
+    fn form_get_url_collects_successful_controls() {
+        let html = "<html><body><form action=\"/search\" method=\"get\">\
+            <input name=\"q\" value=\"initial\">\
+            <input type=\"hidden\" name=\"ei\" value=\"abc\">\
+            <input type=\"checkbox\" name=\"ok\" checked>\
+            <input type=\"checkbox\" name=\"no\">\
+            <input name=\"skipme\" value=\"x\" disabled>\
+            <input type=\"submit\" name=\"go\" value=\"Go\">\
+            <textarea name=\"note\">hello</textarea>\
+            </form></body></html>";
+        let Ok(base) = Url::parse("https://example.com/page") else {
+            return;
+        };
+        let Ok(mut doc) = browser_dom::Html5Parser::new().parse(
+            html,
+            Some(base.clone()),
+            &ResourceLimits::default(),
+        ) else {
+            return;
+        };
+        let (Some(form), Some(q)) = (
+            find_by_tag_attr(&doc, "form", "action", "/search"),
+            find_by_tag_attr(&doc, "input", "name", "q"),
+        ) else {
+            return;
+        };
+        doc.form_state_mut().set_control(
+            q,
+            browser_core::FormControlState {
+                input_value: "rust lang".to_owned(),
+                checked: false,
+                selected_index: None,
+            },
+        );
+        let url = build_form_get_url(&doc, form, &base);
+        assert_eq!(
+            url.map(|found| found.to_string()),
+            Some("https://example.com/search?q=rust+lang&ei=abc&ok=on&note=hello".to_owned())
+        );
+    }
+
+    #[test]
+    fn form_post_url_is_not_submitted_as_get() {
+        let html = "<html><body><form method=\"post\" action=\"/x\">\
+            <input name=\"q\" value=\"v\"></form></body></html>";
+        let Ok(base) = Url::parse("https://example.com/") else {
+            return;
+        };
+        let Ok(doc) = browser_dom::Html5Parser::new().parse(
+            html,
+            Some(base.clone()),
+            &ResourceLimits::default(),
+        ) else {
+            return;
+        };
+        let Some(form) = find_by_tag_attr(&doc, "form", "method", "post") else {
+            return;
+        };
+        assert!(build_form_get_url(&doc, form, &base).is_none());
     }
 
     #[test]

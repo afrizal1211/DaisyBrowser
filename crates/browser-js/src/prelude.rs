@@ -1327,7 +1327,7 @@ pub(crate) fn dispatch_listeners<'js>(
     shared: &Rc<Mutex<Shared>>,
     handle: Handle,
     event_type: &str,
-) -> Result<usize, rquickjs::Error> {
+) -> Result<(usize, bool), rquickjs::Error> {
     let callbacks: Vec<SavedFunction> = {
         let guard = lock_shared(shared);
         match guard.listeners.get(&(handle, event_type.to_owned())) {
@@ -1336,14 +1336,20 @@ pub(crate) fn dispatch_listeners<'js>(
         }
     };
     let count = callbacks.len();
+    let mut prevented = false;
     for callback in callbacks {
         let function = callback.restore(ctx)?;
-        let event = Object::new(ctx.clone())?;
+        let event: Object<'js> = ctx.eval(
+            "({ type: '', target: null, defaultPrevented: false,              preventDefault() { this.defaultPrevented = true; } })",
+        )?;
         event.set("type", event_type.to_owned())?;
         event.set("target", make_element(ctx, shared, handle)?)?;
-        function.call::<_, ()>((event,))?;
+        function.call::<_, ()>((event.clone(),))?;
+        if event.get::<_, bool>("defaultPrevented").unwrap_or(false) {
+            prevented = true;
+        }
     }
-    Ok(count)
+    Ok((count, prevented))
 }
 
 fn make_document<'js>(
@@ -1753,15 +1759,15 @@ pub(crate) fn refresh_location(
     let (href, protocol, host_value, hostname, port, pathname, search, hash, origin_text) =
         location_fields(&location_url);
     let location: Object<'_> = ctx.globals().get("location")?;
-    location.set("href", href)?;
-    location.set("protocol", protocol)?;
-    location.set("host", host_value)?;
-    location.set("hostname", hostname)?;
-    location.set("port", port)?;
-    location.set("pathname", pathname)?;
-    location.set("search", search)?;
-    location.set("hash", hash)?;
-    location.set("origin", origin_text)?;
+    location.set("_href", href)?;
+    location.set("_protocol", protocol)?;
+    location.set("_host", host_value)?;
+    location.set("_hostname", hostname)?;
+    location.set("_port", port)?;
+    location.set("_pathname", pathname)?;
+    location.set("_search", search)?;
+    location.set("_hash", hash)?;
+    location.set("_origin", origin_text)?;
     Ok(())
 }
 
@@ -1803,45 +1809,37 @@ fn install_inner<'js>(
     )?;
     globals.set("performance", performance)?;
 
-    let location_url = {
-        let guard = lock_shared(&shared);
-        guard.current_origin.clone()
-    };
-    let location = Object::new(ctx.clone())?;
-    let (href, protocol, host_value, hostname, port, pathname, search, hash, origin_text) =
-        location_fields(&location_url);
-    location.set("href", href.clone())?;
-    location.set("protocol", protocol)?;
-    location.set("host", host_value)?;
-    location.set("hostname", hostname)?;
-    location.set("port", port)?;
-    location.set("pathname", pathname)?;
-    location.set("search", search)?;
-    location.set("hash", hash)?;
-    location.set("origin", origin_text)?;
-    for name in ["assign", "replace", "reload"] {
-        location.set(
-            name,
-            Function::new(ctx.clone(), move |_args: Rest<Value<'js>>| {})?,
-        )?;
-    }
-    let shared_loc_string = Rc::clone(&shared);
-    location.set(
-        "toString",
-        Function::new(ctx.clone(), move || -> String {
-            let guard = lock_shared(&shared_loc_string);
-            location_fields(&guard.current_origin).0
+    let shared_nav = Rc::clone(&shared);
+    globals.set(
+        "__daisyNavigate",
+        Function::new(ctx.clone(), move |url: String| {
+            let mut guard = lock_shared(&shared_nav);
+            if let Some(host) = guard.host.as_mut() {
+                host.navigate(&url);
+            }
         })?,
     )?;
-    let shared_loc_value = Rc::clone(&shared);
-    location.set(
-        "valueOf",
-        Function::new(ctx.clone(), move || -> String {
-            let guard = lock_shared(&shared_loc_value);
-            location_fields(&guard.current_origin).0
-        })?,
+    let location: Object<'js> = ctx.eval(
+        "new (class Location {
+            get href() { return this._href; }
+            set href(v) { this._href = String(v); __daisyNavigate(String(v)); }
+            get protocol() { return this._protocol; }
+            get host() { return this._host; }
+            get hostname() { return this._hostname; }
+            get port() { return this._port; }
+            get pathname() { return this._pathname; }
+            get search() { return this._search; }
+            get hash() { return this._hash; }
+            get origin() { return this._origin; }
+            assign(url) { __daisyNavigate(String(url)); }
+            replace(url) { __daisyNavigate(String(url)); }
+            reload() { __daisyNavigate(this._href); }
+            toString() { return this._href; }
+            valueOf() { return this._href; }
+        })()",
     )?;
     globals.set("location", location)?;
+    refresh_location(ctx, &shared)?;
 
     let history = Object::new(ctx.clone())?;
     history.set("length", 1usize)?;

@@ -32,7 +32,7 @@ enum EngineMsg {
         node: NodeId,
         event: String,
         host: Box<dyn JsHost>,
-        reply: mpsc::Sender<Result<(), JsError>>,
+        reply: mpsc::Sender<Result<bool, JsError>>,
     },
     Tick {
         now_ms: u64,
@@ -68,6 +68,33 @@ pub struct QuickJsEngine {
 }
 
 impl QuickJsEngine {
+    /// Sends a dispatch to the engine thread and returns whether any
+    /// listener called `preventDefault()`.
+    fn dispatch_inner(
+        &mut self,
+        node_id: NodeId,
+        event_type: &str,
+        host: Box<dyn JsHost>,
+    ) -> Result<bool, JsError> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(JsError::Execution("engine shut down".to_owned()));
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        match tx.send(EngineMsg::Dispatch {
+            node: node_id,
+            event: event_type.to_owned(),
+            host,
+            reply: reply_tx,
+        }) {
+            Ok(()) => {}
+            Err(_) => return Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(JsError::Execution("engine thread terminated".to_owned())),
+        }
+    }
+
     fn stop(&mut self) {
         if let Some(tx) = self.tx.take() {
             if let Ok(()) = tx.send(EngineMsg::Shutdown) {}
@@ -122,23 +149,17 @@ impl JsEngine for QuickJsEngine {
         event_type: &str,
         host: Box<dyn JsHost>,
     ) -> Result<(), JsError> {
-        let Some(tx) = self.tx.as_ref() else {
-            return Err(JsError::Execution("engine shut down".to_owned()));
-        };
-        let (reply_tx, reply_rx) = mpsc::channel();
-        match tx.send(EngineMsg::Dispatch {
-            node: node_id,
-            event: event_type.to_owned(),
-            host,
-            reply: reply_tx,
-        }) {
-            Ok(()) => {}
-            Err(_) => return Err(JsError::Execution("engine thread terminated".to_owned())),
-        }
-        match reply_rx.recv() {
-            Ok(result) => result,
-            Err(_) => Err(JsError::Execution("engine thread terminated".to_owned())),
-        }
+        self.dispatch_inner(node_id, event_type, host)
+            .map(|_prevented| ())
+    }
+
+    fn dispatch_event_prevented(
+        &mut self,
+        node_id: NodeId,
+        event_type: &str,
+        host: Box<dyn JsHost>,
+    ) -> Result<bool, JsError> {
+        self.dispatch_inner(node_id, event_type, host)
     }
 
     fn tick_timers(&mut self, now_ms: u64, host: Box<dyn JsHost>) -> Result<(), JsError> {
@@ -463,7 +484,8 @@ fn engine_thread(rx: mpsc::Receiver<EngineMsg>, limits: JsLimits) {
                     TurnAction::Dispatch { node, event },
                 );
                 let value = match result {
-                    Ok(_) => Ok(()),
+                    Ok(Some(JsValue::Bool(prevented))) => Ok(prevented),
+                    Ok(_) => Ok(false),
                     Err(error) => Err(error),
                 };
                 if let Ok(()) = reply.send(value) {}
@@ -639,7 +661,7 @@ fn run_turn(
         TurnAction::Dispatch { node, event } => {
             outcome = context.with(|ctx| {
                 match crate::prelude::dispatch_listeners(&ctx, shared, node.get(), event) {
-                    Ok(_count) => Ok(None),
+                    Ok((_count, prevented)) => Ok(Some(JsValue::Bool(prevented))),
                     Err(error) => Err(map_turn_error(&ctx, error, shared, started, limits)),
                 }
             });
@@ -921,6 +943,7 @@ mod tests {
         fetch_status: u16,
         controls: BTreeMap<NodeId, ControlSnapshot>,
         focused: Option<NodeId>,
+        navigations: Vec<String>,
     }
 
     struct MemoryHost {
@@ -954,10 +977,15 @@ mod tests {
             fetch_status: 200,
             controls: BTreeMap::new(),
             focused: None,
+            navigations: Vec::new(),
         }))
     }
 
     impl JsHost for MemoryHost {
+        fn navigate(&mut self, url: &str) {
+            lock_state(&self.state).navigations.push(url.to_owned());
+        }
+
         fn now_ms(&self) -> u64 {
             lock_state(&self.state).now_ms
         }
@@ -1330,6 +1358,50 @@ mod tests {
             .ok(),
             Some(JsValue::Bool(true))
         );
+    }
+
+    #[test]
+    fn dispatch_reports_prevent_default() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        // JS-level: the event object carries a working preventDefault.
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "var el = document.querySelector('p'); \
+                 var seen = null; \
+                 el.addEventListener('click', function(e) { e.preventDefault(); seen = e.defaultPrevented; }); \
+                 el.click(); \
+                 seen === true"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
+        // Engine-level: dispatch_event_prevented surfaces the flag.
+        let handle = {
+            let guard = lock_state(&state);
+            guard.shadow.query_selector("p")
+        };
+        let Some(handle) = handle else {
+            return;
+        };
+        let host = MemoryHost {
+            state: Arc::clone(&state),
+        };
+        assert_eq!(
+            engine
+                .dispatch_event_prevented(NodeId::new(handle), "click", Box::new(host))
+                .ok(),
+            Some(true)
+        );
+        // location.href assignment and assign() reach the host.
+        let _ = eval_with(&mut engine, &state, "location.href = '/next'");
+        let _ = eval_with(&mut engine, &state, "location.assign('/a')");
+        let navigations = lock_state(&state).navigations.clone();
+        assert_eq!(navigations, vec!["/next".to_owned(), "/a".to_owned()]);
     }
 
     #[test]
