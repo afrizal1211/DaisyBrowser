@@ -247,6 +247,21 @@ pub trait JsHost: Send {
     /// Starts a page-initiated fetch. The host must apply SSRF and CORS
     /// policy and honour its cancellation token.
     fn request_fetch(&mut self, id: FetchId, url: Url, origin: &Url) -> Result<(), JsHostError>;
+
+    /// Full fetch with method/headers/body (used by `fetch()` init
+    /// and `XMLHttpRequest`). Default delegates to the GET-only
+    /// [`JsHost::request_fetch`] so existing hosts keep compiling.
+    fn request_fetch_full(
+        &mut self,
+        id: FetchId,
+        url: Url,
+        origin: &Url,
+        _method: &str,
+        _headers: Vec<(String, String)>,
+        _body: Option<Vec<u8>>,
+    ) -> Result<(), JsHostError> {
+        self.request_fetch(id, url, origin)
+    }
     /// Non-blocking fetch completion poll.
     fn take_fetch_result(&mut self) -> Option<JsFetchResult>;
     /// Requests that the host wake the event loop at `at_ms`.

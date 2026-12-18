@@ -221,6 +221,78 @@ impl AppJsHost {
             .for_tab(self.tab, self.client.tab_mode(self.tab))
     }
 
+    fn spawn_fetch_request(
+        &mut self,
+        id: browser_js::FetchId,
+        request: browser_core::FetchRequest,
+        origin: &Url,
+    ) -> Result<(), JsHostError> {
+        let url = request.url.clone();
+        if self.token.is_cancelled() {
+            return Err(JsHostError {
+                message: "cancelled".to_owned(),
+            });
+        }
+        let same_origin = url.scheme() == origin.scheme()
+            && url.host_str() == origin.host_str()
+            && url.port_or_known_default() == origin.port_or_known_default();
+        if !same_origin {
+            return Err(JsHostError {
+                message: "cross-origin fetch blocked".to_owned(),
+            });
+        }
+        let client = Arc::clone(&self.client);
+        let pending = Arc::clone(&self.pending);
+        let network = Arc::clone(&self.devtools_network);
+        let token = self.token.clone();
+        let tab = self.tab;
+        let origin = origin.clone();
+        if let Ok(mut lines) = network.lock() {
+            if lines.len() < 500 {
+                lines.push(format!("{} {url}", request.method.as_str()));
+            }
+        }
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_for_tab_ctx_same_origin(
+                    tab,
+                    &request,
+                    browser_net::client::FetchContext::PageInitiated,
+                    &token,
+                    &origin,
+                )
+                .await;
+            let js_result = match result {
+                Ok(response) => Ok(JsFetchResponse {
+                    status: response.status,
+                    final_url: response.final_url,
+                    headers: response
+                        .headers
+                        .into_iter()
+                        .filter(|(name, _)| !browser_net::is_sensitive_header(name))
+                        .collect(),
+                    body: response.body,
+                }),
+                Err(err) => Err(err.to_string()),
+            };
+            if let Ok(mut lines) = network.lock() {
+                if lines.len() < 500 {
+                    lines.push(match &js_result {
+                        Ok(response) => format!("{} {}", response.status, response.final_url),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+            }
+            if let Ok(mut queue) = pending.lock() {
+                queue.push_back(JsFetchResult {
+                    id,
+                    result: js_result,
+                });
+            }
+        });
+        Ok(())
+    }
+
     fn lock_doc(&self) -> Result<std::sync::MutexGuard<'_, browser_dom::Document>, JsError> {
         self.doc
             .lock()
@@ -533,70 +605,44 @@ impl JsHost for AppJsHost {
         url: Url,
         origin: &Url,
     ) -> Result<(), JsHostError> {
-        if self.token.is_cancelled() {
-            return Err(JsHostError {
-                message: "cancelled".to_owned(),
-            });
-        }
-        let same_origin = url.scheme() == origin.scheme()
-            && url.host_str() == origin.host_str()
-            && url.port_or_known_default() == origin.port_or_known_default();
-        if !same_origin {
-            return Err(JsHostError {
-                message: "cross-origin fetch blocked".to_owned(),
-            });
-        }
-        let client = Arc::clone(&self.client);
-        let pending = Arc::clone(&self.pending);
-        let network = Arc::clone(&self.devtools_network);
-        let token = self.token.clone();
-        let tab = self.tab;
-        let origin = origin.clone();
-        if let Ok(mut lines) = network.lock() {
-            if lines.len() < 500 {
-                lines.push(format!("GET {url}"));
-            }
-        }
-        self.runtime.spawn(async move {
-            let request = browser_core::FetchRequest::get(url);
-            let result = client
-                .fetch_for_tab_ctx_same_origin(
-                    tab,
-                    &request,
-                    browser_net::client::FetchContext::PageInitiated,
-                    &token,
-                    &origin,
+        self.spawn_fetch_request(id, browser_core::FetchRequest::get(url), origin)
+    }
+
+    fn request_fetch_full(
+        &mut self,
+        id: browser_js::FetchId,
+        url: Url,
+        origin: &Url,
+        method: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Result<(), JsHostError> {
+        let method = match method {
+            "GET" => browser_core::HttpMethod::Get,
+            "HEAD" => browser_core::HttpMethod::Head,
+            "POST" => browser_core::HttpMethod::Post,
+            "PUT" => browser_core::HttpMethod::Put,
+            "DELETE" => browser_core::HttpMethod::Delete,
+            other => browser_core::HttpMethod::Other(other.to_owned()),
+        };
+        // Forbidden header names scripts must not set directly; the
+        // client layer owns Cookie/Origin and recomputes them.
+        let headers: Vec<(String, String)> = headers
+            .into_iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "host" | "cookie" | "origin" | "content-length" | "connection"
                 )
-                .await;
-            let js_result = match result {
-                Ok(response) => Ok(JsFetchResponse {
-                    status: response.status,
-                    final_url: response.final_url,
-                    headers: response
-                        .headers
-                        .into_iter()
-                        .filter(|(name, _)| !browser_net::is_sensitive_header(name))
-                        .collect(),
-                    body: response.body,
-                }),
-                Err(err) => Err(err.to_string()),
-            };
-            if let Ok(mut lines) = network.lock() {
-                if lines.len() < 500 {
-                    lines.push(match &js_result {
-                        Ok(response) => format!("{} {}", response.status, response.final_url),
-                        Err(error) => format!("error {error}"),
-                    });
-                }
-            }
-            if let Ok(mut queue) = pending.lock() {
-                queue.push_back(JsFetchResult {
-                    id,
-                    result: js_result,
-                });
-            }
-        });
-        Ok(())
+            })
+            .collect();
+        let request = browser_core::FetchRequest {
+            url,
+            method,
+            headers,
+            body,
+        };
+        self.spawn_fetch_request(id, request, origin)
     }
 
     fn take_fetch_result(&mut self) -> Option<JsFetchResult> {
@@ -626,6 +672,7 @@ struct Worker {
     event_tx: BoundedSender<NavEvent>,
     frame_tx: BoundedSender<LoadedPage>,
     storage_hub: Arc<StorageHub>,
+    meta_refresh_hops: BTreeMap<TabId, u32>,
 }
 
 impl Worker {
@@ -987,6 +1034,18 @@ impl Worker {
             }
         };
         let title = document_title_text(&doc);
+        // Follow a meta-refresh redirect (bounded hops per tab);
+        // refreshes without a URL (same-page reload) are ignored.
+        if let Some(target) = meta_refresh_target(&doc, &final_url) {
+            let hops = self.meta_refresh_hops.entry(tab).or_insert(0);
+            if *hops < 3 {
+                *hops += 1;
+                self.navigate(tab, target, false);
+                return;
+            }
+            eprintln!("browser: meta refresh hop limit reached for {tab}");
+        }
+        self.meta_refresh_hops.remove(&tab);
         // Execute page scripts before style resolution/layout so DOM
         // mutations are reflected in the first frame. The script token
         // is registered as the current cancellation token so Stop
@@ -1189,6 +1248,7 @@ fn worker_loop(
         event_tx,
         frame_tx,
         storage_hub,
+        meta_refresh_hops: BTreeMap::new(),
     };
 
     while let Some(command) = worker.next_command() {
@@ -1460,6 +1520,38 @@ fn form_urlencode(value: &str) -> String {
         }
     }
     out
+}
+
+/// Target URL of the first `<meta http-equiv=refresh content="...;url=...">`
+/// in document order, resolved against `base`. Refreshes without a
+/// URL (same-page reload) yield None.
+fn meta_refresh_target(doc: &browser_dom::Document, base: &Url) -> Option<Url> {
+    let mut stack: Vec<NodeId> = vec![doc.root_id()];
+    let mut visited: usize = 0;
+    let limit = doc.node_count();
+    while let Some(id) = stack.pop() {
+        visited = visited.saturating_add(1);
+        if visited > limit {
+            return None;
+        }
+        if element_tag(doc, id).as_deref() == Some("meta") {
+            let equiv = element_attribute(doc, id, "http-equiv").unwrap_or_default();
+            if equiv.eq_ignore_ascii_case("refresh") {
+                let content = element_attribute(doc, id, "content").unwrap_or_default();
+                let lowered = content.to_ascii_lowercase();
+                let position = lowered.find("url=")?;
+                let raw = content[position + 4..].trim().trim_matches(['\'', '"']);
+                if raw.is_empty() {
+                    return None;
+                }
+                return base.join(raw).ok();
+            }
+        }
+        let mut children = doc.child_ids(id);
+        children.reverse();
+        stack.extend(children);
+    }
+    None
 }
 
 /// Builds the GET submission URL for `form`: action resolved against
@@ -2863,6 +2955,9 @@ impl WindowDelegate for AppDelegate {
                     }
                 }
                 Ok(NavEvent::TitleChanged { tab, title }) => {
+                    if !title.is_empty() {
+                        state.set_tab_title(tab, title.clone());
+                    }
                     self.titles.insert(tab, title);
                 }
                 Ok(NavEvent::Started { tab, .. }) => {
@@ -3532,6 +3627,26 @@ mod tests {
     }
 
     #[test]
+    fn meta_refresh_target_resolves_relative_url() {
+        let html = "<html><head><meta http-equiv=\"refresh\" \
+            content=\"0; url=/next\"></head><body>x</body></html>";
+        let Ok(base) = Url::parse("https://example.com/dir/page") else {
+            return;
+        };
+        let Ok(doc) = browser_dom::Html5Parser::new().parse(
+            html,
+            Some(base.clone()),
+            &ResourceLimits::default(),
+        ) else {
+            return;
+        };
+        assert_eq!(
+            meta_refresh_target(&doc, &base).map(|url| url.to_string()),
+            Some("https://example.com/next".to_owned())
+        );
+    }
+
+    #[test]
     fn form_get_url_collects_successful_controls() {
         let html = "<html><body><form action=\"/search\" method=\"get\">\
             <input name=\"q\" value=\"initial\">\
@@ -3622,6 +3737,7 @@ mod tests {
             event_tx,
             frame_tx,
             storage_hub: StorageHub::ephemeral_hub(),
+            meta_refresh_hops: BTreeMap::new(),
         };
         let Some(url) = Url::parse("https://example.com/slow").ok() else {
             return;
@@ -3674,6 +3790,7 @@ mod tests {
             event_tx,
             frame_tx,
             storage_hub: StorageHub::ephemeral_hub(),
+            meta_refresh_hops: BTreeMap::new(),
         };
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/js_interactive.html");
@@ -3768,6 +3885,7 @@ mod tests {
             event_tx,
             frame_tx,
             storage_hub: StorageHub::ephemeral_hub(),
+            meta_refresh_hops: BTreeMap::new(),
         };
         let Some(url) = Url::parse("https://example.com/fast").ok() else {
             return;
@@ -3840,6 +3958,7 @@ mod stop_regression_tests {
             event_tx,
             frame_tx,
             storage_hub: StorageHub::ephemeral_hub(),
+            meta_refresh_hops: BTreeMap::new(),
         };
         let Some(url) = Url::parse("https://example.com/slow").ok() else {
             return;
