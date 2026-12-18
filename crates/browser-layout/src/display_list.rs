@@ -231,6 +231,84 @@ fn control_text_lines(
     Vec::new()
 }
 
+/// True for form controls that need a visible fallback box: text-like
+/// inputs (same type exclusions as [`control_text_lines`]), textarea,
+/// select, and button elements.
+fn is_control_box_tag(tag: &str, input_type: Option<&str>) -> bool {
+    if tag.eq_ignore_ascii_case("textarea")
+        || tag.eq_ignore_ascii_case("select")
+        || tag.eq_ignore_ascii_case("button")
+    {
+        return true;
+    }
+    if tag.eq_ignore_ascii_case("input") {
+        let kind = input_type.unwrap_or("text");
+        return !matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "checkbox" | "radio" | "button" | "submit" | "reset" | "image" | "file" | "hidden"
+        );
+    }
+    false
+}
+
+/// Fallback box commands for a form control whose author styles left it
+/// invisible (transparent background, no border). Emitted inside the
+/// element's clip, before control text and before children, so text
+/// stays on top. A fill is emitted only when the background is
+/// transparent (a styled background was already emitted earlier), and
+/// a fallback border only when every effective border width is zero
+/// (a styled border was already emitted earlier).
+fn control_box_commands(
+    tag: &str,
+    input_type: Option<&str>,
+    style: &ComputedStyle,
+    rect: Rect,
+    radii: [f32; 4],
+    font_px: f32,
+    viewport: Size,
+) -> Vec<DisplayCommand> {
+    if !is_control_box_tag(tag, input_type) {
+        return Vec::new();
+    }
+    if !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return Vec::new();
+    }
+    let mut commands = Vec::new();
+    if style.background_color.is_transparent() {
+        let color = if tag.eq_ignore_ascii_case("button") {
+            Color::from_rgba(240, 240, 240, 255)
+        } else {
+            Color::WHITE
+        };
+        if radii.iter().any(|radius| *radius > 0.0) {
+            commands.push(DisplayCommand::RoundedRectRadii { rect, radii, color });
+        } else {
+            commands.push(DisplayCommand::RoundedRect {
+                rect,
+                radius: 0.0,
+                color,
+            });
+        }
+    }
+    if !tag.eq_ignore_ascii_case("button") {
+        let (border_widths, _) = effective_border(style, font_px, viewport);
+        if border_widths.iter().all(|width| *width <= 0.0) {
+            let gray = Color::from_rgba(160, 160, 160, 255);
+            commands.push(DisplayCommand::BorderSides {
+                rect,
+                widths: [1.0; 4],
+                colors: [gray; 4],
+                radii,
+            });
+        }
+    }
+    commands
+}
+
 /// Builds the display list for one laid-out frame.
 pub(crate) fn build_display_list(
     dom: &dyn DomTree,
@@ -389,11 +467,24 @@ fn emit(
 
             // Fase 8: draw the current value of text controls inside
             // their box (password masked). Single-line inputs take the
-            // first shaped line; textareas may take several.
+            // first shaped line; textareas may take several. Controls
+            // without author background/border get a fallback box first
+            // (inside the clip, before text and children).
             if content_visible && content.width > 0.0 && content.height > 0.0 {
                 if let Some(tag) = dom.element_tag_name(node) {
+                    let type_attr = dom.element_attribute(node, "type");
+                    for command in control_box_commands(
+                        &tag,
+                        type_attr.as_deref(),
+                        style,
+                        rect,
+                        radii,
+                        font_px,
+                        input.viewport,
+                    ) {
+                        out.push(command);
+                    }
                     if tag.eq_ignore_ascii_case("input") || tag.eq_ignore_ascii_case("textarea") {
-                        let type_attr = dom.element_attribute(node, "type");
                         let value_attr = dom.element_attribute(node, "value");
                         let text_content = dom.text_content(node);
                         let live_value = dom
@@ -519,7 +610,11 @@ fn emit(
 
 #[cfg(test)]
 mod control_text_tests {
-    use super::control_text_lines;
+    use browser_core::{Color, Rect, Size};
+    use browser_css::{ComputedStyle, LengthValue};
+    use browser_paint::DisplayCommand;
+
+    use super::{control_box_commands, control_text_lines};
 
     #[test]
     fn password_values_are_masked() {
@@ -551,6 +646,105 @@ mod control_text_tests {
             assert!(control_text_lines("input", Some(kind), Some("x"), None, None).is_empty());
         }
         assert!(control_text_lines("div", None, Some("x"), None, None).is_empty());
+    }
+
+    #[test]
+    fn unstyled_text_input_gets_white_fill_then_gray_fallback_border() {
+        let style = ComputedStyle::default();
+        let rect = Rect::new(10.0, 20.0, 120.0, 24.0);
+        let commands = control_box_commands(
+            "input",
+            Some("text"),
+            &style,
+            rect,
+            [0.0; 4],
+            16.0,
+            Size::new(800.0, 600.0),
+        );
+        assert_eq!(
+            commands,
+            vec![
+                DisplayCommand::RoundedRect {
+                    rect,
+                    radius: 0.0,
+                    color: Color::WHITE,
+                },
+                DisplayCommand::BorderSides {
+                    rect,
+                    widths: [1.0; 4],
+                    colors: [Color::from_rgba(160, 160, 160, 255); 4],
+                    radii: [0.0; 4],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn control_box_honors_styled_background_border_and_radii() {
+        // Styled background + border were already emitted by the
+        // element path: no fallback commands (no double-draw).
+        let style = ComputedStyle {
+            background_color: Color::from_rgba(10, 20, 30, 255),
+            border_width: LengthValue::Px(2.0),
+            ..ComputedStyle::default()
+        };
+        let rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+        assert!(control_box_commands(
+            "textarea",
+            None,
+            &style,
+            rect,
+            [0.0; 4],
+            16.0,
+            Size::new(800.0, 600.0),
+        )
+        .is_empty());
+
+        // Unstyled button: light-gray fill only, honoring radii.
+        let commands = control_box_commands(
+            "button",
+            None,
+            &ComputedStyle::default(),
+            rect,
+            [4.0; 4],
+            16.0,
+            Size::new(800.0, 600.0),
+        );
+        assert_eq!(
+            commands,
+            vec![DisplayCommand::RoundedRectRadii {
+                rect,
+                radii: [4.0; 4],
+                color: Color::from_rgba(240, 240, 240, 255),
+            }]
+        );
+    }
+
+    #[test]
+    fn control_box_skips_excluded_types_other_tags_and_degenerate_rects() {
+        let style = ComputedStyle::default();
+        let rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let viewport = Size::new(800.0, 600.0);
+        for kind in ["checkbox", "radio", "button", "submit", "reset", "hidden"] {
+            assert!(
+                control_box_commands("input", Some(kind), &style, rect, [0.0; 4], 16.0, viewport)
+                    .is_empty(),
+                "input type {kind} must not get a text-control box"
+            );
+        }
+        assert!(
+            control_box_commands("div", None, &style, rect, [0.0; 4], 16.0, viewport).is_empty()
+        );
+        assert!(control_box_commands(
+            "select",
+            None,
+            &style,
+            Rect::new(0.0, 0.0, 0.0, 20.0),
+            [0.0; 4],
+            16.0,
+            Size::new(800.0, 600.0),
+        )
+        .is_empty());
     }
 
     #[test]

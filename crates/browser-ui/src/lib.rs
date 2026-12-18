@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use browser_core::{Color, NodeId, PermissionKind, ResourceId, TabId, Url};
+use browser_core::{Color, DecodedImage, NodeId, PermissionKind, ResourceId, TabId, Url};
 use browser_paint::{DisplayList, FrameStatus};
 use thiserror::Error;
 
@@ -139,8 +139,8 @@ pub struct ChromeLayout {
 impl Default for ChromeLayout {
     fn default() -> Self {
         Self {
-            tab_bar_height: 36.0,
-            toolbar_height: 48.0,
+            tab_bar_height: 40.0,
+            toolbar_height: 52.0,
             corner_radius: 12.0,
             padding: 8.0,
         }
@@ -244,6 +244,14 @@ pub struct SecurityState {
     pub permission: Option<PermissionKind>,
     /// The tab crashed and needs a reload.
     pub tab_crashed: bool,
+    /// A load is in progress for the active tab. The app syncs this
+    /// from navigation start/finish events; chrome shows a progress
+    /// accent bar and a status-bar "Loading…" while it is set.
+    pub loading: bool,
+    /// Error message of the last failed load of the active tab, when
+    /// any. The app sets this on navigation failure and clears it on
+    /// the next start; chrome shows it in a centered error panel.
+    pub load_error: Option<String>,
 }
 
 /// Find-in-page state.
@@ -409,6 +417,9 @@ pub struct PageSurfaceData {
     pub display_list: DisplayList,
     /// Scroll state of the surface.
     pub scroll: ScrollState,
+    /// Decoded image payloads referenced by the display list
+    /// (resource id -> pixels) for presenter registration.
+    pub images: BTreeMap<ResourceId, DecodedImage>,
 }
 
 /// Actions the chrome can emit toward navigation/app layers.
@@ -951,6 +962,8 @@ mod tests {
             ..ChromeTheme::default()
         };
         assert!((theme.effective_opacity() - 1.0).abs() < 0.001);
-        assert!((ChromeLayout::default().total_height() - 84.0).abs() < 0.001);
+        assert!((ChromeLayout::default().tab_bar_height - 40.0).abs() < 0.001);
+        assert!((ChromeLayout::default().toolbar_height - 52.0).abs() < 0.001);
+        assert!((ChromeLayout::default().total_height() - 92.0).abs() < 0.001);
     }
 }

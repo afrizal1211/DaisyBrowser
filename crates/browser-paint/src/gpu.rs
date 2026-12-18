@@ -1304,6 +1304,12 @@ impl GpuRenderer {
         }
     }
 
+    /// Whether `resource` already has an atlas texture bound.
+    #[must_use]
+    pub fn has_image(&self, resource: ResourceId) -> bool {
+        self.images.contains_key(&resource)
+    }
+
     /// Number of image resources bound for drawing.
     #[must_use]
     pub fn image_count(&self) -> usize {

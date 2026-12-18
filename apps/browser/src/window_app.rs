@@ -36,7 +36,7 @@ use browser_ui::{
 };
 use winit::window::Window;
 
-use super::{collect_img_resources, load_stylesheets, resolve_local_path, signature_of};
+use super::{collect_img_resources_with, load_stylesheets_with, resolve_local_path, signature_of};
 
 enum WorkerCommand {
     NavigateActive { url: Url },
@@ -79,6 +79,7 @@ struct LoadedPage {
     devtools_network: Arc<Mutex<Vec<String>>>,
     styles: StyleMap,
     base_url: Url,
+    images: super::CollectedImageResources,
     surface: PageSurfaceData,
     layout_tree: browser_layout::LayoutTree,
     viewport: Size,
@@ -1002,7 +1003,22 @@ impl Worker {
                 Err(poison) => poison.into_inner().clone(),
             },
         };
-        let sheets = load_stylesheets(&doc, &final_url, &self.limits).unwrap_or_default();
+        // Subresources (stylesheets/images) load page-initiated so
+        // SSRF/CSP/blocker gates apply; bounded by the client limits.
+        let fetcher = |url: &Url| -> Option<Vec<u8>> {
+            let token = CancellationToken::new();
+            self.runtime
+                .block_on(self.client.fetch_for_tab_ctx(
+                    tab,
+                    &browser_core::FetchRequest::get(url.clone()),
+                    browser_net::client::FetchContext::PageInitiated,
+                    &token,
+                ))
+                .ok()
+                .map(|response| response.body)
+        };
+        let sheets = load_stylesheets_with(&doc, &final_url, &self.limits, Some(&fetcher))
+            .unwrap_or_default();
         let ctx = MediaContext::new(800.0, 600.0);
         let styles = browser_css::CascadeResolver::new().resolve_tree(
             &doc,
@@ -1010,7 +1026,8 @@ impl Worker {
             &sheets,
             &ctx,
         );
-        let img_map = Arc::new(collect_img_resources(&doc));
+        let collected = collect_img_resources_with(&doc, &self.limits, Some(&fetcher));
+        let img_map = Arc::new(collected.resources.clone());
         let engine = browser_layout::TaffyLayoutEngine::new_with_img_resource(
             self.limits,
             Arc::new(move |id| img_map.get(&id).copied()),
@@ -1041,6 +1058,7 @@ impl Worker {
             tab,
             display_list: frame.display_list.clone(),
             scroll: ScrollState::new(0.0, viewport.height, content_height),
+            images: collected.decoded.clone(),
         };
 
         if push_history {
@@ -1072,6 +1090,7 @@ impl Worker {
             devtools_network,
             styles,
             base_url: final_url.clone(),
+            images: collected,
             surface,
             layout_tree: frame.tree,
             viewport,
@@ -1631,7 +1650,7 @@ impl AppDelegate {
                 Ok(guard) => guard,
                 Err(poison) => poison.into_inner(),
             };
-            let img_map = Arc::new(collect_img_resources(&doc_guard));
+            let img_map = Arc::new(page.images.resources.clone());
             let engine = browser_layout::TaffyLayoutEngine::new_with_img_resource(
                 ResourceLimits::default(),
                 Arc::new(move |id| img_map.get(&id).copied()),
@@ -1659,6 +1678,7 @@ impl AppDelegate {
                     tab: page.surface.tab,
                     display_list: frame.display_list,
                     scroll: self.scroller.to_scroll_state(viewport.height),
+                    images: page.images.decoded.clone(),
                 };
                 page.layout_tree = frame.tree;
                 page.viewport = viewport;
@@ -1804,6 +1824,9 @@ impl AppDelegate {
             std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
             let mut renderer = CpuRenderer::new(width, height).map_err(|err| err.to_string())?;
             let _ = renderer.load_system_font();
+            for (resource, image) in &page.images.decoded {
+                renderer.register_image(*resource, image.clone());
+            }
             let pixmap = renderer
                 .render_to_owned_pixmap(&list)
                 .map_err(|err| err.to_string())?;
@@ -2073,7 +2096,7 @@ impl WindowDelegate for AppDelegate {
         // Page first, chrome last: the chrome bars and permission/crash
         // overlays must paint above page content.
         let mut list = browser_paint::DisplayList::new();
-        let (tab, scroll) = match self.current_page() {
+        let (tab, scroll, frame_images) = match self.current_page() {
             Some(page) => {
                 // Clip page content to the area below the chrome and
                 // above the status bar so it cannot paint over either.
@@ -2089,11 +2112,16 @@ impl WindowDelegate for AppDelegate {
                 if clipped {
                     list.push(DisplayCommand::PopClip);
                 }
-                (page.surface.tab, page.surface.scroll)
+                (
+                    page.surface.tab,
+                    page.surface.scroll,
+                    page.images.decoded.clone(),
+                )
             }
             None => (
                 state.active_tab_id().unwrap_or_else(|| TabId::new(0)),
                 self.scroller.to_scroll_state(page_viewport.height),
+                std::collections::BTreeMap::new(),
             ),
         };
         for command in build_chrome_display_list(state, viewport).commands() {
@@ -2103,6 +2131,7 @@ impl WindowDelegate for AppDelegate {
             tab,
             display_list: list,
             scroll,
+            images: frame_images,
         }
     }
 
@@ -2453,6 +2482,8 @@ impl WindowDelegate for AppDelegate {
             }
             UiAction::ReloadCrashedTab => {
                 state.security_mut().tab_crashed = false;
+                state.security_mut().load_error = None;
+                state.security_mut().loading = true;
                 if let Some((tab, url)) = state
                     .active_tab()
                     .and_then(|tab| tab.url.clone().map(|url| (tab.id, url)))
@@ -2598,9 +2629,27 @@ impl WindowDelegate for AppDelegate {
                 Ok(NavEvent::TitleChanged { tab, title }) => {
                     self.titles.insert(tab, title);
                 }
-                Ok(NavEvent::Failed { tab, .. }) => {
+                Ok(NavEvent::Started { tab, .. }) => {
+                    if self.current_tab == Some(tab) {
+                        state.security_mut().loading = true;
+                        state.security_mut().load_error = None;
+                    }
+                }
+                Ok(NavEvent::Finished { tab, .. }) => {
+                    if self.current_tab == Some(tab) {
+                        state.security_mut().loading = false;
+                        state.security_mut().load_error = None;
+                    }
+                }
+                Ok(NavEvent::Failed { tab, message, .. }) => {
                     self.worker_pending.remove(&tab);
-                    state.security_mut().tab_crashed = true;
+                    if self.current_tab == Some(tab) {
+                        state.security_mut().loading = false;
+                        state.security_mut().load_error = Some(message);
+                        state.security_mut().tab_crashed = false;
+                    } else {
+                        state.security_mut().tab_crashed = true;
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -2834,10 +2883,13 @@ impl CpuPresenter {
 #[cfg(feature = "backend-cpu")]
 impl FramePresenter for CpuPresenter {
     fn present(&self, surface: &PageSurfaceData) -> Result<browser_paint::FrameStatus, UiError> {
-        let inner = self
+        let mut inner = self
             .inner
             .lock()
             .map_err(|_| UiError::Present("presenter lock poisoned".to_owned()))?;
+        for (resource, image) in &surface.images {
+            inner.renderer.register_image(*resource, image.clone());
+        }
         let pixmap = inner
             .renderer
             .render_to_owned_pixmap(&surface.display_list)
@@ -2982,6 +3034,11 @@ impl FramePresenter for GpuPresenter {
             .inner
             .lock()
             .map_err(|_| UiError::Present("presenter lock poisoned".to_owned()))?;
+        for (resource, image) in &surface.images {
+            if !inner.renderer.has_image(*resource) {
+                let _registered = inner.renderer.register_image(*resource, image.clone());
+            }
+        }
         inner
             .renderer
             .render(&surface.display_list)

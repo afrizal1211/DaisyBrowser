@@ -48,6 +48,36 @@ fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// Sent when a wire request carries no `User-Agent` of its own: many
+/// sites serve degraded or minimal HTML to requests without one, so
+/// a page-supplied value always wins over this default.
+const DEFAULT_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Daisy/1.1.0 Safari/605.1.15";
+
+/// Generic document-capable `Accept`, added only to inner-loop GET
+/// requests (documents and subresources alike; the generic value is
+/// harmless for both). The CORS loop deliberately leaves `Accept`
+/// untouched so page script keeps control of it.
+const DEFAULT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+fn add_default_user_agent(headers: &mut Vec<(String, String)>) {
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+    {
+        headers.push(("User-Agent".to_owned(), DEFAULT_USER_AGENT.to_owned()));
+    }
+}
+
+fn add_default_accept(headers: &mut Vec<(String, String)>) {
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+    {
+        headers.push(("Accept".to_owned(), DEFAULT_ACCEPT.to_owned()));
+    }
+}
+
 fn redirect_target(response: &FetchResponse) -> Option<Url> {
     let location = response.header("location")?;
     response.final_url.join(location).ok()
@@ -1875,6 +1905,7 @@ impl TabbedNetClient {
             wire.headers.retain(|(name, _)| {
                 !name.eq_ignore_ascii_case("origin") && !name.eq_ignore_ascii_case("cookie")
             });
+            add_default_user_agent(&mut wire.headers);
             wire.headers
                 .push(("Origin".to_owned(), origin_value.clone()));
             if credentials == CredentialsMode::Include {
@@ -2031,6 +2062,10 @@ impl TabbedNetClient {
             let sent_cookie = !cookie_header.is_empty();
             if sent_cookie {
                 wire.headers.push(("Cookie".to_owned(), cookie_header));
+            }
+            add_default_user_agent(&mut wire.headers);
+            if hop_is_get {
+                add_default_accept(&mut wire.headers);
             }
             let snapshot_headers = wire.headers.clone();
 
@@ -2586,6 +2621,168 @@ mod tests {
             .await;
         assert!(matches!(result, Err(NetError::CrossOriginBlocked { .. })));
         assert_eq!(transport.recorded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tab_fetch_adds_default_user_agent_and_accept() {
+        let Some(ok) = raw(200, Vec::new(), b"ok".to_vec(), "https://example.com/") else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![ok]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let Some(url) = parse_url("https://example.com/") else {
+            return;
+        };
+        let result = client
+            .fetch_for_tab(TabId::new(1), &FetchRequest::get(url))
+            .await;
+        assert!(result.is_ok());
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 1);
+        let Some(sent) = recorded.first() else {
+            return;
+        };
+        assert_eq!(
+            sent.header("user-agent"),
+            Some(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Daisy/1.1.0 Safari/605.1.15"
+            )
+        );
+        assert_eq!(
+            sent.header("accept"),
+            Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        );
+    }
+
+    #[tokio::test]
+    async fn tab_fetch_preserves_custom_user_agent_and_accept() {
+        let Some(ok) = raw(200, Vec::new(), b"ok".to_vec(), "https://example.com/") else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![ok]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let Some(url) = parse_url("https://example.com/") else {
+            return;
+        };
+        let request = FetchRequest {
+            url,
+            method: HttpMethod::Get,
+            headers: vec![
+                ("user-agent".to_owned(), "Custom/9".to_owned()),
+                ("accept".to_owned(), "application/json".to_owned()),
+            ],
+            body: None,
+        };
+        let result = client.fetch_for_tab(TabId::new(1), &request).await;
+        assert!(result.is_ok());
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 1);
+        let Some(sent) = recorded.first() else {
+            return;
+        };
+        assert_eq!(sent.header("user-agent"), Some("Custom/9"));
+        assert_eq!(sent.header("accept"), Some("application/json"));
+        assert_eq!(
+            sent.headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            sent.headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("accept"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn cors_fetch_adds_default_user_agent_without_accept() {
+        let Some(ok) = cors_response(
+            200,
+            vec![
+                (
+                    "Access-Control-Allow-Origin".to_owned(),
+                    "http://1.1.1.1".to_owned(),
+                ),
+                ("Vary".to_owned(), "Origin".to_owned()),
+            ],
+            b"ok",
+        ) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![ok]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let (Some(document), Some(target)) = (
+            parse_url("http://1.1.1.1/"),
+            parse_url("http://8.8.8.8/data"),
+        ) else {
+            return;
+        };
+        let Some(document_origin) = Origin::from_url(&document) else {
+            return;
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_cors(
+                TabId::new(1),
+                &FetchRequest::get(target),
+                &document_origin,
+                CredentialsMode::Omit,
+                &token,
+            )
+            .await;
+        assert!(result.is_ok());
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 1);
+        let Some(sent) = recorded.first() else {
+            return;
+        };
+        assert_eq!(
+            sent.header("user-agent"),
+            Some(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Daisy/1.1.0 Safari/605.1.15"
+            )
+        );
+        // The CORS loop leaves Accept to the page; only the inner
+        // loop adds the generic document Accept.
+        assert_eq!(sent.header("accept"), None);
+    }
+
+    #[tokio::test]
+    async fn protocol_relative_redirect_is_followed() {
+        let (Some(redirect), Some(done)) = (
+            raw(
+                302,
+                vec![("Location".to_owned(), "//b.example/two".to_owned())],
+                Vec::new(),
+                "https://a.example/one",
+            ),
+            raw(200, Vec::new(), b"done".to_vec(), "https://b.example/two"),
+        ) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![redirect, done]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let Some(start) = parse_url("https://a.example/one") else {
+            return;
+        };
+        let result = client
+            .fetch_for_tab(TabId::new(1), &FetchRequest::get(start))
+            .await;
+        assert!(result.is_ok());
+        if let Ok(response) = result {
+            assert_eq!(response.body, b"done".to_vec());
+            assert_eq!(response.final_url.to_string(), "https://b.example/two");
+        }
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 2);
+        let Some(second) = recorded.get(1) else {
+            return;
+        };
+        assert_eq!(second.url.to_string(), "https://b.example/two");
     }
 
     #[test]
