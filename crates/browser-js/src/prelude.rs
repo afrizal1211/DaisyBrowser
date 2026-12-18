@@ -83,6 +83,59 @@ const COMPAT_JS: &str = r##"
     }
   };
 
+  globalThis.UIEvent = class UIEvent extends Event {
+    constructor(type, options) {
+      super(type, options);
+      var opts = options || {};
+      this.view = opts.view !== undefined ? opts.view : null;
+      this.detail = opts.detail !== undefined ? opts.detail : 0;
+    }
+  };
+
+  globalThis.MouseEvent = class MouseEvent extends UIEvent {
+    constructor(type, options) {
+      super(type, options);
+      var opts = options || {};
+      this.screenX = opts.screenX || 0;
+      this.screenY = opts.screenY || 0;
+      this.clientX = opts.clientX || 0;
+      this.clientY = opts.clientY || 0;
+      this.button = opts.button || 0;
+      this.buttons = opts.buttons || 0;
+      this.altKey = !!opts.altKey;
+      this.shiftKey = !!opts.shiftKey;
+      this.ctrlKey = !!opts.ctrlKey;
+      this.metaKey = !!opts.metaKey;
+      this.relatedTarget = opts.relatedTarget !== undefined ? opts.relatedTarget : null;
+    }
+    getModifierState() { return false; }
+  };
+
+  globalThis.KeyboardEvent = class KeyboardEvent extends UIEvent {
+    constructor(type, options) {
+      super(type, options);
+      var opts = options || {};
+      this.key = opts.key !== undefined ? String(opts.key) : "";
+      this.code = opts.code !== undefined ? String(opts.code) : "";
+      this.location = opts.location || 0;
+      this.altKey = !!opts.altKey;
+      this.shiftKey = !!opts.shiftKey;
+      this.ctrlKey = !!opts.ctrlKey;
+      this.metaKey = !!opts.metaKey;
+      this.repeat = !!opts.repeat;
+      this.isComposing = !!opts.isComposing;
+    }
+    getModifierState() { return false; }
+  };
+
+  globalThis.FocusEvent = class FocusEvent extends UIEvent {
+    constructor(type, options) {
+      super(type, options);
+      var opts = options || {};
+      this.relatedTarget = opts.relatedTarget !== undefined ? opts.relatedTarget : null;
+    }
+  };
+
   // Inert observers: the callback is stored but never invoked, because
   // there is no host mutation/layout bridge to observe.
   globalThis.MutationObserver = class MutationObserver {

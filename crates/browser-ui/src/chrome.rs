@@ -14,7 +14,15 @@ use crate::{ChromeFocus, DevToolsTab, UiState};
 pub const STATUS_BAR_HEIGHT: f32 = 20.0;
 
 /// Height of the bookmark bar overlay.
-const BOOKMARK_BAR_HEIGHT: f32 = 28.0;
+pub(crate) const BOOKMARK_BAR_HEIGHT: f32 = 28.0;
+/// Height of one bookmark row under the bookmark bar header.
+pub(crate) const BOOKMARK_ROW_HEIGHT: f32 = 24.0;
+/// Maximum bookmark rows rendered in the bar.
+pub(crate) const MAX_BOOKMARK_ROWS: usize = 8;
+/// Offset from the history drawer top to its first row.
+pub(crate) const HISTORY_ROWS_TOP: f32 = 52.0;
+/// Height of one history row.
+pub(crate) const HISTORY_ROW_HEIGHT: f32 = 24.0;
 /// Height of the find bar overlay.
 const FIND_BAR_HEIGHT: f32 = 32.0;
 /// Height of one omnibox suggestion row.
@@ -211,7 +219,9 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     let daily = state.daily();
 
     let bookmark_bar = if daily.bookmarks_open && page_height > 0.0 {
-        Rect::new(0.0, page_top, vw, BOOKMARK_BAR_HEIGHT.min(page_height))
+        let rows = daily.bookmark_rows.len().min(MAX_BOOKMARK_ROWS) as f32;
+        let height = (BOOKMARK_BAR_HEIGHT + rows * BOOKMARK_ROW_HEIGHT).min(page_height);
+        Rect::new(0.0, page_top, vw, height)
     } else {
         Rect::default()
     };
@@ -1263,6 +1273,31 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             text_color,
             12.0,
         );
+        for (index, (title, url)) in state
+            .daily()
+            .bookmark_rows
+            .iter()
+            .take(MAX_BOOKMARK_ROWS)
+            .enumerate()
+        {
+            let row_y = bookmark.y + BOOKMARK_BAR_HEIGHT + index as f32 * BOOKMARK_ROW_HEIGHT;
+            if row_y + BOOKMARK_ROW_HEIGHT > bookmark.bottom() {
+                break;
+            }
+            let label = if title.is_empty() {
+                url.clone()
+            } else {
+                format!("{title} - {url}")
+            };
+            push_text(
+                &mut list,
+                bookmark.x + 12.0,
+                row_y + 17.0,
+                truncate_chars(&label, char_budget(bookmark.width, 40.0)),
+                text_color,
+                12.0,
+            );
+        }
         let close = geometry.bookmark_close;
         if close.width > 0.0 && close.height > 0.0 {
             push_rect(&mut list, close, close.height / 2.0, control_fill);
@@ -1297,6 +1332,25 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             muted,
             11.0,
         );
+        for (index, (title, url)) in state.daily().history_rows.iter().enumerate() {
+            let row_y = drawer.y + HISTORY_ROWS_TOP + index as f32 * HISTORY_ROW_HEIGHT;
+            if row_y + HISTORY_ROW_HEIGHT > drawer.bottom() {
+                break;
+            }
+            let label = if title.is_empty() {
+                url.clone()
+            } else {
+                format!("{title} - {url}")
+            };
+            push_text(
+                &mut list,
+                drawer.x + 12.0,
+                row_y + 17.0,
+                truncate_chars(&label, char_budget(drawer.width, 24.0)),
+                text_color,
+                12.0,
+            );
+        }
         let close = geometry.history_close;
         if close.width > 0.0 && close.height > 0.0 {
             push_rect(&mut list, close, close.height / 2.0, control_fill);

@@ -27,7 +27,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::chrome::{build_chrome_display_list, hit_test_chrome, ChromeHit};
+use crate::chrome::{build_chrome_display_list, chrome_geometry, hit_test_chrome, ChromeHit};
 use crate::input::{
     ctrl_digit_tab_action, cycle_tab, daily_shortcut, devtools_shortcut, find_key_action,
     omnibox_target, shortcut_action, AddressBarEditor, AddressBarKeyOutcome, DailyShortcut,
@@ -706,6 +706,38 @@ impl<P> WindowHandler<P> {
             Some(ChromeHit::TabBarEmpty) => {
                 let tab = self.state.open_tab(None);
                 self.apply_action(UiAction::NewTab { tab, url: None });
+            }
+            Some(ChromeHit::HistoryDrawer) => {
+                let geometry = chrome_geometry(&self.state, viewport);
+                let drawer = geometry.history_drawer;
+                let index = ((y as f32 - drawer.y - crate::chrome::HISTORY_ROWS_TOP)
+                    / crate::chrome::HISTORY_ROW_HEIGHT) as i32;
+                if index >= 0 {
+                    if let Some((_, url)) =
+                        self.state.daily().history_rows.get(index as usize).cloned()
+                    {
+                        self.state.daily_mut().history_open = false;
+                        self.navigate_omnibox(&url);
+                    }
+                }
+            }
+            Some(ChromeHit::BookmarkBar) => {
+                let geometry = chrome_geometry(&self.state, viewport);
+                let bar = geometry.bookmark_bar;
+                let index = ((y as f32 - bar.y - crate::chrome::BOOKMARK_BAR_HEIGHT)
+                    / crate::chrome::BOOKMARK_ROW_HEIGHT) as i32;
+                if index >= 0 {
+                    if let Some((_, url)) = self
+                        .state
+                        .daily()
+                        .bookmark_rows
+                        .get(index as usize)
+                        .cloned()
+                    {
+                        self.state.daily_mut().bookmarks_open = false;
+                        self.navigate_omnibox(&url);
+                    }
+                }
             }
             Some(hit) => {
                 let permission = self.state.security().permission;
