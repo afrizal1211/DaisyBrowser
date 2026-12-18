@@ -3,7 +3,11 @@ name = "browser"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Desktop web browser binary"
+description = "Daisy desktop web browser"
+
+[[bin]]
+name = "daisy"
+path = "src/main.rs"
 
 [features]
 default = ["backend-cpu"]

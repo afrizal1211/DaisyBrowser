@@ -53,7 +53,7 @@ pub struct WindowConfig {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
-            title: "Browser".to_owned(),
+            title: "Daisy".to_owned(),
             width: 1280,
             height: 800,
             transparent: true,
@@ -63,7 +63,7 @@ impl Default for WindowConfig {
 
 /// Stable desktop application id for Wayland (`app_id`) and X11
 /// (`WM_CLASS`).
-pub const DESKTOP_APP_ID: &str = "com.afrizal1211.Browser";
+pub const DESKTOP_APP_ID: &str = "com.afrizal1211.Daisy";
 
 /// Applies the desktop application id to Linux window attributes.
 #[cfg(target_os = "linux")]
@@ -868,7 +868,7 @@ mod tests {
     #[test]
     fn config_defaults_to_transparent_glass() {
         let config = WindowConfig::default();
-        assert_eq!(config.title, "Browser");
+        assert_eq!(config.title, "Daisy");
         assert_eq!(config.width, 1280);
         assert_eq!(config.height, 800);
         assert!(config.transparent);

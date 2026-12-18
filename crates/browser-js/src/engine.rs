@@ -1197,6 +1197,35 @@ mod tests {
     }
 
     #[test]
+    fn window_self_and_stubs_exist() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "window === self && window === globalThis"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
+        assert_eq!(
+            eval_with(&mut engine, &state, "typeof navigator.userAgent").ok(),
+            Some(JsValue::String("string".to_owned()))
+        );
+        assert_eq!(
+            eval_with(&mut engine, &state, "typeof new Image(3, 4).width").ok(),
+            Some(JsValue::String("number".to_owned()))
+        );
+        assert_eq!(
+            eval_with(&mut engine, &state, "performance.timing.responseStart").ok(),
+            Some(JsValue::Number(0.0))
+        );
+    }
+
+    #[test]
     fn arithmetic_and_strings() {
         let Some(mut engine) = make_engine() else {
             return;

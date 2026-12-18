@@ -21,7 +21,7 @@ use browser_paint::DisplayList;
 use browser_ui::{BackendKind, GpuPreference, UiError, UiState};
 
 const USAGE: &str = "\
-Usage: browser [--url URL] [--backend cpu|gpu] [--gpu low|high-perf] [--headless-dump] [--scroll PX] [--viewport WxH]
+Usage: daisy [--url URL] [--backend cpu|gpu] [--gpu low|high-perf] [--headless-dump] [--scroll PX] [--viewport WxH]
 
 Options:
   --url URL          Initial page URL or local file path (headless-dump pipeline)
@@ -52,6 +52,9 @@ pub struct CliOptions {
     pub viewport_width: f32,
     /// Viewport height in pixels (headless dump).
     pub viewport_height: f32,
+    /// `--viewport` was explicitly supplied (window mode otherwise
+    /// starts at the larger desktop default below).
+    pub viewport_explicit: bool,
     /// User asked for `--help`.
     pub help: bool,
 }
@@ -67,6 +70,7 @@ impl Default for CliOptions {
             scroll_y: 0.0,
             viewport_width: 800.0,
             viewport_height: 600.0,
+            viewport_explicit: false,
             help: false,
         }
     }
@@ -149,6 +153,7 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 let (width, height) = parse_viewport(value)?;
                 options.viewport_width = width;
                 options.viewport_height = height;
+                options.viewport_explicit = true;
             }
             other if other.starts_with("--url=") => {
                 let value = &other["--url=".len()..];
@@ -163,6 +168,7 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 let (width, height) = parse_viewport(value)?;
                 options.viewport_width = width;
                 options.viewport_height = height;
+                options.viewport_explicit = true;
             }
             other if other.starts_with("--backend=") => {
                 let value = &other["--backend=".len()..];

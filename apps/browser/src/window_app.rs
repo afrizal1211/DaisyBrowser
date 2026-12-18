@@ -2856,10 +2856,13 @@ impl FramePresenter for CpuPresenter {
             let Some(src) = pixels.get(index * 4..index * 4 + 4) else {
                 continue;
             };
+            // softbuffer expects ABGR in the u32 value on this
+            // platform; RGBA source bytes must swap R and B or every
+            // blue renders red (observed on real pages).
             *dst = ((u32::from(src[3])) << 24)
-                | ((u32::from(src[0])) << 16)
+                | ((u32::from(src[2])) << 16)
                 | ((u32::from(src[1])) << 8)
-                | u32::from(src[2]);
+                | u32::from(src[0]);
         }
         buffer
             .present()
@@ -3158,10 +3161,15 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
         }
     }
 
+    let (window_width, window_height) = if options.viewport_explicit {
+        (options.viewport_width, options.viewport_height)
+    } else {
+        (1280.0, 800.0)
+    };
     let config = WindowConfig {
-        title: "Browser".to_owned(),
-        width: options.viewport_width as u32,
-        height: options.viewport_height as u32,
+        title: "Daisy".to_owned(),
+        width: window_width as u32,
+        height: window_height as u32,
         transparent: true,
     };
     let backend = options.backend;

@@ -937,10 +937,12 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             push_rect(&mut list, rect, 0.0, raised);
         }
         if rect.width >= 16.0 {
-            let display = if !summary.title.is_empty() {
+            let display = if !summary.title.is_empty() && !summary.title.starts_with("http") {
                 summary.title.clone()
             } else if let Some(url) = &summary.url {
-                url.to_string()
+                // No page title yet: show the host, not the full URL.
+                url.host_str()
+                    .map_or_else(|| "New Tab".to_owned(), |host| host.to_owned())
             } else {
                 "New Tab".to_owned()
             };

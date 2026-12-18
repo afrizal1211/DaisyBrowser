@@ -941,6 +941,43 @@ fn install_inner<'js>(
     let globals = ctx.globals();
     globals.set("console", make_console(ctx, &shared, limits)?)?;
     globals.set("document", make_document(ctx, &shared)?)?;
+    // `window`/`self` alias the global object itself (as in browsers);
+    // most page scripts reference them immediately.
+    globals.set("window", globals.clone())?;
+    globals.set("self", globals.clone())?;
+    let navigator = Object::new(ctx.clone())?;
+    navigator.set(
+        "userAgent",
+        "Mozilla/5.0 (X11; Linux x86_64) Daisy/1.1.0 AppleWebKit/605.1.15",
+    )?;
+    navigator.set("platform", "Linux x86_64")?;
+    navigator.set("language", "en-US")?;
+    globals.set("navigator", navigator)?;
+    let performance = Object::new(ctx.clone())?;
+    performance.set("timeOrigin", 0.0)?;
+    let timing = Object::new(ctx.clone())?;
+    timing.set("navigationStart", 0.0)?;
+    timing.set("responseStart", 0.0)?;
+    performance.set("timing", timing)?;
+    let shared_perf = Rc::clone(&shared);
+    performance.set(
+        "now",
+        Function::new(ctx.clone(), move || -> f64 {
+            let mut guard = lock_shared(&shared_perf);
+            guard.host.as_ref().map_or(0.0, |host| {
+                #[allow(clippy::cast_precision_loss)]
+                let value = host.now_ms() as f64;
+                value
+            })
+        })?,
+    )?;
+    globals.set("performance", performance)?;
+    // Inert `Image` constructor: script-created image loads have no
+    // host bridge yet, but construction must not throw. Defined as a
+    // class so `new Image(w, h)` works like in browsers.
+    let _: () = ctx.eval(
+        "globalThis.Image = class Image { constructor(width = 0, height = 0) { this.width = width; this.height = height; this.src = \"\"; } };",
+    )?;
     globals.set(
         "localStorage",
         make_storage(ctx, &shared, StorageKind::Local)?,
