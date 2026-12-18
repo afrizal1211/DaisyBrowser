@@ -8,7 +8,7 @@
 
 use browser_core::{Color, DomTree, NodeId, Rect, ResourceId, Size};
 use browser_css::{
-    ComputedStyle, Display as CssDisplay, LengthValue, Overflow, Position, TextAlign,
+    ComputedStyle, Display as CssDisplay, LengthValue, Overflow, Position, TextAlign, WhiteSpace,
 };
 use browser_paint::{DisplayCommand, DisplayList};
 
@@ -271,6 +271,30 @@ fn is_control_box_tag(tag: &str, input_type: Option<&str>) -> bool {
 /// transparent (a styled background was already emitted earlier), and
 /// a fallback border only when every effective border width is zero
 /// (a styled border was already emitted earlier).
+/// Bakes element `opacity` into the alpha of every paint color
+/// (display commands carry no alpha-multiplier). Children inherit
+/// the adjusted style once, matching group-opacity closely enough
+/// for the common opacity:0/transition cases.
+fn apply_element_opacity(style: &mut ComputedStyle) {
+    let factor = style.opacity;
+    if !factor.is_finite() || factor >= 1.0 {
+        return;
+    }
+    let factor = factor.clamp(0.0, 1.0);
+    fn scale(color: &mut browser_core::Color, factor: f32) {
+        color.a = (f32::from(color.a) * factor).round().clamp(0.0, 255.0) as u8;
+    }
+    scale(&mut style.color, factor);
+    scale(&mut style.background_color, factor);
+    scale(&mut style.border_color, factor);
+    for side in &mut style.border_color_sides {
+        scale(side, factor);
+    }
+    if let Some(shadow) = &mut style.box_shadow {
+        scale(&mut shadow.color, factor);
+    }
+}
+
 fn control_box_commands(
     tag: &str,
     input_type: Option<&str>,
@@ -291,7 +315,10 @@ fn control_box_commands(
         return Vec::new();
     }
     let mut commands = Vec::new();
-    if style.background_color.is_transparent() {
+    // Author-styled boxes (explicit background/border) never get
+    // the opaque fallback fill/border: `background: transparent`
+    // inside a styled container must stay transparent.
+    if style.background_color.is_transparent() && !style.box_declared {
         let color = if tag.eq_ignore_ascii_case("button") {
             Color::from_rgba(240, 240, 240, 255)
         } else {
@@ -307,7 +334,7 @@ fn control_box_commands(
             });
         }
     }
-    if !tag.eq_ignore_ascii_case("button") {
+    if !tag.eq_ignore_ascii_case("button") && !style.box_declared {
         let (border_widths, _) = effective_border(style, font_px, viewport);
         if border_widths.iter().all(|width| *width <= 0.0) {
             let gray = Color::from_rgba(160, 160, 160, 255);
@@ -425,9 +452,12 @@ fn emit(
             let Some(layout_box) = tree.get(node) else {
                 return;
             };
-            let Some(style) = input.styles.get(&node) else {
+            let Some(style_ref) = input.styles.get(&node) else {
                 return;
             };
+            let mut owned_style = *style_ref;
+            apply_element_opacity(&mut owned_style);
+            let style = &owned_style;
             let font_px = resolve_font_px(style, parent_font_px, input.viewport);
             let doc_rect = layout_box.rect;
             let rect = shifted(layout_box.rect, input.scroll_y);
@@ -562,7 +592,15 @@ fn emit(
                                 }
                                 continue;
                             }
-                            let shaped = shaper.shape(raw, font_px, content.width);
+                            let shape_width = if matches!(
+                                style.white_space,
+                                WhiteSpace::Nowrap | WhiteSpace::Pre
+                            ) {
+                                f32::INFINITY
+                            } else {
+                                content.width
+                            };
+                            let shaped = shaper.shape(raw, font_px, shape_width);
                             for line in &shaped {
                                 let y = content.y
                                     + line_index as f32 * font_px * LINE_HEIGHT_FACTOR
@@ -663,7 +701,12 @@ fn emit(
             if collapsed.is_empty() || style.color.a == 0 {
                 return;
             }
-            let lines = shaper.shape(&collapsed, font_px, content.width);
+            let shape_width = if matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+                f32::INFINITY
+            } else {
+                content.width
+            };
+            let lines = shaper.shape(&collapsed, font_px, shape_width);
             for (index, line) in lines.iter().enumerate() {
                 let line_top =
                     layout_box.content_rect.y + index as f32 * font_px * LINE_HEIGHT_FACTOR;
