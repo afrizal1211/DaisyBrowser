@@ -433,6 +433,66 @@ fn apply_ua_layout_defaults(
                 taffy_style.min_size.height = TaffyLengthPercentageAuto::length(line_height);
             }
         }
+        "img" | "svg" => {
+            let parse_attr_dim = |name: &str| -> Option<f32> {
+                dom.element_attribute(node, name)
+                    .and_then(|value| {
+                        value
+                            .trim()
+                            .trim_end_matches("px")
+                            .trim()
+                            .parse::<f32>()
+                            .ok()
+                    })
+                    .filter(|value| value.is_finite() && *value > 0.0)
+            };
+            let width_attr = parse_attr_dim("width");
+            let height_attr = parse_attr_dim("height");
+            if matches!(style.width, LengthValue::Auto) {
+                if let Some(width) = width_attr {
+                    taffy_style.size.width = TaffyDimension::length(clean_length(width, true));
+                }
+            }
+            if matches!(style.height, LengthValue::Auto) {
+                if let Some(height) = height_attr {
+                    taffy_style.size.height = TaffyDimension::length(clean_length(height, true));
+                }
+            }
+            if tag.eq_ignore_ascii_case("svg") {
+                let view_box = dom
+                    .element_attribute(node, "viewBox")
+                    .or_else(|| dom.element_attribute(node, "viewbox"));
+                if let Some(view_box) = view_box {
+                    let parts: Vec<f32> = view_box
+                        .split([' ', ',', '\t'])
+                        .filter_map(|part| part.parse().ok())
+                        .collect();
+                    if parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0 {
+                        let ratio_h = parts[3] / parts[2];
+                        let have_w =
+                            !matches!(style.width, LengthValue::Auto) || width_attr.is_some();
+                        let have_h =
+                            !matches!(style.height, LengthValue::Auto) || height_attr.is_some();
+                        if have_w && !have_h {
+                            if let Some(width) = width_attr {
+                                taffy_style.size.height =
+                                    TaffyDimension::length(clean_length(width * ratio_h, true));
+                            }
+                        } else if have_h && !have_w {
+                            if let Some(height) = height_attr {
+                                taffy_style.size.width =
+                                    TaffyDimension::length(clean_length(height / ratio_h, true));
+                            }
+                        } else if !have_w && !have_h {
+                            taffy_style.size.width =
+                                TaffyDimension::length(clean_length(parts[2].min(1024.0), true));
+                            taffy_style.size.height =
+                                TaffyDimension::length(clean_length(parts[3].min(1024.0), true));
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
