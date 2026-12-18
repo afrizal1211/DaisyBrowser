@@ -533,6 +533,7 @@ pub fn daily_shortcut(ctrl: bool, alt: bool, shift: bool, key: &str) -> Option<D
         (false, _, "-") => Some(DailyShortcut::Action(UiAction::ZoomOut)),
         (false, _, "0") => Some(DailyShortcut::Action(UiAction::ZoomReset)),
         (false, false, "f") => Some(DailyShortcut::OpenFind),
+        (false, false, "d") => Some(DailyShortcut::Action(UiAction::BookmarkActivePage)),
         (false, false, "h") => Some(DailyShortcut::Action(UiAction::ToggleHistory)),
         (false, true, "b") => Some(DailyShortcut::Action(UiAction::ToggleBookmarks)),
         (true, false, "r") => Some(DailyShortcut::Action(UiAction::ToggleReader)),

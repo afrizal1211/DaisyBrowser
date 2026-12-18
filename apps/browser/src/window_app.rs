@@ -1439,6 +1439,7 @@ impl NavTransport for ChannelNavTransport {
             | UiAction::ZoomReset
             | UiAction::ToggleHistory
             | UiAction::ToggleBookmarks
+            | UiAction::BookmarkActivePage
             | UiAction::ToggleReader
             | UiAction::FindNext
             | UiAction::FindPrevious
@@ -2429,6 +2430,62 @@ impl AppDelegate {
         }
     }
 
+    fn refresh_bookmark_rows(&self, state: &mut UiState) {
+        let rows = self
+            .bookmarks
+            .iter()
+            .map(|bookmark| {
+                let label = if bookmark.title.is_empty() {
+                    bookmark.url.to_string()
+                } else {
+                    bookmark.title.clone()
+                };
+                (label, bookmark.url.to_string())
+            })
+            .collect();
+        state.daily_mut().bookmark_rows = rows;
+    }
+
+    /// Recomputes omnibox suggestions from history + bookmarks for
+    /// the text currently being edited (empty when not editing).
+    fn refresh_omnibox_suggestions(&self, state: &mut UiState) {
+        let query = if state.focus() == browser_ui::ChromeFocus::AddressBar {
+            state.address_bar_text().trim().to_owned()
+        } else {
+            String::new()
+        };
+        let mut out: Vec<String> = Vec::new();
+        if !query.is_empty() {
+            let needle = query.to_ascii_lowercase();
+            let push_match = |haystacks: &mut Vec<String>, url: String, title: &str| {
+                if haystacks.len() < 6
+                    && !haystacks.contains(&url)
+                    && (url.to_ascii_lowercase().contains(&needle)
+                        || title.to_ascii_lowercase().contains(&needle))
+                {
+                    haystacks.push(url);
+                }
+            };
+            for entry in self.history.iter().rev().take(1000) {
+                push_match(&mut out, entry.url.to_string(), &entry.title);
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+            if out.len() < 6 {
+                for bookmark in &self.bookmarks {
+                    push_match(&mut out, bookmark.url.to_string(), &bookmark.title);
+                    if out.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+        if state.daily().omnibox_suggestions != out {
+            state.daily_mut().omnibox_suggestions = out;
+        }
+    }
+
     fn save_prefs(&self, state: &UiState) {
         if let Some(store) = &self.storage {
             let theme = state.theme();
@@ -2936,10 +2993,59 @@ impl WindowDelegate for AppDelegate {
             UiAction::ToggleHistory => {
                 let open = state.daily().history_open;
                 state.daily_mut().history_open = !open;
+                if !open {
+                    let rows = self
+                        .history
+                        .iter()
+                        .rev()
+                        .take(50)
+                        .map(|entry| {
+                            let label = if entry.title.is_empty() {
+                                entry.url.to_string()
+                            } else {
+                                entry.title.clone()
+                            };
+                            (label, entry.url.to_string())
+                        })
+                        .collect();
+                    state.daily_mut().history_rows = rows;
+                }
             }
             UiAction::ToggleBookmarks => {
                 let open = state.daily().bookmarks_open;
                 state.daily_mut().bookmarks_open = !open;
+                if !open {
+                    self.refresh_bookmark_rows(state);
+                }
+            }
+            UiAction::BookmarkActivePage => {
+                let active = state
+                    .active_tab()
+                    .and_then(|tab| tab.url.clone().map(|url| (tab.id, url, tab.title.clone())));
+                if let Some((tab, url, title)) = active {
+                    let private = self.js_client.tab_mode(tab) == TabMode::Private;
+                    if !private {
+                        if let Some(position) = self.bookmarks.iter().position(|b| b.url == url) {
+                            self.bookmarks.remove(position);
+                        } else {
+                            let next_id =
+                                self.bookmarks.iter().map(|b| b.id.get()).max().unwrap_or(0) + 1;
+                            self.bookmarks.push(browser_core::Bookmark {
+                                id: browser_core::ResourceId::new(next_id),
+                                title: if title.is_empty() {
+                                    url.to_string()
+                                } else {
+                                    title
+                                },
+                                url,
+                                created_at_unix_ms: browser_net::now_unix_ms(),
+                                tags: Vec::new(),
+                            });
+                        }
+                        self.refresh_bookmark_rows(state);
+                        self.save_prefs(state);
+                    }
+                }
             }
             UiAction::ToggleReader => {
                 let reader = state.daily().reader_mode;
@@ -2992,6 +3098,7 @@ impl WindowDelegate for AppDelegate {
     }
 
     fn tick(&mut self, state: &mut UiState) {
+        self.refresh_omnibox_suggestions(state);
         self.scroller.tick(&self.clock);
         if self.pending_handoff.is_some() && state.security().permission.is_none() {
             state.security_mut().permission = Some(PermissionKind::ExternalScheme);

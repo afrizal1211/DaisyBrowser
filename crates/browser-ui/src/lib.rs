@@ -319,6 +319,10 @@ pub struct DailyState {
     pub history_open: bool,
     /// Bookmark bar/overlay is open.
     pub bookmarks_open: bool,
+    /// History rows (`(title-or-url, url)`), newest first.
+    pub history_rows: Vec<(String, String)>,
+    /// Bookmark rows (`(title-or-url, url)`), in stored order.
+    pub bookmark_rows: Vec<(String, String)>,
     /// Reader mode is active.
     pub reader_mode: bool,
     /// Short download status line.
@@ -352,6 +356,8 @@ impl Default for DailyState {
             find: FindState::default(),
             history_open: false,
             bookmarks_open: false,
+            history_rows: Vec::new(),
+            bookmark_rows: Vec::new(),
             reader_mode: false,
             download_status: None,
             omnibox_suggestions: Vec::new(),
@@ -500,6 +506,8 @@ pub enum UiAction {
     ToggleHistory,
     /// Toggle the bookmark bar/overlay.
     ToggleBookmarks,
+    /// Bookmark the active page (toggle: adds or removes).
+    BookmarkActivePage,
     /// Toggle reader mode.
     ToggleReader,
     /// Advance to the next find match.
