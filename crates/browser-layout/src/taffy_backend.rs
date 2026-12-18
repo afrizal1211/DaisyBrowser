@@ -718,6 +718,7 @@ impl TaffyLayoutEngine {
                 }
                 let font_px = resolve_font_px(style, parent_font_px, viewport);
                 let mut child_ids: Vec<taffy::NodeId> = Vec::new();
+                let mut dom_child_ids: Vec<NodeId> = Vec::new();
                 for child in dom.child_ids(node) {
                     if let Some(child_taffy) = self.build_node(
                         dom,
@@ -730,6 +731,7 @@ impl TaffyLayoutEngine {
                         viewport,
                     )? {
                         child_ids.push(child_taffy);
+                        dom_child_ids.push(child);
                     }
                 }
                 let mut taffy_style = build_taffy_style(style, font_px, viewport);
@@ -737,21 +739,23 @@ impl TaffyLayoutEngine {
                 if inline_row_parent(dom, node, style, styles) {
                     taffy_style.display = TaffyDisplay::Flex;
                     taffy_style.flex_direction = TaffyFlexDirection::Row;
-                    // NoWrap: inline items must not break onto a
-                    // new line between elements (text leaves wrap
-                    // internally instead, like real inline layout).
-                    taffy_style.flex_wrap = TaffyFlexWrap::NoWrap;
+                    taffy_style.flex_wrap = TaffyFlexWrap::Wrap;
                     if matches!(style.text_align, browser_css::TextAlign::Center) {
                         taffy_style.justify_content = TaffyJustifyContent::CENTER;
                     }
-                    // Items keep their max-content width: shrinking
-                    // an inline item would wrap its text mid-line
-                    // (e.g. the last language link) instead of
-                    // overflowing like real inline layout.
-                    for child_id in &child_ids {
+                    // Element items keep max-content width (a
+                    // shrinking anchor would wrap its label
+                    // mid-line); text items may shrink and wrap
+                    // internally like inline fragments do.
+                    for (dom_child, child_id) in dom_child_ids.iter().zip(child_ids.iter()) {
                         if let Ok(existing) = tree.style(*child_id) {
                             let mut child_style = existing.clone();
-                            child_style.flex_shrink = 0.0;
+                            child_style.flex_shrink =
+                                if matches!(dom.node_kind(*dom_child), Some(NodeKind::Text)) {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
                             let _ = tree.set_style(*child_id, child_style);
                         }
                     }
