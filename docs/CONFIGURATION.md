@@ -439,7 +439,7 @@ scrolling, and form input are handled by the page surface.
 | Bookmarks/history/session missing after restart | Different environment or config root between runs. | Launch with the same `HOME`/`XDG_CONFIG_HOME`. |
 | Session not restored | `restore_session` is false, the tabs were private, or `--url` was passed. | Enable the preference and start without `--url`. |
 | Icon or desktop entry missing | Data files were not installed under an XDG path. | Install both files under `$XDG_DATA_HOME` and refresh the KDE cache with `kbuildsycoca6`. |
-| Taskbar groups the window under a generic name | No explicit Wayland `app_id`/X11 `WM_CLASS` is set by the application; `StartupWMClass` in the desktop entry may not match. | Check the window class reported by the compositor; a source-level app id change may be needed. |
+| Taskbar groups the window under a generic name | Desktop entry not installed or stale. | Install `com.afrizal1211.Browser.desktop`; it sets `StartupWMClass=com.afrizal1211.Browser`, matching the app's Wayland `app_id` and X11 `WM_CLASS`. |
 | Saved file not where expected | `download_dir` is empty and no XDG download directory is configured. | Set `download_dir`, or `$XDG_DOWNLOAD_DIR`, or ensure `$HOME/Downloads` exists. |
 | `headless-dump supports local files only` | Passed an `http://` or `https://` URL with `--headless-dump`. | Download the file first or open the URL in window mode. |
 | `invalid --viewport value` | Not in `WxH` form, or a dimension is zero/negative/non-finite. | Use a value such as `1024x768`. |

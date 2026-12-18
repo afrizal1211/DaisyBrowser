@@ -19,10 +19,12 @@ Branch aktif (Fase 10): `phase-10/desktop-ux-daily` (stacked di atas `phase-9/is
 
 - Kontrak: `UiPreferences`/`StoredPreferences` diperluas (GPU pref, font, search template, download dir, blocker, keybindings) + sanitasi; API download dan `DailyState`/`FindState` di `browser-ui`; aksi zoom/find/history/bookmark/reader/screenshot.
 - `browser-net`: streaming download manager selesai, 12 test download lulus; `set_streaming_transport` sudah dipasang di app.
-- `browser-ui`: sub-agent daily-driver UI masih berjalan.
-- Packaging: `.desktop`, ikon SVG glass, `docs/CONFIGURATION.md` selesai.
-- `apps/browser`: prefs, session restore (tab normal saja), find-in-page, screenshot PNG CPU, zoom/reader/history/bookmark actions, XDG/Windows path.
-- Belum ada gate workspace final, PR, merge, atau tag `v0.5.0`.
+- `browser-ui`: daily-driver UI selesai (omnibox URL/search, autocomplete, TLS popover, find bar, bookmark/history overlay, reader toggle, zoom, Ctrl+1..9, middle-click tab, drag fallback, screenshot dispatch, Wayland app-id/WM_CLASS).
+- Packaging: `.desktop`, ikon SVG glass, `docs/CONFIGURATION.md` selesai; `StartupWMClass` diselaraskan ke `com.afrizal1211.Browser`.
+- `apps/browser`: prefs, session restore (tab normal saja), find-in-page, screenshot PNG CPU, zoom/reader/history/bookmark actions, XDG/Windows path, streaming transport terpasang.
+- Gate lokal: fmt 0, clippy workspace + window 0, test workspace hijau, window 10 test.
+- Draft PR #5: https://github.com/afrizal1211/browser/pull/5 (HEAD `a406975`; CI 50248689919 pending). Audit keamanan read-only sedang berjalan.
+- Belum ada merge atau tag `v0.5.0`.
 
 ## Gate & hasil terakhir
 

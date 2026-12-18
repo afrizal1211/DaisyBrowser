@@ -10,4 +10,4 @@ Terminal=false
 Categories=Network;WebBrowser;
 Keywords=internet;web;browser;
 StartupNotify=true
-StartupWMClass=browser
+StartupWMClass=com.afrizal1211.Browser
