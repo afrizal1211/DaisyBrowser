@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use browser_core::{Size, TabId, Url};
+use browser_core::{PermissionKind, Size, TabId, Url};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -137,6 +137,35 @@ fn logical_key_to_str(key: &Key) -> String {
         Key::Named(NamedKey::Tab) => "Tab".to_owned(),
         Key::Named(NamedKey::F5) => "F5".to_owned(),
         _ => String::new(),
+    }
+}
+
+/// Maps a chrome hit to the action it emits, when the hit is a control.
+///
+/// Address-bar and page hits are handled by the caller because they
+/// change focus or forward coordinates instead of dispatching.
+fn chrome_control_action(hit: ChromeHit, permission: Option<PermissionKind>) -> Option<UiAction> {
+    match hit {
+        ChromeHit::Back => Some(UiAction::GoBack),
+        ChromeHit::Forward => Some(UiAction::GoForward),
+        ChromeHit::Reload => Some(UiAction::Reload),
+        ChromeHit::Tab(tab) => Some(UiAction::ActivateTab { tab }),
+        ChromeHit::BlockerToggle => Some(UiAction::ToggleBlocker),
+        ChromeHit::PrivateBadge => Some(UiAction::TogglePrivate),
+        ChromeHit::PermissionAllow => {
+            permission.map(|kind| UiAction::PermissionDecision { kind, allow: true })
+        }
+        ChromeHit::PermissionDeny => {
+            permission.map(|kind| UiAction::PermissionDecision { kind, allow: false })
+        }
+        ChromeHit::CrashReload => Some(UiAction::ReloadCrashedTab),
+        ChromeHit::TabBarEmpty
+        | ChromeHit::AddressBar
+        | ChromeHit::SecurityStatus
+        | ChromeHit::PermissionPanel
+        | ChromeHit::StatusBar
+        | ChromeHit::ToolbarEmpty
+        | ChromeHit::Page => None,
     }
 }
 
@@ -348,14 +377,16 @@ impl<P> WindowHandler<P> {
                 let text = self.state.address_bar_text().to_owned();
                 self.editor.set_text(&text);
             }
-            Some(ChromeHit::Back) => self.apply_action(UiAction::GoBack),
-            Some(ChromeHit::Forward) => self.apply_action(UiAction::GoForward),
-            Some(ChromeHit::Reload) => self.apply_action(UiAction::Reload),
-            Some(ChromeHit::Tab(tab)) => self.apply_action(UiAction::ActivateTab { tab }),
             Some(ChromeHit::Page) => {
                 self.delegate.content_click(&self.state, x as f32, y as f32);
             }
-            _ => {}
+            Some(hit) => {
+                let permission = self.state.security().permission;
+                if let Some(action) = chrome_control_action(hit, permission) {
+                    self.apply_action(action);
+                }
+            }
+            None => {}
         }
         self.request_redraw();
     }
@@ -500,6 +531,42 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chrome::chrome_geometry;
+    use crate::mock::MockNavTransport;
+
+    fn test_handler(
+        state: UiState,
+        width: u32,
+        height: u32,
+    ) -> (WindowHandler<()>, Arc<MockNavTransport>) {
+        let transport = Arc::new(MockNavTransport::new());
+        let nav_transport: Arc<dyn NavTransport> = transport.clone();
+        let handler = WindowHandler {
+            config: WindowConfig {
+                width,
+                height,
+                ..WindowConfig::default()
+            },
+            error: None,
+            state,
+            transport: nav_transport,
+            delegate: Box::new(BasicDelegate),
+            make_presenter: None::<()>,
+            presenter: None,
+            window: None,
+            editor: AddressBarEditor::new(),
+            modifiers: ModifiersState::default(),
+            last_cursor: None,
+        };
+        (handler, transport)
+    }
+
+    fn click_center(handler: &mut WindowHandler<()>, rect: browser_core::Rect) {
+        let x = rect.x + rect.width / 2.0;
+        let y = rect.y + rect.height / 2.0;
+        handler.last_cursor = Some((x as f64, y as f64));
+        handler.handle_left_click();
+    }
 
     #[test]
     fn config_defaults_to_transparent_glass() {
@@ -553,6 +620,78 @@ mod tests {
         assert_eq!(
             logical_key_to_str(&Key::Named(NamedKey::Escape)),
             String::new()
+        );
+    }
+
+    #[test]
+    fn chrome_control_hits_map_to_phase9_actions() {
+        let tab = TabId::new(5);
+        assert_eq!(
+            chrome_control_action(ChromeHit::BlockerToggle, None),
+            Some(UiAction::ToggleBlocker)
+        );
+        assert_eq!(
+            chrome_control_action(ChromeHit::PrivateBadge, None),
+            Some(UiAction::TogglePrivate)
+        );
+        assert_eq!(
+            chrome_control_action(ChromeHit::CrashReload, None),
+            Some(UiAction::ReloadCrashedTab)
+        );
+        assert_eq!(
+            chrome_control_action(ChromeHit::Tab(tab), None),
+            Some(UiAction::ActivateTab { tab })
+        );
+
+        let kind = PermissionKind::ClipboardRead;
+        assert_eq!(
+            chrome_control_action(ChromeHit::PermissionAllow, Some(kind)),
+            Some(UiAction::PermissionDecision { kind, allow: true })
+        );
+        assert_eq!(
+            chrome_control_action(ChromeHit::PermissionDeny, Some(kind)),
+            Some(UiAction::PermissionDecision { kind, allow: false })
+        );
+        assert_eq!(
+            chrome_control_action(ChromeHit::PermissionAllow, None),
+            None
+        );
+        assert_eq!(
+            chrome_control_action(ChromeHit::PermissionPanel, Some(kind)),
+            None
+        );
+        assert_eq!(chrome_control_action(ChromeHit::SecurityStatus, None), None);
+    }
+
+    #[test]
+    fn clicks_route_phase9_controls_to_actions() {
+        let mut state = UiState::new();
+        state.open_tab(None);
+        let viewport = Size::new(800.0, 600.0);
+        let (mut handler, transport) = test_handler(state, 800, 600);
+
+        let geometry = chrome_geometry(&handler.state, viewport);
+        click_center(&mut handler, geometry.blocker_toggle);
+
+        handler.state.security_mut().permission = Some(PermissionKind::Download);
+        let geometry = chrome_geometry(&handler.state, viewport);
+        click_center(&mut handler, geometry.permission_allow);
+
+        handler.state.security_mut().permission = None;
+        handler.state.security_mut().tab_crashed = true;
+        let geometry = chrome_geometry(&handler.state, viewport);
+        click_center(&mut handler, geometry.crash_reload);
+
+        assert_eq!(
+            transport.actions(),
+            vec![
+                UiAction::ToggleBlocker,
+                UiAction::PermissionDecision {
+                    kind: PermissionKind::Download,
+                    allow: true,
+                },
+                UiAction::ReloadCrashedTab,
+            ]
         );
     }
 }

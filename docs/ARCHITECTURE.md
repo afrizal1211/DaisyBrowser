@@ -425,6 +425,58 @@ are the explicit methods on `JsHost`.
   phase, so `<svg>` content does not paint yet. Adding one later must
   keep strict XML/entity-expansion and output-size caps.
 
+## Tab isolation, same-origin policy, web storage, and private mode (Fase 9)
+
+- Contracts (`browser-core`): `Origin` (scheme, normalized host, effective
+  port) is the isolation key for cookies, CORS, CSP, and web storage;
+  opaque URLs yield no origin. `TabMode` (`Normal`/`Private`),
+  `CspPolicy` (subset directives), and `PermissionKind` (clipboard read,
+  external scheme, download) are the shared vocabulary.
+- Fault containment: the worker loop wraps each command in
+  `catch_unwind`, and script event/timer dispatch on the UI thread is
+  wrapped the same way, so one tab's panic becomes a contained failure
+  ("Tab crashed — Reload" in the UI) instead of killing the window.
+- Network (`browser-net`): page-initiated fetch enforces CORS
+  (simple-request rules, preflight, wildcard rejected with credentials,
+  `Access-Control-Allow-Credentials` required for credentialed reads,
+  `Vary: Origin` for explicit origins). CSP responses are captured per
+  tab; `connect-src` gates script fetch and `script-src` gates inline
+  and external scripts in the app (other directives parse and check via
+  the `CspChecker` API but are not yet enforced at load points).
+  HSTS policies are kept in memory (1000-entry cap, IP literals ignored)
+  and upgrade later http fetches. The tracker blocker is a compiled-in
+  domain trie (suffix match on label boundaries, top-level navigation
+  exempt, global and per-tab toggles) applied to page-initiated
+  subresources before DNS resolution.
+- Private tabs: cookie jars are cleared whenever a tab's mode changes
+  (cookies never cross the normal/private boundary), private caches are
+  per-tab RAM-only byte LRU caches, and web storage uses an in-memory
+  backend. Closing a tab (or switching its mode) drops jars, caches,
+  CSP state, blocker overrides, and session storage.
+- Web storage (`browser-storage`): `localStorage` is one versioned JSON
+  document per origin behind the `StorageBackend` abstraction, stored
+  under a sanitized label plus SHA-256 key (never a raw origin path)
+  and written atomically (temp file + rename). Quotas: 5 MiB per
+  origin, 64 MiB global. `sessionStorage` is RAM-only per tab with its
+  own quota; the app host namespaces keys by origin and rejects any
+  call whose origin is not the active document's origin. Site-data
+  clearing (`clear_origin`/`clear_all`, participant registry) covers
+  cookies/cache/storage uniformly.
+- Permissions: the UI renders glass permission prompts and security
+  indicators (private badge, blocker state, TLS status), but no
+  operation requests `PermissionKind` decisions yet, so prompts are
+  presentational in this phase.
+
+## Process-sandbox stretch (Fase 9)
+
+Thread-level isolation plus per-origin state is the current fault boundary.
+A stronger Linux-only option is a helper process restricted with
+`landlock` (filesystem/network path rules), `seccomp-bpf` (syscall allowlist),
+and namespaces. That would improve crash and compromise containment, but it
+adds IPC, Windows fallback, startup cost, and a large test matrix. It is not
+part of Fase 9; the phase keeps `catch_unwind`/worker-thread containment and
+documents process isolation as a separate stretch.
+
 ## Security notes
 
 - `browser-net::validate_http_url` accepts only `http` and `https` URLs with

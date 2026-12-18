@@ -333,6 +333,7 @@ pub fn shortcut_action(shortcut: UiShortcut, active_tab: Option<TabId>) -> Optio
         UiShortcut::Reload => Some(UiAction::Reload),
         UiShortcut::GoBack => Some(UiAction::GoBack),
         UiShortcut::GoForward => Some(UiAction::GoForward),
+        UiShortcut::TogglePrivate => Some(UiAction::TogglePrivate),
         UiShortcut::FocusAddressBar | UiShortcut::NextTab | UiShortcut::PreviousTab => None,
     }
 }

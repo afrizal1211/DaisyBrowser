@@ -18,12 +18,20 @@ use std::time::Duration;
 use browser_core::{DecodedImage, FetchRequest, FetchResponse, ResourceLimits, Url};
 use thiserror::Error;
 
+/// Tracker host blocker (Fase 9).
+pub mod blocker;
 /// Byte-bounded LRU response cache (Fase 1).
 pub mod cache;
 /// Manual redirect loop and per-tab client (Fase 1).
 pub mod client;
 /// Per-tab cookie isolation (Fase 1).
 pub mod cookie_jar;
+/// CORS preflight/response checks for page-initiated fetch (Fase 9).
+pub mod cors;
+/// Content-Security-Policy parser and checker (Fase 9).
+pub mod csp;
+/// In-memory HSTS upgrade store (Fase 9).
+pub mod hsts;
 /// `image`-crate decoder with pre-allocation dimension guards (Fase 1).
 pub mod image_decoder;
 /// Production `reqwest` (rustls) transport (Fase 1).
@@ -276,19 +284,22 @@ impl CookieJar {
         // approximation without a public-suffix list).
         if let Some(domain) = domain_attr {
             if !domain.is_empty() {
+                let domain = domain.trim_end_matches('.');
                 let suffix_match =
                     request_host == domain || request_host.ends_with(&format!(".{domain}"));
                 let label_count = domain.split('.').filter(|part| !part.is_empty()).count();
                 // IP hosts accept only an exact Domain match (no partial
                 // suffixes like Domain=0.1 for 127.0.0.1).
                 let host_is_ip = request_host.parse::<std::net::IpAddr>().is_ok();
+                let public_suffix = !host_is_ip && psl::suffix_str(domain) == Some(domain);
                 if !suffix_match
                     || (label_count < 2 && request_host != domain)
                     || (host_is_ip && domain != request_host)
+                    || public_suffix
                 {
                     return;
                 }
-                cookie.domain = domain;
+                cookie.domain = domain.to_owned();
                 cookie.host_only = false;
             }
         }
@@ -385,7 +396,7 @@ impl CookieJar {
 /// lowercases and strips the brackets around IPv6 literals
 /// (`host_str` returns `"[::1]"`, cookie domains use `"::1"`).
 fn normalize_host(raw: &str) -> String {
-    let lowered = raw.to_ascii_lowercase();
+    let lowered = raw.trim_end_matches('.').to_ascii_lowercase();
     match lowered
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
@@ -883,6 +894,19 @@ mod tests {
         // Public-suffix style Domain is rejected.
         jar.set_from_header("a=1; Domain=com; Path=/", &origin);
         assert_eq!(jar.header_for(&page), "");
+        if let (Some(multi), Some(sub_multi)) = (
+            parse_url("https://shop.foo.co.uk/"),
+            parse_url("https://user.github.io/"),
+        ) {
+            let mut suffix_jar = CookieJar::new();
+            suffix_jar.set_from_header("a=1; Domain=co.uk; Path=/", &multi);
+            assert_eq!(suffix_jar.header_for(&multi), "");
+            suffix_jar.set_from_header("b=1; Domain=foo.co.uk; Path=/", &multi);
+            assert!(suffix_jar.header_for(&multi).contains("b=1"));
+            let mut github_jar = CookieJar::new();
+            github_jar.set_from_header("c=1; Domain=github.io; Path=/", &sub_multi);
+            assert_eq!(github_jar.header_for(&sub_multi), "");
+        }
         // Unrelated Domain is rejected.
         jar.set_from_header("b=1; Domain=other.com; Path=/", &origin);
         assert_eq!(jar.header_for(&page), "");
@@ -930,13 +954,13 @@ mod tests {
             assert!(!fresh.header_for(&origin).contains("b=1"));
             assert_eq!(fresh.header_for(&origin), "");
         }
-        // Trailing-dot host: fail closed when the URL crate keeps the
-        // dot (host_str ends with '.'); skip when it normalizes away.
+        // Trailing-dot host normalizes to the same host (Fase 9 audit):
+        // cookies and origins treat `example.com.` as `example.com`.
         if let Some(origin) = parse_url("https://example.com./login") {
             if origin.host_str() == Some("example.com.") {
                 let mut jar = CookieJar::new();
                 jar.set_from_header("t=1; Domain=example.com; Path=/", &origin);
-                assert!(!jar.header_for(&origin).contains("t=1"));
+                assert!(jar.header_for(&origin).contains("t=1"));
             }
         }
     }

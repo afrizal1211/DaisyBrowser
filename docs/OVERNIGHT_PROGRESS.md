@@ -1,7 +1,7 @@
 # Overnight Progress — checkpoint persisten
 
-Terakhir diperbarui: 2026-12-18 08:13 WIB (sesi lanjutan)
-Branch aktif: `phase-8/web-compat-forms-gpu` (stacked di atas `phase-7/rquickjs-sandbox` @ `cae416d`; PR #2 masih Draft, belum merge ke `main` `43ed261`)
+Terakhir diperbarui: 2026-12-18 08:48 WIB (sesi lanjutan)
+Branch aktif (Fase 9): `phase-9/isolation-privacy-security` (stacked di atas `phase-8/web-compat-forms-gpu`; PR #2 dan #3 masih Draft, belum merge ke `main` `43ed261`)
 
 ## Status Queue
 
@@ -13,6 +13,7 @@ Branch aktif: `phase-8/web-compat-forms-gpu` (stacked di atas `phase-7/rquickjs-
 | Q4 Fase 7 rquickjs sandbox | **DONE (gate lulus)** | Branch `phase-7/rquickjs-sandbox` dari `main` @ `43ed261`. Kontrak: `JsHost: Send`, host dimiliki per panggilan (`Box<dyn JsHost>`), `is_sandboxed` wajib eksplisit. `browser-js`: 15 test lulus (infinite loop, memory bomb, no process, DOM text/mutation, createElement, console, timer/interval, fetch via host, cross-origin reject, cancel/reset). `apps/browser` wiring `--features window`: clippy + 9 test lulus. Draft PR: https://github.com/afrizal1211/browser/pull/2 (branch `phase-7/rquickjs-sandbox`, HEAD `454fa1d`). Audit ronde 1: **NO-GO** (1 Blocker redirect cross-origin + 3 Major resource/queue); diperbaiki di `454fa1d`. Ronde 2: keempat temuan fixed, tetapi satu Major baru (textContent tanpa batas) → diperbaiki di `a581e77` (cap per node + budget dokumen, reuse/hapus text node, budget atribut). Ronde 3: Major tersisa karena `Document::set_text` menahan text node detached di arena → diperbaiki di `f6990ad` (reuse text child apa pun, hapus text node detached, test regresi). Verifikasi final: **GO (0 Blocker, 0 Major)**; sisa Minor tidak memblokir. |
 | Q5 Fase 8 layout/CSS/GPU | **DONE (gate lokal lulus, menunggu PR + CI)** | Branch `phase-8/web-compat-forms-gpu`. CSS: pseudo `:hover/:focus/:active/:first-child/:last-child/:nth-child`, custom properties `var()` (anti-cycle + depth/output caps), `calc()` dasar berbatas, per-side border, per-corner radius, `box-shadow`, `text-decoration`, `cursor`, `white-space`, grid-template dasar. Layout: taffy grid dari `grid-template-*`, positioning, stacking/`z-index`, overflow clip, tabel dasar via UA defaults, nilai kontrol form dirender (password dimask `•`, tidak pernah teks jelas di display list). Paint: CPU `RoundedRectRadii`/`BorderSides`/`BoxShadow` SDF + registry glyph/image berbudget; GPU atlas glyph 1024² + image 2048² (total ≤32 MiB, upload gagal lewat budget) dan instance ≤64 MiB. Form interaktif di window app: fokus Tab/Shift+Tab, edit teks, checkbox/radio, events `input`/`change`/`submit` ke JS, clipboard (copy/cut keluar dari field password diblokir). SVG **ditunda** (belum ada renderer; risiko XML/entity-expansion tidak diambil di fase ini). Gate lokal: fmt 0, clippy workspace + `--features window` + `--features backend-gpu` 0, `cargo test --workspace` 224 lulus, window 9 lulus, GPU paint 19 lulus; smoke headless membuktikan grid 2 kolom, mask password, `nth-child`, shadow/border commands. |
 | Q6 Fallback independen | **SEBAGIAN** | Target fuzz `js_eval` ditambahkan dan divalidasi CI Fuzz 50148552357 (success, 5 target). `SECURITY.md`, `CHANGELOG.md`, PR template sudah ditambahkan. Sisa: `deny.toml`/`security.yml`. |
+| Q7 Fase 9 isolasi/privacy | **DONE (gate GO, CI pending)** | Kontrak `Origin`/`TabMode`/`CspPolicy`/`PermissionKind`/`SecurityState`. `browser-net`: CORS (preflight/credentials/wildcard rules), CSP parser+checker (connect-src di client, script-src gate di app; directive lain parse+API checker, enforcement load-point menyusul), HSTS in-memory 1000 entri, blocker trie domain embedded (per-tab/global, sebelum DNS), private cookie jar+cache RAM per tab dan cookie dibersihkan saat mode tab berganti. `browser-storage`: `OriginStorage` per-origin (label sanitasi + SHA-256, atomic write, quota 5 MiB/origin + 64 MiB global), sessionStorage RAM per tab+origin, private no-disk, site-data clear. `browser-ui`: badge private, toggle blocker, status TLS, permission prompt glass, fallback Tab crashed. Audit keamanan read-only ronde 1-3: **4 Major ditutup** (`file://` dari konten web, private mode tidak bisa dimasuki, cookie `Domain` public suffix, badge private basi). Verifikasi final: **GO (0 Blocker, 0 Major)**; sisa Minor tidak memblokir. Draft PR #4: https://github.com/afrizal1211/browser/pull/4 (branch `phase-9/isolation-privacy-security`, HEAD kode `42d1cb7`). Gate lokal: fmt/clippy semua mode 0, workspace test hijau, window 10, GPU paint 19; CI PR #4 pending. |
 
 ## Gate & hasil terakhir
 
@@ -21,6 +22,7 @@ Branch aktif: `phase-8/web-compat-forms-gpu` (stacked di atas `phase-7/rquickjs-
 - Draft PR #2: https://github.com/afrizal1211/browser/pull/2. CI **success** untuk HEAD kode `f6990ad` (run 50156004915) dan commit sebelumnya: 50148428909, 50148601713, 50148759364, 50149451046, 50149641615, 50149906881, 50152924129, 50153118426, 50153231020, 50153365591, 50154912694, 50155172501 (`check-linux` + `check-windows`). Run untuk HEAD dokumen `1afb862` masih pending (50156125231).
 - Audit keamanan final Fase 7: **GO (0 Blocker, 0 Major)**. Sisa Minor tercatat di `docs/MORNING_REPORT.md`. Fuzz dispatch 50148552357 (matriks termasuk `js_eval`) **success**: https://github.com/afrizal1211/browser/actions/runs/50148552357
 - CI PR #1: run 50135076279 + 50135938878 **check-linux & check-windows pass**.
+- Lokal Fase 9 (branch `phase-9`): `cargo fmt --check` 0; `cargo clippy --workspace --all-targets -D warnings` 0; `cargo test --workspace` 0 gagal; `cargo clippy/test -p browser --features window` 0 / 9 lulus; `browser-net` 81, `browser-storage` 32, `browser-ui` 26, `browser-js` 18 test lulus.
 - Release tag `v0.1.0` (dari sesi sebelumnya, sebelum mode semalaman): run 50137226125 **success termasuk publish** — https://github.com/afrizal1211/browser/releases/tag/v0.1.0 (4 aset). Tag tidak disentuh selama mode semalaman.
 - `cargo audit`: 0 vulnerabilities, 1 allowed warning (`ttf-parser` unmaintained via fontdue).
 
@@ -32,8 +34,9 @@ Branch aktif: `phase-8/web-compat-forms-gpu` (stacked di atas `phase-7/rquickjs-
 
 ## Instruksi next step bila sesi terputus
 
-1. `git status` harus bersih; branch aktif `phase-8/web-compat-forms-gpu` @ `187714f`.
-2. Q4 sudah GO di PR #2. **Jangan merge atau tag `v0.2.0` tanpa konfirmasi pagi.**
-3. Q5 gate lokal sudah lulus di PR #3 (Draft): https://github.com/afrizal1211/browser/pull/3. CI belum terpicu saat checkpoint; push dokumen ini memicu `synchronize`. **Jangan merge atau tag `v0.3.0`.**
-4. Q6 sisa: `deny.toml`/`security.yml`.
-5. Sebelum berhenti: perbarui file ini + `docs/MORNING_REPORT.md` di branch terakhir yang dikerjakan.
+1. Branch aktif `phase-9/isolation-privacy-security`; audit final GO dan Draft PR #4 sudah dibuat.
+2. Tunggu CI PR #4 hijau. Jika gagal: perbaiki di branch yang sama, jangan push ke `main`.
+3. Tinjau PR #4. **Jangan merge atau tag `v0.4.0` tanpa konfirmasi pagi.**
+4. PR #2 (`v0.2.0`) dan PR #3 (`v0.3.0`) tetap Draft dan belum di-merge.
+5. Q6 sisa: `deny.toml`/`security.yml`.
+6. Sebelum berhenti: perbarui file ini + `docs/MORNING_REPORT.md` di branch terakhir yang dikerjakan.

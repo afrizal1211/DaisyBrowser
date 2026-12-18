@@ -33,9 +33,14 @@ pub const KEY_SESSION: &str = "session";
 pub mod fs_backend;
 /// Typed JSON store over a [`StorageBackend`] (Fase 1).
 pub mod json_store;
+/// Per-origin web storage with private-mode isolation (Phase 9).
+pub mod origin_store;
 
 pub use fs_backend::{FsStorageBackend, DEFAULT_MAX_FILE_BYTES};
 pub use json_store::JsonStore;
+pub use origin_store::{
+    LocalStorage, OriginStorage, OriginStorageError, SessionStorage, StorageQuota,
+};
 
 /// Errors reported by the storage layer.
 #[derive(Debug, Error)]

@@ -362,6 +362,10 @@ fn load_stylesheets(
         let href_url = base_url
             .join(href)
             .map_err(|err| format!("invalid stylesheet href {href:?}: {err}"))?;
+        if href_url.scheme() == "file" && base_url.scheme() != "file" {
+            eprintln!("browser: blocked file stylesheet from web content: {href_url}");
+            continue;
+        }
         let path = resolve_local_path(&href_url)?;
         let css = read_bounded_text(&path, limits.max_css_bytes)?;
         let sheet = css_parser

@@ -690,6 +690,112 @@ pub trait DomTree: Send + Sync {
     }
 }
 
+/// Normalized web origin used as an isolation key.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Origin {
+    /// Lower-case scheme.
+    pub scheme: String,
+    /// Normalized (punycode) lower-case host.
+    pub host: String,
+    /// Effective port.
+    pub port: u16,
+}
+
+impl Origin {
+    /// Builds an origin from a URL. Returns `None` for opaque origins.
+    #[must_use]
+    pub fn from_url(url: &Url) -> Option<Self> {
+        // Trailing-dot hosts are the same origin as without the dot.
+        let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        let port = url.port_or_known_default()?;
+        Some(Self {
+            scheme: url.scheme().to_ascii_lowercase(),
+            host,
+            port,
+        })
+    }
+
+    /// Stable, filesystem-safe key for storage directories.
+    #[must_use]
+    pub fn key(&self) -> String {
+        format!("{}://{}:{}", self.scheme, self.host, self.port)
+    }
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}://{}:{}", self.scheme, self.host, self.port)
+    }
+}
+
+/// Tab privacy mode.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum TabMode {
+    /// Persistent cookies/cache/storage.
+    #[default]
+    Normal,
+    /// RAM-only state, discarded when the tab closes.
+    Private,
+}
+
+/// CSP directive subset enforced by the browser.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum CspDirective {
+    /// `default-src`.
+    DefaultSrc,
+    /// `script-src`.
+    ScriptSrc,
+    /// `style-src`.
+    StyleSrc,
+    /// `img-src`.
+    ImgSrc,
+    /// `connect-src`.
+    ConnectSrc,
+    /// `base-uri`.
+    BaseUri,
+    /// `frame-ancestors`.
+    FrameAncestors,
+}
+
+/// Minimal parsed Content-Security-Policy.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CspPolicy {
+    /// Source lists per directive, in deterministic order.
+    pub directives: std::collections::BTreeMap<CspDirective, Vec<String>>,
+}
+
+impl CspPolicy {
+    /// Source list for a directive, falling back to `default-src` where
+    /// the CSP specification allows it.
+    #[must_use]
+    pub fn source_list(&self, directive: CspDirective) -> Option<&[String]> {
+        if matches!(
+            directive,
+            CspDirective::BaseUri | CspDirective::FrameAncestors
+        ) {
+            return self.directives.get(&directive).map(Vec::as_slice);
+        }
+        self.directives
+            .get(&directive)
+            .or_else(|| self.directives.get(&CspDirective::DefaultSrc))
+            .map(Vec::as_slice)
+    }
+}
+
+/// Permission classes that need an explicit user decision.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PermissionKind {
+    /// Read the system clipboard from page script.
+    ClipboardRead,
+    /// Hand a non-http(s) URL to an external application.
+    ExternalScheme,
+    /// Confirm a download.
+    Download,
+}
+
 /// Minimal mutable state for one form control.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FormControlState {
@@ -852,6 +958,31 @@ mod tests {
         assert_eq!(tabs.next_id(), TabId::new(2));
         let resources = ResourceIdGenerator::default();
         assert_eq!(resources.next_id(), ResourceId::new(1));
+    }
+
+    #[test]
+    fn origin_normalizes_host_and_default_port() {
+        let Ok(url) = Url::parse("HTTPS://Example.COM/a") else {
+            return;
+        };
+        let Some(origin) = Origin::from_url(&url) else {
+            return;
+        };
+        assert_eq!(origin.scheme, "https");
+        assert_eq!(origin.host, "example.com");
+        assert_eq!(origin.port, 443);
+        assert_eq!(origin.key(), "https://example.com:443");
+    }
+
+    #[test]
+    fn csp_base_uri_and_frame_ancestors_do_not_fall_back() {
+        let mut policy = CspPolicy::default();
+        policy
+            .directives
+            .insert(CspDirective::DefaultSrc, vec!["*".to_owned()]);
+        assert!(policy.source_list(CspDirective::ScriptSrc).is_some());
+        assert!(policy.source_list(CspDirective::BaseUri).is_none());
+        assert!(policy.source_list(CspDirective::FrameAncestors).is_none());
     }
 
     #[cfg(feature = "async-rt")]

@@ -15,7 +15,7 @@ mod shadow;
 
 pub use engine::QuickJsEngine;
 
-use browser_core::{NodeId, NodeKind, Url};
+use browser_core::{NodeId, NodeKind, Origin, Url};
 use thiserror::Error;
 
 /// Errors reported by the script engine.
@@ -143,6 +143,15 @@ pub struct JsFetchResult {
     pub result: Result<JsFetchResponse, String>,
 }
 
+/// Web storage area exposed to scripts.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum StorageKind {
+    /// Persistent `localStorage`.
+    Local,
+    /// Per-tab `sessionStorage`.
+    Session,
+}
+
 /// Snapshot of one form control at the sandbox boundary.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ControlSnapshot {
@@ -187,6 +196,33 @@ pub trait JsHost: Send {
     fn focused_node(&self) -> Option<NodeId>;
     /// Changes focus; `None` clears it.
     fn set_focused_node(&mut self, node: Option<NodeId>) -> Result<(), JsError>;
+
+    /// Reads one web-storage key for `origin`.
+    fn storage_get(
+        &mut self,
+        kind: StorageKind,
+        origin: &Origin,
+        key: &str,
+    ) -> Result<Option<String>, JsError>;
+    /// Writes one web-storage key for `origin`.
+    fn storage_set(
+        &mut self,
+        kind: StorageKind,
+        origin: &Origin,
+        key: &str,
+        value: &str,
+    ) -> Result<(), JsError>;
+    /// Removes one web-storage key for `origin`.
+    fn storage_remove(
+        &mut self,
+        kind: StorageKind,
+        origin: &Origin,
+        key: &str,
+    ) -> Result<(), JsError>;
+    /// Clears one storage area for `origin`.
+    fn storage_clear(&mut self, kind: StorageKind, origin: &Origin) -> Result<(), JsError>;
+    /// Lists keys in deterministic order.
+    fn storage_keys(&mut self, kind: StorageKind, origin: &Origin) -> Result<Vec<String>, JsError>;
 
     /// Creates a detached element.
     fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError>;
