@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "browser"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "browser-core",
  "browser-css",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "browser-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "browser-css"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "browser-core",
  "thiserror 2.0.21",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "browser-dom"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "browser-core",
  "thiserror 2.0.21",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "browser-js"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "browser-core",
  "rquickjs",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "browser-layout"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "browser-core",
  "browser-css",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "browser-net"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "browser-core",
  "bytes",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "browser-paint"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "browser-core",
  "bytemuck",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "browser-storage"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "argon2",
  "browser-core",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "browser-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "browser-core",
  "browser-paint",
