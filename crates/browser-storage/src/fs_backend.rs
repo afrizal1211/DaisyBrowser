@@ -22,6 +22,9 @@ pub const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Age after which another process's temp file is considered stale.
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// File-backed key/value store rooted at one directory.
 pub struct FsStorageBackend {
     root: PathBuf,
@@ -64,6 +67,72 @@ impl FsStorageBackend {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
         self.root
             .join(format!("{key}.tmp-{}-{counter}", std::process::id()))
+    }
+
+    /// Removes leftover `*.tmp-*` files from crashed writers and
+    /// returns how many were removed.
+    ///
+    /// Temp files belonging to the current process are never touched
+    /// (they may be active writes); other processes' files must be
+    /// older than one hour. Committed destination files are never
+    /// touched, so this is safe to run at startup.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Backend`] when the directory cannot be
+    /// listed or a stale file cannot be removed.
+    pub fn recover_temp_files(&self) -> Result<usize, StorageError> {
+        self.recover_temp_files_older_than(STALE_TEMP_AGE)
+    }
+
+    fn recover_temp_files_older_than(
+        &self,
+        min_age: std::time::Duration,
+    ) -> Result<usize, StorageError> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(backend_err("list directory failed", err)),
+        };
+        let own_pid = std::process::id();
+        let mut removed = 0;
+        for entry in entries {
+            let entry = entry.map_err(|err| backend_err("read directory entry failed", err))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((_base, suffix)) = name.split_once(".tmp-") else {
+                continue;
+            };
+            let Some(pid) = suffix
+                .split('-')
+                .next()
+                .and_then(|pid| pid.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == own_pid {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(file_type) if file_type.is_file() => {}
+                _ => continue,
+            }
+            let modified = match entry.metadata().and_then(|meta| meta.modified()) {
+                Ok(modified) => modified,
+                Err(_) => continue, // Unknown timestamp: leave it alone.
+            };
+            let age = match std::time::SystemTime::now().duration_since(modified) {
+                Ok(age) => age,
+                Err(_) => continue, // Future timestamp (clock skew): leave it.
+            };
+            if age < min_age {
+                continue;
+            }
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(backend_err("remove stale temp file failed", err)),
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -301,5 +370,39 @@ mod tests {
             backend.keys().ok(),
             Some(vec!["bookmarks".to_owned(), "preferences".to_owned()])
         );
+    }
+
+    #[test]
+    fn recover_temp_files_removes_only_stale_foreign_temp_files() {
+        let Some(dir) = tempfile::tempdir().ok() else {
+            return;
+        };
+        let backend = FsStorageBackend::new(dir.path());
+        assert!(backend.put("preferences", b"v").is_ok());
+        let stale = dir.path().join("bookmarks.tmp-999999-1");
+        assert!(std::fs::write(&stale, b"partial").is_ok());
+        let own = dir
+            .path()
+            .join(format!("history.tmp-{}-1", std::process::id()));
+        assert!(std::fs::write(&own, b"active").is_ok());
+        let malformed = dir.path().join("session.tmp-garbage");
+        assert!(std::fs::write(&malformed, b"?").is_ok());
+
+        assert_eq!(
+            backend
+                .recover_temp_files_older_than(std::time::Duration::ZERO)
+                .ok(),
+            Some(1)
+        );
+        assert!(!stale.exists());
+        assert!(own.exists());
+        assert!(malformed.exists());
+        // Committed data untouched.
+        assert_eq!(
+            backend.get("preferences").ok().flatten(),
+            Some(b"v".to_vec())
+        );
+        // The age-gated public entry point leaves the fresh own file.
+        assert_eq!(backend.recover_temp_files().ok(), Some(0));
     }
 }

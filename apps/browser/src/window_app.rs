@@ -15,14 +15,14 @@ use std::sync::{Arc, Mutex};
 
 use browser_core::async_rt::{bounded_channel, BoundedReceiver, BoundedSender};
 use browser_core::{
-    Bookmark, CancellationToken, DomTree, HistoryEntry, NavEvent, NodeId, Rect, ResourceLimits,
-    Size, TabId, TabIdGenerator, UiPreferences, Url,
+    Bookmark, CancellationToken, DomTree, HistoryEntry, NavEvent, NodeId, Origin, Rect,
+    ResourceLimits, Size, TabId, TabIdGenerator, TabMode, UiPreferences, Url,
 };
 use browser_css::{MediaContext, StyleMap};
 use browser_dom::HtmlParser as _;
 use browser_js::{
     ControlSnapshot, JsEngine, JsError, JsFetchResponse, JsFetchResult, JsHost, JsHostError,
-    JsLimits, QuickJsEngine,
+    JsLimits, QuickJsEngine, StorageKind,
 };
 use browser_layout::LayoutEngine as _;
 #[cfg(feature = "backend-cpu")]
@@ -44,7 +44,7 @@ enum WorkerCommand {
     GoForwardActive,
     ReloadActive,
     StopActive,
-    NewTab { url: Option<Url> },
+    NewTab { url: Option<Url>, mode: TabMode },
     CloseTab { tab: TabId },
     ActivateTab { tab: TabId },
     Shutdown,
@@ -103,9 +103,94 @@ struct AppJsHost {
     origin: Url,
     pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
     mutated: Arc<AtomicBool>,
+    storage: Arc<browser_storage::OriginStorage>,
+}
+
+/// Shared web-storage routing (Fase 9): one persistent instance for
+/// normal tabs, one ephemeral instance per private tab.
+struct StorageHub {
+    normal: Arc<browser_storage::OriginStorage>,
+    private: Mutex<BTreeMap<TabId, Arc<browser_storage::OriginStorage>>>,
+}
+
+impl StorageHub {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            normal: Arc::new(browser_storage::OriginStorage::persistent(
+                root,
+                browser_storage::StorageQuota::default(),
+            )),
+            private: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// RAM-only hub for tests (no disk root).
+    #[cfg(test)]
+    fn ephemeral_hub() -> Arc<Self> {
+        Arc::new(Self {
+            normal: Arc::new(browser_storage::OriginStorage::private(
+                browser_storage::StorageQuota::default(),
+            )),
+            private: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// Storage for `tab` under `mode`; private instances are created
+    /// lazily and dropped by [`StorageHub::drop_tab`].
+    fn for_tab(&self, tab: TabId, mode: TabMode) -> Arc<browser_storage::OriginStorage> {
+        match mode {
+            TabMode::Normal => Arc::clone(&self.normal),
+            TabMode::Private => {
+                let mut instances = match self.private.lock() {
+                    Ok(guard) => guard,
+                    Err(poison) => poison.into_inner(),
+                };
+                Arc::clone(instances.entry(tab).or_insert_with(|| {
+                    Arc::new(browser_storage::OriginStorage::private(
+                        browser_storage::StorageQuota::default(),
+                    ))
+                }))
+            }
+        }
+    }
+
+    /// Drops all per-tab storage state (session data and, for private
+    /// tabs, the whole ephemeral instance).
+    fn drop_tab(&self, tab: TabId) {
+        let _ = self.normal.close_tab(tab);
+        if let Ok(mut instances) = self.private.lock() {
+            instances.remove(&tab);
+        }
+    }
+}
+
+/// Default hub rooted under the configured browser storage directory.
+fn default_storage_hub() -> Arc<StorageHub> {
+    let root = storage_root_path()
+        .map(|root| root.join("web-storage"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("browser-web-storage"));
+    Arc::new(StorageHub::new(root))
+}
+
+/// Namespaces a session-storage key by origin. `Origin::key()` is
+/// URL-derived and cannot contain the \u{1f} separator, so the split
+/// is unambiguous and origins cannot read each other's session data.
+fn session_storage_key(origin: &Origin, key: &str) -> String {
+    format!("{}\u{1f}{}", origin.key(), key)
 }
 
 impl AppJsHost {
+    /// Rejects storage calls whose origin is not the document's own
+    /// origin (Fase 9 same-origin gate at the host boundary).
+    fn checked_origin(&self, origin: &Origin) -> Result<(), JsError> {
+        let expected = Origin::from_url(&self.origin)
+            .ok_or_else(|| JsError::Host("opaque document origin".to_owned()))?;
+        if expected != *origin {
+            return Err(JsError::Host("storage origin mismatch".to_owned()));
+        }
+        Ok(())
+    }
+
     fn lock_doc(&self) -> Result<std::sync::MutexGuard<'_, browser_dom::Document>, JsError> {
         self.doc
             .lock()
@@ -211,6 +296,110 @@ impl JsHost for AppJsHost {
     fn set_focused_node(&mut self, node: Option<NodeId>) -> Result<(), JsError> {
         self.lock_doc()?.form_state_mut().set_focused(node);
         Ok(())
+    }
+
+    fn storage_get(
+        &mut self,
+        kind: StorageKind,
+        origin: &Origin,
+        key: &str,
+    ) -> Result<Option<String>, JsError> {
+        self.checked_origin(origin)?;
+        let map_err = |err: browser_storage::OriginStorageError| JsError::Host(err.to_string());
+        match kind {
+            StorageKind::Local => self.storage.local().get(origin, key).map_err(map_err),
+            StorageKind::Session => self
+                .storage
+                .session()
+                .get(self.tab, &session_storage_key(origin, key))
+                .map_err(map_err),
+        }
+    }
+
+    fn storage_set(
+        &mut self,
+        kind: StorageKind,
+        origin: &Origin,
+        key: &str,
+        value: &str,
+    ) -> Result<(), JsError> {
+        self.checked_origin(origin)?;
+        let map_err = |err: browser_storage::OriginStorageError| JsError::Host(err.to_string());
+        match kind {
+            StorageKind::Local => self
+                .storage
+                .local()
+                .set(origin, key, value)
+                .map_err(map_err),
+            StorageKind::Session => self
+                .storage
+                .session()
+                .set(self.tab, &session_storage_key(origin, key), value)
+                .map_err(map_err),
+        }
+    }
+
+    fn storage_remove(
+        &mut self,
+        kind: StorageKind,
+        origin: &Origin,
+        key: &str,
+    ) -> Result<(), JsError> {
+        self.checked_origin(origin)?;
+        let map_err = |err: browser_storage::OriginStorageError| JsError::Host(err.to_string());
+        match kind {
+            StorageKind::Local => {
+                let _removed = self.storage.local().remove(origin, key).map_err(map_err)?;
+                Ok(())
+            }
+            StorageKind::Session => {
+                let _removed = self
+                    .storage
+                    .session()
+                    .remove(self.tab, &session_storage_key(origin, key))
+                    .map_err(map_err)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn storage_clear(&mut self, kind: StorageKind, origin: &Origin) -> Result<(), JsError> {
+        self.checked_origin(origin)?;
+        let map_err = |err: browser_storage::OriginStorageError| JsError::Host(err.to_string());
+        match kind {
+            StorageKind::Local => {
+                let _cleared = self.storage.local().clear_origin(origin).map_err(map_err)?;
+                Ok(())
+            }
+            StorageKind::Session => {
+                let prefix = format!("{}\u{1f}", origin.key());
+                let all = self.storage.session().keys(self.tab).map_err(map_err)?;
+                for key in all.iter().filter(|key| key.starts_with(&prefix)) {
+                    let _removed = self
+                        .storage
+                        .session()
+                        .remove(self.tab, key)
+                        .map_err(map_err)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn storage_keys(&mut self, kind: StorageKind, origin: &Origin) -> Result<Vec<String>, JsError> {
+        self.checked_origin(origin)?;
+        let map_err = |err: browser_storage::OriginStorageError| JsError::Host(err.to_string());
+        match kind {
+            StorageKind::Local => self.storage.local().keys(origin).map_err(map_err),
+            StorageKind::Session => {
+                let prefix = format!("{}\u{1f}", origin.key());
+                let all = self.storage.session().keys(self.tab).map_err(map_err)?;
+                Ok(all
+                    .iter()
+                    .filter_map(|key| key.strip_prefix(&prefix).map(ToOwned::to_owned))
+                    .collect())
+            }
+        }
     }
 
     fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {
@@ -368,6 +557,7 @@ struct Worker {
     current_cancel: Option<(TabId, CancellationToken)>,
     event_tx: BoundedSender<NavEvent>,
     frame_tx: BoundedSender<LoadedPage>,
+    storage_hub: Arc<StorageHub>,
 }
 
 impl Worker {
@@ -494,6 +684,10 @@ impl Worker {
         const MAX_TOTAL_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
         let mut sources: Vec<(String, Url)> = Vec::new();
         let mut total_bytes: usize = 0;
+        // Fase 9: CSP captured from the navigation response gates
+        // script loads (connect-src is enforced in the net client).
+        let csp_data = self.client.csp_for_tab(tab);
+        let doc_origin = Origin::from_url(base);
         let mut stack: Vec<NodeId> = vec![doc.root_id()];
         while let Some(id) = stack.pop() {
             if sources.len() >= MAX_SCRIPTS || token.is_cancelled() {
@@ -512,6 +706,16 @@ impl Worker {
                         if let Some(src) = data.get_attribute("src") {
                             if !src.is_empty() {
                                 if let Ok(resolved) = base.join(src) {
+                                    if let Some((csp_origin, policies)) = &csp_data {
+                                        if doc_origin.as_ref() == Some(csp_origin) {
+                                            let checker = browser_net::csp::CspChecker::new(
+                                                policies, csp_origin,
+                                            );
+                                            if !checker.allows_external_script(&resolved) {
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     let request = browser_core::FetchRequest::get(resolved);
                                     if let Ok(response) =
                                         self.runtime.block_on(self.client.fetch_for_tab_ctx(
@@ -536,7 +740,17 @@ impl Worker {
                                 }
                             }
                         } else if let Some(text) = doc.text_content(id) {
-                            if !text.trim().is_empty()
+                            let inline_allowed = match &csp_data {
+                                Some((csp_origin, policies))
+                                    if doc_origin.as_ref() == Some(csp_origin) =>
+                                {
+                                    browser_net::csp::CspChecker::new(policies, csp_origin)
+                                        .allows_inline_script(data.get_attribute("nonce"))
+                                }
+                                _ => true,
+                            };
+                            if inline_allowed
+                                && !text.trim().is_empty()
                                 && text.len() <= MAX_SCRIPT_BYTES
                                 && total_bytes + text.len() <= MAX_TOTAL_SCRIPT_BYTES
                             {
@@ -597,6 +811,7 @@ impl Worker {
                 origin: base.clone(),
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
+                storage: self.storage_hub.for_tab(tab, self.client.tab_mode(tab)),
             };
             if let Err(err) = engine.eval_script(source, base, Box::new(host)) {
                 eprintln!("script error: {err}");
@@ -613,6 +828,7 @@ impl Worker {
                 origin: base.clone(),
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
+                storage: self.storage_hub.for_tab(tab, self.client.tab_mode(tab)),
             };
             if let Err(err) = engine.tick_timers(now_ms_pub(), Box::new(host)) {
                 eprintln!("script timer error: {err}");
@@ -821,6 +1037,7 @@ fn worker_loop(
     cmd_rx: BoundedReceiver<WorkerCommand>,
     event_tx: BoundedSender<NavEvent>,
     frame_tx: BoundedSender<LoadedPage>,
+    storage_hub: Arc<StorageHub>,
 ) {
     let limits = ResourceLimits::default();
     let mut worker = Worker {
@@ -835,11 +1052,19 @@ fn worker_loop(
         current_cancel: None,
         event_tx,
         frame_tx,
+        storage_hub,
     };
 
     while let Some(command) = worker.next_command() {
-        match command {
-            WorkerCommand::Shutdown => break,
+        if matches!(command, WorkerCommand::Shutdown) {
+            break;
+        }
+        let tab_hint = worker.active;
+        // One tab's parse/layout/JS failure must not take down the worker or
+        // the window. Panics are contained here and reported as a failed
+        // navigation so the UI can offer Reload.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match command {
+            WorkerCommand::Shutdown => {}
             WorkerCommand::NavigateActive { url } => {
                 let tab = worker.active_tab();
                 worker.navigate(tab, url, true);
@@ -873,9 +1098,10 @@ fn worker_loop(
                     token.cancel();
                 }
             }
-            WorkerCommand::NewTab { url } => {
+            WorkerCommand::NewTab { url, mode } => {
                 let tab = worker.next_tab.next_id();
                 worker.register_tab(tab);
+                worker.client.open_tab(tab, mode);
                 worker.active = Some(tab);
                 if let Some(url) = url {
                     worker.navigate(tab, url, true);
@@ -883,6 +1109,8 @@ fn worker_loop(
             }
             WorkerCommand::CloseTab { tab } => {
                 worker.tabs.remove(&tab);
+                worker.client.close_tab(tab);
+                worker.storage_hub.drop_tab(tab);
                 if worker.active == Some(tab) {
                     worker.active = worker.tabs.keys().next().copied();
                 }
@@ -891,12 +1119,32 @@ fn worker_loop(
                 worker.register_tab(tab);
                 worker.active = Some(tab);
             }
+        }));
+        if outcome.is_err() {
+            if let Some((_, token)) = &worker.current_cancel {
+                token.cancel();
+            }
+            worker.current_cancel = None;
+            let tab = worker.active.or(tab_hint).unwrap_or_else(|| TabId::new(0));
+            let url = worker
+                .tabs
+                .get(&tab)
+                .and_then(|entry| entry.history.get(entry.index).cloned())
+                .or_else(|| Url::parse("about:blank").ok());
+            if let Some(url) = url {
+                worker.send_event(NavEvent::Failed {
+                    tab,
+                    url,
+                    message: "Tab crashed - Reload".to_owned(),
+                });
+            }
         }
     }
 }
 
 struct ChannelNavTransport {
     tx: BoundedSender<WorkerCommand>,
+    private_next: Arc<AtomicBool>,
 }
 
 impl ChannelNavTransport {
@@ -925,12 +1173,23 @@ impl NavTransport for ChannelNavTransport {
             UiAction::GoForward => self.send(WorkerCommand::GoForwardActive),
             UiAction::Reload => self.send(WorkerCommand::ReloadActive),
             UiAction::Stop => self.send(WorkerCommand::StopActive),
-            UiAction::NewTab { url } => self.send(WorkerCommand::NewTab { url: url.clone() }),
+            UiAction::NewTab { url } => self.send(WorkerCommand::NewTab {
+                url: url.clone(),
+                mode: if self.private_next.load(Ordering::Relaxed) {
+                    TabMode::Private
+                } else {
+                    TabMode::Normal
+                },
+            }),
             UiAction::CloseTab { tab } => self.send(WorkerCommand::CloseTab { tab: *tab }),
             UiAction::ActivateTab { tab } => self.send(WorkerCommand::ActivateTab { tab: *tab }),
-            UiAction::SetBackend { .. } | UiAction::ToggleTheme | UiAction::ContentClick { .. } => {
-                Ok(())
-            }
+            UiAction::SetBackend { .. }
+            | UiAction::ToggleTheme
+            | UiAction::ContentClick { .. }
+            | UiAction::ToggleBlocker
+            | UiAction::TogglePrivate
+            | UiAction::PermissionDecision { .. }
+            | UiAction::ReloadCrashedTab => Ok(()),
         }
     }
 }
@@ -1065,6 +1324,8 @@ struct AppDelegate {
     #[allow(dead_code)]
     bookmarks: Vec<Bookmark>,
     clipboard: String,
+    storage_hub: Arc<StorageHub>,
+    private_next: Arc<AtomicBool>,
 }
 
 impl AppDelegate {
@@ -1092,6 +1353,14 @@ impl AppDelegate {
             history: Vec::new(),
             bookmarks: Vec::new(),
             clipboard: String::new(),
+            // Replaced with the persistent hub by the caller.
+            storage_hub: Arc::new(StorageHub {
+                normal: Arc::new(browser_storage::OriginStorage::private(
+                    browser_storage::StorageQuota::default(),
+                )),
+                private: Mutex::new(BTreeMap::new()),
+            }),
+            private_next: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1143,19 +1412,34 @@ impl AppDelegate {
             origin: base_url,
             pending,
             mutated: Arc::clone(&mutated),
+            storage: self.storage_hub.for_tab(tab, self.js_client.tab_mode(tab)),
         };
-        if let Ok(mut engine) = engine_arc.lock() {
-            match engine.dispatch_event(node, event_type, Box::new(host)) {
-                Ok(()) => {
-                    if mutated.load(Ordering::Relaxed) {
-                        if let Some(page) = self.pages.get_mut(&tab) {
-                            page.js_dirty = true;
-                        }
+        // Fase 9: a panic in script dispatch must not take down the
+        // window; contain it like the worker loop does.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(mut engine) = engine_arc.lock() {
+                return engine.dispatch_event(node, event_type, Box::new(host));
+            }
+            Ok(())
+        }));
+        match outcome {
+            Ok(Ok(())) => {
+                if mutated.load(Ordering::Relaxed) {
+                    if let Some(page) = self.pages.get_mut(&tab) {
+                        page.js_dirty = true;
                     }
                 }
-                Err(err) => eprintln!("browser: script {event_type} dispatch error: {err}"),
             }
-        };
+            Ok(Err(err)) => {
+                eprintln!("browser: script {event_type} dispatch error: {err}")
+            }
+            Err(_) => {
+                eprintln!("browser: script {event_type} dispatch panic contained");
+                if let Some(page) = self.pages.get_mut(&tab) {
+                    page.js_dirty = true;
+                }
+            }
+        }
     }
 
     fn relayout_loaded(&mut self, viewport: Size) {
@@ -1242,7 +1526,9 @@ impl WindowDelegate for AppDelegate {
             (viewport.height - dy - STATUS_BAR_HEIGHT).max(0.0),
         );
         self.ensure_layout(page_viewport);
-        let mut list = build_chrome_display_list(state, viewport);
+        // Page first, chrome last: the chrome bars and permission/crash
+        // overlays must paint above page content.
+        let mut list = browser_paint::DisplayList::new();
         let (tab, scroll) = match self.current_page() {
             Some(page) => {
                 // Clip page content to the area below the chrome and
@@ -1266,6 +1552,9 @@ impl WindowDelegate for AppDelegate {
                 self.scroller.to_scroll_state(page_viewport.height),
             ),
         };
+        for command in build_chrome_display_list(state, viewport).commands() {
+            list.push(command.clone());
+        }
         PageSurfaceData {
             tab,
             display_list: list,
@@ -1518,12 +1807,54 @@ impl WindowDelegate for AppDelegate {
                 self.skip_next_commit = true;
             }
             UiAction::CloseTab { tab } => {
+                self.js_client.close_tab(*tab);
+                self.storage_hub.drop_tab(*tab);
                 if let Some(page) = self.pages.remove(tab) {
                     page.js_token.cancel();
                 }
                 if self.current_tab == Some(*tab) {
                     self.current_tab = None;
                 }
+            }
+            UiAction::ToggleBlocker => {
+                let enabled = state.security().blocker_enabled;
+                if let Some(tab) = state.active_tab().map(|tab| tab.id) {
+                    self.js_client.set_blocker_tab_enabled(tab, !enabled);
+                }
+                state.security_mut().blocker_enabled = !enabled;
+            }
+            UiAction::TogglePrivate => {
+                let private = state.security().private;
+                let now_private = !private;
+                state.security_mut().private = now_private;
+                self.private_next.store(now_private, Ordering::Relaxed);
+                let mode = if now_private {
+                    TabMode::Private
+                } else {
+                    TabMode::Normal
+                };
+                if let Some(tab) = state.active_tab().map(|tab| tab.id) {
+                    self.js_client.open_tab(tab, mode);
+                    self.storage_hub.drop_tab(tab);
+                }
+            }
+            UiAction::PermissionDecision { kind, allow } => {
+                if state.security().permission == Some(*kind) {
+                    state.security_mut().permission = None;
+                }
+                let _ = allow;
+            }
+            UiAction::ReloadCrashedTab => {
+                state.security_mut().tab_crashed = false;
+                if let Some(url) = state.active_tab().and_then(|tab| tab.url.clone()) {
+                    if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
+                        eprintln!("browser: crashed-tab reload failed: {err}");
+                    }
+                }
+            }
+            UiAction::ActivateTab { tab } => {
+                state.security_mut().private = self.js_client.tab_mode(*tab) == TabMode::Private;
+                state.security_mut().blocker_enabled = self.js_client.blocker_enabled_for(*tab);
             }
             _ => {}
         }
@@ -1534,6 +1865,7 @@ impl WindowDelegate for AppDelegate {
         loop {
             match self.event_rx.try_recv() {
                 Ok(NavEvent::Committed { tab, url, .. }) => {
+                    state.security_mut().tab_crashed = false;
                     if self.skip_next_commit {
                         self.skip_next_commit = false;
                     } else {
@@ -1552,6 +1884,9 @@ impl WindowDelegate for AppDelegate {
                 }
                 Ok(NavEvent::TitleChanged { tab, title }) => {
                     self.titles.insert(tab, title);
+                }
+                Ok(NavEvent::Failed { .. }) => {
+                    state.security_mut().tab_crashed = true;
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -1603,6 +1938,7 @@ impl WindowDelegate for AppDelegate {
                 origin: base_url,
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
+                storage: self.storage_hub.for_tab(tab, self.js_client.tab_mode(tab)),
             };
             if let Ok(mut engine) = engine_arc.lock() {
                 match engine.tick_timers(now_ms_pub(), Box::new(host)) {
@@ -1924,10 +2260,24 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
         ResourceLimits::default(),
     ));
     let worker_client = Arc::clone(&js_client);
-    let _worker_thread =
-        std::thread::spawn(move || worker_loop(worker_client, runtime, cmd_rx, event_tx, frame_tx));
+    let storage_hub = default_storage_hub();
+    let private_next = Arc::new(AtomicBool::new(false));
+    let worker_storage_hub = Arc::clone(&storage_hub);
+    let _worker_thread = std::thread::spawn(move || {
+        worker_loop(
+            worker_client,
+            runtime,
+            cmd_rx,
+            event_tx,
+            frame_tx,
+            worker_storage_hub,
+        )
+    });
 
-    let transport_concrete = Arc::new(ChannelNavTransport { tx: cmd_tx });
+    let transport_concrete = Arc::new(ChannelNavTransport {
+        tx: cmd_tx,
+        private_next: Arc::clone(&private_next),
+    });
     let transport: Arc<dyn NavTransport> = transport_concrete.clone();
 
     let storage = open_storage();
@@ -1951,6 +2301,8 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
         Arc::clone(&js_client),
         runtime_handle,
     );
+    delegate.storage_hub = Arc::clone(&storage_hub);
+    delegate.private_next = Arc::clone(&private_next);
     if let Some(store) = &storage {
         if let Ok(list) = store.load_history() {
             delegate.history = list;
@@ -2040,6 +2392,7 @@ mod tests {
             current_cancel: None,
             event_tx,
             frame_tx,
+            storage_hub: StorageHub::ephemeral_hub(),
         };
         let Some(url) = Url::parse("https://example.com/slow").ok() else {
             return;
@@ -2112,6 +2465,7 @@ mod tests {
             current_cancel: None,
             event_tx,
             frame_tx,
+            storage_hub: StorageHub::ephemeral_hub(),
         };
         let Some(url) = Url::parse("https://example.com/fast").ok() else {
             return;
@@ -2183,6 +2537,7 @@ mod stop_regression_tests {
             current_cancel: None,
             event_tx,
             frame_tx,
+            storage_hub: StorageHub::ephemeral_hub(),
         };
         let Some(url) = Url::parse("https://example.com/slow").ok() else {
             return;

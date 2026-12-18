@@ -8,19 +8,33 @@
 //! isolation ([`super::cookie_jar::TabCookieJars`]) and the byte-bounded
 //! [`super::cache::ByteLruCache`] on the same rules.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
 use browser_core::{
-    CancellationToken, FetchRequest, FetchResponse, HttpMethod, ResourceLimits, TabId, Url,
+    CancellationToken, CspPolicy, FetchRequest, FetchResponse, HttpMethod, Origin, ResourceLimits,
+    TabId, TabMode, Url,
 };
 
+use super::blocker::{BlockerResource, HostBlocker};
 use super::cache::ByteLruCache;
 use super::cookie_jar::TabCookieJars;
+use super::cors::{
+    build_preflight_request, cors_check_preflight, cors_check_response, is_simple_request,
+    requested_header_names, serialize_origin, CorsError, CredentialsMode,
+};
+use super::csp::{parse_csp_headers, CspChecker};
+use super::hsts::HstsStore;
 use super::{
     is_sensitive_header, now_unix_ms, parse_max_age, validate_http_url, CacheEntry, HttpTransport,
     NetClient, NetError,
 };
+
+/// Maps a CORS policy rejection onto the network error type.
+fn cors_blocked(error: CorsError) -> NetError {
+    NetError::Transport(format!("CORS blocked: {error}"))
+}
 
 fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -298,6 +312,11 @@ pub struct TabbedNetClient {
     limits: ResourceLimits,
     cache: Mutex<ByteLruCache>,
     jars: TabCookieJars,
+    tab_modes: Mutex<BTreeMap<TabId, TabMode>>,
+    private_caches: Mutex<BTreeMap<TabId, ByteLruCache>>,
+    hsts: Mutex<HstsStore>,
+    blocker: Mutex<HostBlocker>,
+    csp_policies: Mutex<BTreeMap<TabId, (Origin, Vec<CspPolicy>)>>,
 }
 
 impl TabbedNetClient {
@@ -309,6 +328,11 @@ impl TabbedNetClient {
             transport,
             limits,
             jars: TabCookieJars::new(),
+            tab_modes: Mutex::new(BTreeMap::new()),
+            private_caches: Mutex::new(BTreeMap::new()),
+            hsts: Mutex::new(HstsStore::new(super::hsts::MAX_HSTS_ENTRIES)),
+            blocker: Mutex::new(HostBlocker::new()),
+            csp_policies: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -321,6 +345,149 @@ impl TabbedNetClient {
     /// Drops one tab's cookies.
     pub fn clear_tab_cookies(&self, tab: TabId) {
         let _removed = self.jars.remove_tab(tab);
+    }
+
+    /// Registers a tab's privacy mode. A [`TabMode::Private`] tab gets
+    /// its own RAM-only [`ByteLruCache`] (never the shared cache), so
+    /// closing it discards everything it fetched.
+    pub fn open_tab(&self, tab: TabId, mode: TabMode) {
+        if let Ok(mut modes) = self.tab_modes.lock() {
+            modes.insert(tab, mode);
+        }
+        match mode {
+            TabMode::Private => {
+                if let Ok(mut caches) = self.private_caches.lock() {
+                    let limits = self.limits;
+                    caches
+                        .entry(tab)
+                        .or_insert_with(|| ByteLruCache::new(cache_budget_bytes(&limits), limits));
+                }
+            }
+            TabMode::Normal => {
+                self.drop_private_cache(tab);
+            }
+        }
+    }
+
+    fn drop_private_cache(&self, tab: TabId) {
+        if let Ok(mut caches) = self.private_caches.lock() {
+            if let Some(mut cache) = caches.remove(&tab) {
+                cache.clear();
+            }
+        }
+    }
+
+    /// Privacy mode of `tab`; unregistered tabs are normal.
+    #[must_use]
+    pub fn tab_mode(&self, tab: TabId) -> TabMode {
+        match self.tab_modes.lock() {
+            Ok(modes) => modes.get(&tab).copied().unwrap_or_default(),
+            Err(_) => TabMode::Normal,
+        }
+    }
+
+    /// Closes a tab: clears and drops its cookie jar and private cache,
+    /// leaving no residual data behind. Returns true when anything was
+    /// removed. Cancel in-flight fetches (via their
+    /// [`CancellationToken`]) before closing when a late response must
+    /// not re-create the tab's jar.
+    pub fn close_tab(&self, tab: TabId) -> bool {
+        let cookies_removed = self.jars.remove_tab(tab);
+        let cache_removed = match self.private_caches.lock() {
+            Ok(mut caches) => match caches.remove(&tab) {
+                Some(mut cache) => {
+                    cache.clear();
+                    true
+                }
+                None => false,
+            },
+            Err(_) => false,
+        };
+        let mode_removed = match self.tab_modes.lock() {
+            Ok(mut modes) => modes.remove(&tab).is_some(),
+            Err(_) => false,
+        };
+        if let Ok(mut blocker) = self.blocker.lock() {
+            blocker.clear_tab(tab);
+        }
+        let csp_removed = match self.csp_policies.lock() {
+            Ok(mut policies) => policies.remove(&tab).is_some(),
+            Err(_) => false,
+        };
+        cookies_removed || cache_removed || mode_removed || csp_removed
+    }
+
+    /// Enables or disables the tracker blocker for all tabs (Fase 9).
+    pub fn set_blocker_global_enabled(&self, enabled: bool) {
+        if let Ok(mut blocker) = self.blocker.lock() {
+            blocker.set_global_enabled(enabled);
+        }
+    }
+
+    /// Enables or disables the tracker blocker for one tab (Fase 9).
+    pub fn set_blocker_tab_enabled(&self, tab: TabId, enabled: bool) {
+        if let Ok(mut blocker) = self.blocker.lock() {
+            blocker.set_tab_enabled(tab, enabled);
+        }
+    }
+
+    /// Whether the tracker blocker applies to `tab` (Fase 9).
+    #[must_use]
+    pub fn blocker_enabled_for(&self, tab: TabId) -> bool {
+        match self.blocker.lock() {
+            Ok(blocker) => blocker.is_enabled_for(tab),
+            Err(_) => true,
+        }
+    }
+
+    /// Number of live HSTS entries (Fase 9; exposed for tests).
+    #[must_use]
+    pub fn hsts_len(&self) -> usize {
+        self.hsts.lock().map_or(0, |store| store.len())
+    }
+
+    /// CSP policies captured for `tab`'s current document, with the
+    /// document origin (Fase 9). `None` when the document sent no
+    /// policy or the tab is unknown.
+    #[must_use]
+    pub fn csp_for_tab(&self, tab: TabId) -> Option<(Origin, Vec<CspPolicy>)> {
+        match self.csp_policies.lock() {
+            Ok(policies) => policies.get(&tab).cloned(),
+            Err(_) => None,
+        }
+    }
+
+    /// Replaces `tab`'s captured CSP policies from a navigation
+    /// response (Fase 9). A response without CSP headers clears any
+    /// previous policy, matching a fresh document.
+    fn store_csp(&self, tab: TabId, response: &FetchResponse) {
+        let Some(origin) = Origin::from_url(&response.final_url) else {
+            return;
+        };
+        let values: Vec<&str> = response
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        let policies = parse_csp_headers(values.iter().copied());
+        if let Ok(mut stored) = self.csp_policies.lock() {
+            if policies.is_empty() {
+                stored.remove(&tab);
+            } else {
+                stored.insert(tab, (origin, policies));
+            }
+        }
+    }
+
+    /// Number of entries held by `tab`'s private cache (0 for normal
+    /// tabs). Exposed for lifecycle tests.
+    #[must_use]
+    pub fn private_cache_len(&self, tab: TabId) -> usize {
+        match self.private_caches.lock() {
+            Ok(caches) => caches.get(&tab).map_or(0, ByteLruCache::len),
+            Err(_) => 0,
+        }
     }
 
     /// Number of tabs with cookie jars.
@@ -384,6 +551,159 @@ impl TabbedNetClient {
             .await
     }
 
+    /// CORS-aware fetch for page-initiated requests (scripts calling
+    /// `fetch`/XHR).
+    ///
+    /// Same-origin requests reuse
+    /// [`TabbedNetClient::fetch_for_tab_ctx_same_origin`], so a
+    /// cross-origin redirect is still rejected before it is sent.
+    /// Cross-origin requests are SSRF-checked on every hop, preflighted
+    /// when non-simple, sent with the document `Origin`, and their
+    /// responses must pass [`cors_check_response`]. Cookies travel only
+    /// with [`CredentialsMode::Include`] and `Set-Cookie` is honored
+    /// only then. CORS responses bypass the response cache, so a
+    /// `Vary: Origin` mix-up cannot leak one origin's body to another.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] for transport/limit failures, and
+    /// [`NetError::Transport`] carrying the CORS reason when the
+    /// response or preflight is rejected.
+    pub async fn fetch_for_tab_cors(
+        &self,
+        tab: TabId,
+        request: &FetchRequest,
+        document_origin: &Origin,
+        credentials: CredentialsMode,
+        token: &CancellationToken,
+    ) -> Result<FetchResponse, NetError> {
+        // Fase 9: captured CSP `connect-src` gates page fetch/XHR on
+        // every hop target, same-origin included (checked once here
+        // for the initial URL; redirects re-enter through the inner
+        // loop's SSRF/origin gates only, a documented subset limit).
+        if let Some((csp_origin, policies)) = self.csp_for_tab(tab) {
+            if &csp_origin == document_origin {
+                let checker = CspChecker::new(&policies, document_origin);
+                if !checker.allows_connect(&request.url) {
+                    return Err(NetError::Transport(format!(
+                        "blocked by CSP connect-src: {}",
+                        request.url.host_str().unwrap_or("")
+                    )));
+                }
+            }
+        }
+        let same_origin_request =
+            Origin::from_url(&request.url).is_some_and(|origin| &origin == document_origin);
+        if same_origin_request {
+            return self
+                .fetch_for_tab_ctx_same_origin(
+                    tab,
+                    request,
+                    FetchContext::PageInitiated,
+                    token,
+                    &request.url,
+                )
+                .await;
+        }
+
+        let origin_value = serialize_origin(document_origin);
+        let mut current = request.clone();
+        let mut followed: u32 = 0;
+        loop {
+            if token.is_cancelled() {
+                return Err(NetError::Cancelled);
+            }
+            validate_http_url(&current.url)?;
+            validate_page_target(&current.url, &self.limits).await?;
+
+            if !is_simple_request(&current) {
+                let preflight = build_preflight_request(&current, &origin_value);
+                let raw_preflight = tokio::time::timeout(
+                    self.limits.request_timeout,
+                    self.transport.fetch(preflight),
+                )
+                .await
+                .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
+                let preflight_response = FetchResponse {
+                    status: raw_preflight.status,
+                    headers: raw_preflight.headers,
+                    body: Vec::new(),
+                    final_url: raw_preflight.final_url,
+                };
+                let requested = requested_header_names(&current);
+                cors_check_preflight(
+                    document_origin,
+                    credentials,
+                    current.method.as_str(),
+                    &requested,
+                    &preflight_response,
+                )
+                .map_err(cors_blocked)?;
+            }
+
+            let mut wire = current.clone();
+            wire.headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("origin") && !name.eq_ignore_ascii_case("cookie")
+            });
+            wire.headers
+                .push(("Origin".to_owned(), origin_value.clone()));
+            if credentials == CredentialsMode::Include {
+                let cookie_header = self.jars.header_for(tab, &current.url);
+                if !cookie_header.is_empty() {
+                    wire.headers.push(("Cookie".to_owned(), cookie_header));
+                }
+            }
+
+            let raw = tokio::time::timeout(self.limits.request_timeout, self.transport.fetch(wire))
+                .await
+                .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
+            if raw.body.len() > self.limits.max_response_bytes {
+                return Err(NetError::ResponseTooLarge {
+                    max: self.limits.max_response_bytes,
+                });
+            }
+            if credentials == CredentialsMode::Include {
+                for (name, value) in &raw.headers {
+                    if name.eq_ignore_ascii_case("set-cookie") {
+                        self.jars.set_from_header(tab, value, &raw.final_url)?;
+                    }
+                }
+            }
+
+            let response = FetchResponse {
+                status: raw.status,
+                headers: raw.headers,
+                body: raw.body,
+                final_url: raw.final_url,
+            };
+            cors_check_response(document_origin, credentials, &response).map_err(cors_blocked)?;
+
+            if !is_redirect_status(response.status) {
+                return Ok(response);
+            }
+            let Some(location) = response.header("location").map(str::to_owned) else {
+                return Ok(response);
+            };
+            if followed >= self.limits.max_redirects {
+                return Err(NetError::TooManyRedirects {
+                    max: self.limits.max_redirects,
+                });
+            }
+            let Some(target) = redirect_target(&response) else {
+                return Err(NetError::Transport(format!(
+                    "invalid redirect Location: {location}"
+                )));
+            };
+            validate_http_url(&target)?;
+            if credentials == CredentialsMode::Include && !same_origin(&current.url, &target) {
+                return Err(NetError::Transport(
+                    "CORS redirect to another origin with credentials blocked".to_owned(),
+                ));
+            }
+            current = next_request(&current, &response, target);
+            followed = followed.saturating_add(1);
+        }
+    }
+
     async fn fetch_for_tab_inner(
         &self,
         tab: TabId,
@@ -392,6 +712,7 @@ impl TabbedNetClient {
         token: Option<&CancellationToken>,
         allowed_origin: Option<&Url>,
     ) -> Result<FetchResponse, NetError> {
+        let mode = self.tab_mode(tab);
         let mut current = request.clone();
         let mut followed: u32 = 0;
         loop {
@@ -407,7 +728,30 @@ impl TabbedNetClient {
                     });
                 }
             }
+            // Fase 9: HSTS upgrade (after the same-origin gate so an
+            // http document origin still matches its pre-upgrade URL),
+            // then the tracker blocker for page subresources — before
+            // SSRF DNS resolution, so blocked hosts are never queried.
+            if current.url.scheme() == "http" {
+                if let Ok(store) = self.hsts.lock() {
+                    if let Some(upgraded) = store.upgrade_url(&current.url, now_unix_ms()) {
+                        current.url = upgraded;
+                    }
+                }
+            }
             if context == FetchContext::PageInitiated {
+                let blocked = match self.blocker.lock() {
+                    Ok(blocker) => {
+                        blocker.should_block(tab, &current.url, BlockerResource::Subresource)
+                    }
+                    Err(_) => false,
+                };
+                if blocked {
+                    return Err(NetError::Transport(format!(
+                        "blocked by tracker blocker: {}",
+                        current.url.host_str().unwrap_or("")
+                    )));
+                }
                 validate_page_target(&current.url, &self.limits).await?;
             }
             let hop_is_get = matches!(current.method, HttpMethod::Get);
@@ -426,19 +770,35 @@ impl TabbedNetClient {
 
             // Cache lookup (GET only); guard released before any await.
             // A hit is a final response: `put` never stores redirects.
+            // Private tabs read only their own cache.
             let cached_entry = if hop_is_get {
-                let mut cache = super::lock(&self.cache)?;
-                cache.get(&current.url, &snapshot_headers, now_unix_ms())
+                let now = now_unix_ms();
+                match mode {
+                    TabMode::Normal => {
+                        let mut cache = super::lock(&self.cache)?;
+                        cache.get(&current.url, &snapshot_headers, now)
+                    }
+                    TabMode::Private => match self.private_caches.lock() {
+                        Ok(mut caches) => caches
+                            .get_mut(&tab)
+                            .and_then(|cache| cache.get(&current.url, &snapshot_headers, now)),
+                        Err(_) => None,
+                    },
+                }
             } else {
                 None
             };
             if let Some(entry) = cached_entry {
-                return Ok(FetchResponse {
+                let response = FetchResponse {
                     status: entry.status,
                     headers: entry.headers,
                     body: entry.body,
                     final_url: entry.url,
-                });
+                };
+                if context == FetchContext::UserInitiated {
+                    self.store_csp(tab, &response);
+                }
+                return Ok(response);
             }
 
             let raw = tokio::time::timeout(self.limits.request_timeout, self.transport.fetch(wire))
@@ -455,6 +815,9 @@ impl TabbedNetClient {
                 if name.eq_ignore_ascii_case("set-cookie") {
                     self.jars.set_from_header(tab, value, &raw.final_url)?;
                 }
+            }
+            if let Ok(mut store) = self.hsts.lock() {
+                store.observe_headers(&raw.final_url, &raw.headers, now_unix_ms());
             }
 
             // Never cache redirects (a hit would short-circuit the loop),
@@ -481,8 +844,19 @@ impl TabbedNetClient {
                         stored_at_unix_ms: now_unix_ms(),
                         max_age_secs: max_age,
                     };
-                    let mut cache = super::lock(&self.cache)?;
-                    cache.put(entry, &snapshot_headers);
+                    match mode {
+                        TabMode::Normal => {
+                            let mut cache = super::lock(&self.cache)?;
+                            cache.put(entry, &snapshot_headers);
+                        }
+                        TabMode::Private => {
+                            if let Ok(mut caches) = self.private_caches.lock() {
+                                if let Some(cache) = caches.get_mut(&tab) {
+                                    cache.put(entry, &snapshot_headers);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -494,6 +868,9 @@ impl TabbedNetClient {
             };
 
             if !is_redirect_status(response.status) {
+                if context == FetchContext::UserInitiated {
+                    self.store_csp(tab, &response);
+                }
                 return Ok(response);
             }
             let Some(location) = response.header("location").map(str::to_owned) else {
@@ -1033,5 +1410,484 @@ mod tests {
             )
             .await;
         assert!(matches!(result, Err(NetError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn private_tab_cache_is_isolated_and_cleared_on_close() {
+        let cacheable = |body: &[u8]| {
+            raw(
+                200,
+                vec![("Cache-Control".to_owned(), "max-age=60".to_owned())],
+                body.to_vec(),
+                "https://example.com/a",
+            )
+        };
+        let (Some(first), Some(second)) = (cacheable(b"one"), cacheable(b"two")) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![first, second]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let private = TabId::new(1);
+        client.open_tab(private, TabMode::Private);
+        let Some(url) = parse_url("https://example.com/a") else {
+            return;
+        };
+
+        assert!(client
+            .fetch_for_tab(private, &FetchRequest::get(url.clone()))
+            .await
+            .is_ok());
+        // Second fetch is served by the tab's private cache.
+        assert!(client
+            .fetch_for_tab(private, &FetchRequest::get(url.clone()))
+            .await
+            .is_ok());
+        assert_eq!(transport.recorded().len(), 1);
+        assert_eq!(client.private_cache_len(private), 1);
+
+        assert!(client.close_tab(private));
+        assert_eq!(client.private_cache_len(private), 0);
+        assert_eq!(client.tab_mode(private), TabMode::Normal);
+
+        // Shared cache never saw the private response: a normal tab
+        // goes back to the transport.
+        let normal = TabId::new(2);
+        client.open_tab(normal, TabMode::Normal);
+        assert!(client
+            .fetch_for_tab(normal, &FetchRequest::get(url))
+            .await
+            .is_ok());
+        assert_eq!(transport.recorded().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn private_tab_cookies_are_dropped_on_close() {
+        let Some(set_cookie) = raw(
+            200,
+            vec![("Set-Cookie".to_owned(), "sid=secret; Path=/".to_owned())],
+            Vec::new(),
+            "https://example.com/set",
+        ) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![set_cookie]));
+        let client = TabbedNetClient::new(transport, ResourceLimits::default());
+        let tab = TabId::new(7);
+        client.open_tab(tab, TabMode::Private);
+        let (Some(set_url), Some(page)) = (
+            parse_url("https://example.com/set"),
+            parse_url("https://example.com/page"),
+        ) else {
+            return;
+        };
+        assert!(client
+            .fetch_for_tab(tab, &FetchRequest::get(set_url))
+            .await
+            .is_ok());
+        assert!(client.jars.header_for(tab, &page).contains("sid=secret"));
+
+        assert!(client.close_tab(tab));
+        assert_eq!(client.jars.header_for(tab, &page), "");
+        assert_eq!(client.tab_count(), 0);
+        assert_eq!(client.tab_mode(tab), TabMode::Normal);
+    }
+
+    fn cors_response(
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+    ) -> Option<super::super::RawHttpResponse> {
+        raw(status, headers, body.to_vec(), "http://8.8.8.8/data")
+    }
+
+    #[tokio::test]
+    async fn cors_fetch_rejects_missing_allow_origin() {
+        let Some(blocked) = cors_response(200, Vec::new(), b"secret") else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![blocked]));
+        let client = TabbedNetClient::new(transport, ResourceLimits::default());
+        let (Some(document), Some(target)) = (
+            parse_url("http://1.1.1.1/"),
+            parse_url("http://8.8.8.8/data"),
+        ) else {
+            return;
+        };
+        let Some(document_origin) = Origin::from_url(&document) else {
+            return;
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_cors(
+                TabId::new(1),
+                &FetchRequest::get(target),
+                &document_origin,
+                CredentialsMode::Omit,
+                &token,
+            )
+            .await;
+        assert!(matches!(result, Err(NetError::Transport(_))));
+    }
+
+    #[tokio::test]
+    async fn cors_fetch_allows_wildcard_response() {
+        let Some(allowed) = cors_response(
+            200,
+            vec![("Access-Control-Allow-Origin".to_owned(), "*".to_owned())],
+            b"data",
+        ) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![allowed]));
+        let client = TabbedNetClient::new(transport, ResourceLimits::default());
+        let (Some(document), Some(target)) = (
+            parse_url("http://1.1.1.1/"),
+            parse_url("http://8.8.8.8/data"),
+        ) else {
+            return;
+        };
+        let Some(document_origin) = Origin::from_url(&document) else {
+            return;
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_cors(
+                TabId::new(1),
+                &FetchRequest::get(target),
+                &document_origin,
+                CredentialsMode::Omit,
+                &token,
+            )
+            .await;
+        assert!(result.is_ok());
+        if let Ok(response) = result {
+            assert_eq!(response.body, b"data".to_vec());
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_is_sent_for_non_simple_request() {
+        let Some(preflight) = cors_response(
+            204,
+            vec![
+                (
+                    "Access-Control-Allow-Origin".to_owned(),
+                    "http://1.1.1.1".to_owned(),
+                ),
+                ("Access-Control-Allow-Methods".to_owned(), "PUT".to_owned()),
+                (
+                    "Access-Control-Allow-Headers".to_owned(),
+                    "x-token".to_owned(),
+                ),
+                ("Vary".to_owned(), "Origin".to_owned()),
+            ],
+            b"",
+        ) else {
+            return;
+        };
+        let Some(actual) = cors_response(
+            200,
+            vec![
+                (
+                    "Access-Control-Allow-Origin".to_owned(),
+                    "http://1.1.1.1".to_owned(),
+                ),
+                ("Vary".to_owned(), "Origin".to_owned()),
+            ],
+            b"ok",
+        ) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![preflight, actual]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let (Some(document), Some(target)) = (
+            parse_url("http://1.1.1.1/"),
+            parse_url("http://8.8.8.8/data"),
+        ) else {
+            return;
+        };
+        let Some(document_origin) = Origin::from_url(&document) else {
+            return;
+        };
+        let request = FetchRequest {
+            url: target,
+            method: HttpMethod::Put,
+            headers: vec![("X-Token".to_owned(), "abc".to_owned())],
+            body: Some(b"{}".to_vec()),
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_cors(
+                TabId::new(1),
+                &request,
+                &document_origin,
+                CredentialsMode::Omit,
+                &token,
+            )
+            .await;
+        assert!(result.is_ok());
+
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 2);
+        if let Some(preflight_request) = recorded.first() {
+            assert_eq!(preflight_request.method.as_str(), "OPTIONS");
+            assert_eq!(
+                preflight_request.header("access-control-request-method"),
+                Some("PUT")
+            );
+            assert_eq!(
+                preflight_request.header("access-control-request-headers"),
+                Some("x-token")
+            );
+            assert_eq!(preflight_request.header("origin"), Some("http://1.1.1.1"));
+        }
+        if let Some(actual_request) = recorded.get(1) {
+            assert_eq!(actual_request.method, HttpMethod::Put);
+            assert_eq!(actual_request.header("origin"), Some("http://1.1.1.1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_denial_blocks_actual_request() {
+        let Some(preflight) = cors_response(
+            204,
+            vec![
+                (
+                    "Access-Control-Allow-Origin".to_owned(),
+                    "http://1.1.1.1".to_owned(),
+                ),
+                ("Vary".to_owned(), "Origin".to_owned()),
+            ],
+            b"",
+        ) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![preflight]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let (Some(document), Some(target)) = (
+            parse_url("http://1.1.1.1/"),
+            parse_url("http://8.8.8.8/data"),
+        ) else {
+            return;
+        };
+        let Some(document_origin) = Origin::from_url(&document) else {
+            return;
+        };
+        let request = FetchRequest {
+            url: target,
+            method: HttpMethod::Put,
+            headers: Vec::new(),
+            body: None,
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_cors(
+                TabId::new(1),
+                &request,
+                &document_origin,
+                CredentialsMode::Omit,
+                &token,
+            )
+            .await;
+        assert!(matches!(result, Err(NetError::Transport(_))));
+        assert_eq!(transport.recorded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cors_same_origin_request_skips_preflight() {
+        let Some(ok) = raw(200, Vec::new(), b"same".to_vec(), "http://1.1.1.1/data") else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![ok]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let (Some(document), Some(target)) = (
+            parse_url("http://1.1.1.1/"),
+            parse_url("http://1.1.1.1/data"),
+        ) else {
+            return;
+        };
+        let Some(document_origin) = Origin::from_url(&document) else {
+            return;
+        };
+        let request = FetchRequest {
+            url: target,
+            method: HttpMethod::Put,
+            headers: Vec::new(),
+            body: None,
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_cors(
+                TabId::new(1),
+                &request,
+                &document_origin,
+                CredentialsMode::Omit,
+                &token,
+            )
+            .await;
+        assert!(result.is_ok());
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 1);
+        if let Some(sent) = recorded.first() {
+            assert_eq!(sent.method, HttpMethod::Put);
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_fetch_keeps_ssrf_guard() {
+        let Some(ok_response) = raw(200, Vec::new(), b"x".to_vec(), "http://127.0.0.1:9/x") else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![ok_response]));
+        let client = TabbedNetClient::new(transport, ResourceLimits::default());
+        let (Some(document), Some(target)) = (
+            parse_url("http://1.1.1.1/"),
+            parse_url("http://127.0.0.1:9/x"),
+        ) else {
+            return;
+        };
+        let Some(document_origin) = Origin::from_url(&document) else {
+            return;
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_cors(
+                TabId::new(1),
+                &FetchRequest::get(target),
+                &document_origin,
+                CredentialsMode::Omit,
+                &token,
+            )
+            .await;
+        assert!(matches!(result, Err(NetError::BlockedAddress(_))));
+    }
+
+    #[tokio::test]
+    async fn tracker_blocker_rejects_page_subresource_until_tab_disabled() {
+        let mock = MockHttpTransport::new();
+        if let Some(response) = raw(
+            200,
+            vec![("Content-Type".to_owned(), "text/javascript".to_owned())],
+            b"ad".to_vec(),
+            "https://doubleclick.net/ad.js",
+        ) {
+            mock.respond_with("https://doubleclick.net/ad.js", response);
+        }
+        let client = TabbedNetClient::new(Arc::new(mock), ResourceLimits::default());
+        let tab = TabId::new(3);
+        let Some(url) = parse_url("https://doubleclick.net/ad.js") else {
+            return;
+        };
+        let token = CancellationToken::new();
+        let blocked = client
+            .fetch_for_tab_ctx(
+                tab,
+                &FetchRequest::get(url.clone()),
+                FetchContext::PageInitiated,
+                &token,
+            )
+            .await;
+        assert!(matches!(
+            &blocked,
+            Err(NetError::Transport(message)) if message.contains("tracker blocker")
+        ));
+        client.set_blocker_tab_enabled(tab, false);
+        let allowed = client
+            .fetch_for_tab_ctx(
+                tab,
+                &FetchRequest::get(url),
+                FetchContext::PageInitiated,
+                &token,
+            )
+            .await;
+        // SSRF guard resolves the host; offline it may fail differently,
+        // but it must no longer be the blocker verdict.
+        if let Err(NetError::Transport(message)) = &allowed {
+            assert!(!message.contains("tracker blocker"), "got: {message}");
+        }
+        client.close_tab(tab);
+        assert!(client.blocker_enabled_for(tab));
+    }
+
+    #[tokio::test]
+    async fn hsts_header_upgrades_later_http_fetch() {
+        let mock = MockHttpTransport::new();
+        if let Some(response) = raw(
+            200,
+            vec![(
+                "Strict-Transport-Security".to_owned(),
+                "max-age=63072000".to_owned(),
+            )],
+            b"secure".to_vec(),
+            "https://example.com/",
+        ) {
+            mock.respond_with("https://example.com/", response);
+        }
+        let client = TabbedNetClient::new(Arc::new(mock), ResourceLimits::default());
+        let tab = TabId::new(4);
+        let (Some(https_url), Some(http_url)) = (
+            parse_url("https://example.com/"),
+            parse_url("http://example.com/"),
+        ) else {
+            return;
+        };
+        assert!(client
+            .fetch_for_tab(tab, &FetchRequest::get(https_url))
+            .await
+            .is_ok());
+        assert_eq!(client.hsts_len(), 1);
+        let upgraded = client
+            .fetch_for_tab(tab, &FetchRequest::get(http_url))
+            .await;
+        assert!(
+            upgraded.is_ok(),
+            "http fetch should upgrade to the mocked https URL"
+        );
+    }
+
+    #[tokio::test]
+    async fn csp_connect_src_blocks_page_fetch() {
+        let mock = MockHttpTransport::new();
+        if let Some(response) = raw(
+            200,
+            vec![(
+                "Content-Security-Policy".to_owned(),
+                "connect-src 'none'".to_owned(),
+            )],
+            b"page".to_vec(),
+            "https://1.1.1.1/page",
+        ) {
+            mock.respond_with("https://1.1.1.1/page", response);
+        }
+        let client = TabbedNetClient::new(Arc::new(mock), ResourceLimits::default());
+        let tab = TabId::new(5);
+        let (Some(document), Some(target)) = (
+            parse_url("https://1.1.1.1/page"),
+            parse_url("https://8.8.8.8/data"),
+        ) else {
+            return;
+        };
+        assert!(client
+            .fetch_for_tab(tab, &FetchRequest::get(document.clone()))
+            .await
+            .is_ok());
+        let Some(document_origin) = Origin::from_url(&document) else {
+            return;
+        };
+        assert!(client.csp_for_tab(tab).is_some());
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_cors(
+                tab,
+                &FetchRequest::get(target),
+                &document_origin,
+                CredentialsMode::Omit,
+                &token,
+            )
+            .await;
+        assert!(matches!(
+            &result,
+            Err(NetError::Transport(message)) if message.contains("connect-src")
+        ));
     }
 }

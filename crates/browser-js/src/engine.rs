@@ -11,14 +11,14 @@ use std::rc::Rc;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use browser_core::{NodeId, NodeKind, Url};
+use browser_core::{NodeId, NodeKind, Origin, Url};
 use rquickjs::{Context, Ctx, Runtime};
 
 use crate::prelude::{lock_shared, Shared};
 use crate::shadow::{resolve_handle, DomMutation, Handle, ShadowDom};
 use crate::{
     ControlSnapshot, JsEngine, JsError, JsFetchResult, JsHost, JsHostError, JsLimits, JsValue,
-    ScriptEngine,
+    ScriptEngine, StorageKind,
 };
 
 enum EngineMsg {
@@ -280,6 +280,46 @@ impl JsHost for NoopHost {
 
     fn set_focused_node(&mut self, _node: Option<NodeId>) -> Result<(), JsError> {
         Ok(())
+    }
+
+    fn storage_get(
+        &mut self,
+        _kind: StorageKind,
+        _origin: &Origin,
+        _key: &str,
+    ) -> Result<Option<String>, JsError> {
+        Ok(None)
+    }
+
+    fn storage_set(
+        &mut self,
+        _kind: StorageKind,
+        _origin: &Origin,
+        _key: &str,
+        _value: &str,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn storage_remove(
+        &mut self,
+        _kind: StorageKind,
+        _origin: &Origin,
+        _key: &str,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn storage_clear(&mut self, _kind: StorageKind, _origin: &Origin) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn storage_keys(
+        &mut self,
+        _kind: StorageKind,
+        _origin: &Origin,
+    ) -> Result<Vec<String>, JsError> {
+        Ok(Vec::new())
     }
 
     fn create_element(&mut self, _tag: &str) -> Result<NodeId, JsError> {
@@ -994,6 +1034,46 @@ mod tests {
         fn set_focused_node(&mut self, node: Option<NodeId>) -> Result<(), JsError> {
             lock_state(&self.state).focused = node;
             Ok(())
+        }
+
+        fn storage_get(
+            &mut self,
+            _kind: StorageKind,
+            _origin: &Origin,
+            _key: &str,
+        ) -> Result<Option<String>, JsError> {
+            Ok(None)
+        }
+
+        fn storage_set(
+            &mut self,
+            _kind: StorageKind,
+            _origin: &Origin,
+            _key: &str,
+            _value: &str,
+        ) -> Result<(), JsError> {
+            Ok(())
+        }
+
+        fn storage_remove(
+            &mut self,
+            _kind: StorageKind,
+            _origin: &Origin,
+            _key: &str,
+        ) -> Result<(), JsError> {
+            Ok(())
+        }
+
+        fn storage_clear(&mut self, _kind: StorageKind, _origin: &Origin) -> Result<(), JsError> {
+            Ok(())
+        }
+
+        fn storage_keys(
+            &mut self,
+            _kind: StorageKind,
+            _origin: &Origin,
+        ) -> Result<Vec<String>, JsError> {
+            Ok(Vec::new())
         }
 
         fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {

@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use browser_core::{NodeId, NodeKind, Url};
+use browser_core::{NodeId, NodeKind, Origin, Url};
 use browser_js::{
     ConsoleLevel, ControlSnapshot, FetchId, JsEngine, JsError, JsFetchResult, JsHost,
-    JsHostError, JsLimits, QuickJsEngine,
+    JsHostError, JsLimits, QuickJsEngine, StorageKind,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -85,6 +85,46 @@ impl JsHost for FuzzHost {
 
     fn set_focused_node(&mut self, _node: Option<NodeId>) -> Result<(), JsError> {
         Ok(())
+    }
+
+    fn storage_get(
+        &mut self,
+        _kind: StorageKind,
+        _origin: &Origin,
+        _key: &str,
+    ) -> Result<Option<String>, JsError> {
+        Ok(None)
+    }
+
+    fn storage_set(
+        &mut self,
+        _kind: StorageKind,
+        _origin: &Origin,
+        _key: &str,
+        _value: &str,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn storage_remove(
+        &mut self,
+        _kind: StorageKind,
+        _origin: &Origin,
+        _key: &str,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn storage_clear(&mut self, _kind: StorageKind, _origin: &Origin) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn storage_keys(
+        &mut self,
+        _kind: StorageKind,
+        _origin: &Origin,
+    ) -> Result<Vec<String>, JsError> {
+        Ok(Vec::new())
     }
 
     fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {

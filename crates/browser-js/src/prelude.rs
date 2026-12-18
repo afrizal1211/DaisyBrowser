@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
-use browser_core::{NodeId, Url};
+use browser_core::{NodeId, Origin, Url};
 use rquickjs::function::{Opt, Rest};
 use rquickjs::object::Accessor;
 use rquickjs::{Array, Ctx, Function, IntoJs, Object, Persistent, Promise, Value};
@@ -17,6 +17,7 @@ use rquickjs::{Array, Ctx, Function, IntoJs, Object, Persistent, Promise, Value}
 use crate::shadow::{Handle, ShadowDom};
 use crate::{
     ConsoleLevel, FetchId, JsError, JsFetchResponse, JsHost, JsHostError, JsLimits, JsValue,
+    StorageKind,
 };
 
 pub(crate) type SavedFunction = Persistent<Function<'static>>;
@@ -768,6 +769,110 @@ fn make_console<'js>(
     Ok(console)
 }
 
+fn make_storage<'js>(
+    ctx: &Ctx<'js>,
+    shared: &Rc<Mutex<Shared>>,
+    kind: StorageKind,
+) -> Result<Object<'js>, rquickjs::Error> {
+    let object = Object::new(ctx.clone())?;
+
+    let shared_get = Rc::clone(shared);
+    object.set(
+        "getItem",
+        Function::new(ctx.clone(), move |key: String| -> Option<String> {
+            let mut guard = lock_shared(&shared_get);
+            let origin = guard.current_origin.as_ref().and_then(Origin::from_url)?;
+            match guard.host.as_mut() {
+                Some(host) => host.storage_get(kind, &origin, &key).ok().flatten(),
+                None => None,
+            }
+        })?,
+    )?;
+
+    let shared_set = Rc::clone(shared);
+    object.set(
+        "setItem",
+        Function::new(ctx.clone(), move |key: String, value: String| {
+            let mut guard = lock_shared(&shared_set);
+            let origin = match guard.current_origin.as_ref().and_then(Origin::from_url) {
+                Some(origin) => origin,
+                None => return,
+            };
+            if let Some(host) = guard.host.as_mut() {
+                let _ = host.storage_set(kind, &origin, &key, &value);
+            }
+        })?,
+    )?;
+
+    let shared_remove = Rc::clone(shared);
+    object.set(
+        "removeItem",
+        Function::new(ctx.clone(), move |key: String| {
+            let mut guard = lock_shared(&shared_remove);
+            let origin = match guard.current_origin.as_ref().and_then(Origin::from_url) {
+                Some(origin) => origin,
+                None => return,
+            };
+            if let Some(host) = guard.host.as_mut() {
+                let _ = host.storage_remove(kind, &origin, &key);
+            }
+        })?,
+    )?;
+
+    let shared_clear = Rc::clone(shared);
+    object.set(
+        "clear",
+        Function::new(ctx.clone(), move || {
+            let mut guard = lock_shared(&shared_clear);
+            let origin = match guard.current_origin.as_ref().and_then(Origin::from_url) {
+                Some(origin) => origin,
+                None => return,
+            };
+            if let Some(host) = guard.host.as_mut() {
+                let _ = host.storage_clear(kind, &origin);
+            }
+        })?,
+    )?;
+
+    let shared_keys = Rc::clone(shared);
+    object.set(
+        "key",
+        Function::new(ctx.clone(), move |index: f64| -> Option<String> {
+            if !index.is_finite() || index < 0.0 {
+                return None;
+            }
+            let mut guard = lock_shared(&shared_keys);
+            let origin = guard.current_origin.as_ref().and_then(Origin::from_url)?;
+            let keys = match guard.host.as_mut() {
+                Some(host) => host.storage_keys(kind, &origin).ok().unwrap_or_default(),
+                None => Vec::new(),
+            };
+            keys.get(index as usize).cloned()
+        })?,
+    )?;
+
+    let shared_length = Rc::clone(shared);
+    object.prop(
+        "length",
+        Accessor::from(move || -> usize {
+            let mut guard = lock_shared(&shared_length);
+            let origin = match guard.current_origin.as_ref().and_then(Origin::from_url) {
+                Some(origin) => origin,
+                None => return 0,
+            };
+            match guard.host.as_mut() {
+                Some(host) => host
+                    .storage_keys(kind, &origin)
+                    .map(|keys| keys.len())
+                    .unwrap_or(0),
+                None => 0,
+            }
+        }),
+    )?;
+
+    Ok(object)
+}
+
 fn schedule_timer<'js>(
     ctx: &Ctx<'js>,
     shared: &Rc<Mutex<Shared>>,
@@ -810,6 +915,14 @@ fn install_inner<'js>(
     let globals = ctx.globals();
     globals.set("console", make_console(ctx, &shared, limits)?)?;
     globals.set("document", make_document(ctx, &shared)?)?;
+    globals.set(
+        "localStorage",
+        make_storage(ctx, &shared, StorageKind::Local)?,
+    )?;
+    globals.set(
+        "sessionStorage",
+        make_storage(ctx, &shared, StorageKind::Session)?,
+    )?;
     let shared_timeout = Rc::clone(&shared);
     globals.set(
         "setTimeout",

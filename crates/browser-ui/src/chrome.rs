@@ -5,7 +5,7 @@
 //! dimensions become zero, and bar heights are clamped to the viewport
 //! so every produced rectangle stays finite.
 
-use browser_core::{Color, Rect, Size, TabId};
+use browser_core::{Color, PermissionKind, Rect, Size, TabId};
 use browser_paint::{DisplayCommand, DisplayList};
 
 use crate::UiState;
@@ -28,6 +28,22 @@ pub struct ChromeGeometry {
     pub forward_button: Rect,
     /// Reload button.
     pub reload_button: Rect,
+    /// TLS/security status chip at the toolbar right edge.
+    pub security_status: Rect,
+    /// Tracker-blocker toggle next to the status chip.
+    pub blocker_toggle: Rect,
+    /// Private-mode badge (empty unless private mode is active).
+    pub private_badge: Rect,
+    /// Permission prompt panel (empty without a pending prompt).
+    pub permission_panel: Rect,
+    /// Allow button inside the permission prompt.
+    pub permission_allow: Rect,
+    /// Deny button inside the permission prompt.
+    pub permission_deny: Rect,
+    /// Tab-crashed fallback panel (empty while the tab is healthy).
+    pub crash_panel: Rect,
+    /// Reload control inside the tab-crashed fallback.
+    pub crash_reload: Rect,
     /// Status text strip at the bottom.
     pub status_bar: Rect,
 }
@@ -76,13 +92,91 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     let reload_button = Rect::new(pad + 2.0 * step, button_y, side, side);
 
     let address_x = reload_button.x + side + pad;
-    let address_w = (vw - address_x - pad).max(0.0);
+
+    // Right-aligned security cluster: private badge, blocker toggle,
+    // then the TLS status chip. Each control takes the space it needs
+    // and collapses to zero width on a viewport too narrow to hold it.
+    let security = state.security();
+    let mut right = (vw - pad).max(0.0);
+    let private_badge = if security.private {
+        let width = (side * 2.0).clamp(0.0, 72.0);
+        let badge = Rect::new((right - width).max(0.0), button_y, width, side);
+        right = (badge.x - pad).max(0.0);
+        badge
+    } else {
+        Rect::default()
+    };
+
+    let blocker_width = (side * 1.5).max(0.0);
+    let blocker_toggle = Rect::new(
+        (right - blocker_width).max(0.0),
+        button_y,
+        blocker_width,
+        side,
+    );
+    right = (blocker_toggle.x - pad).max(0.0);
+
+    // Split the leftover width between the status chip and the
+    // address bar so the omnibox never collapses for an indicator.
+    let status_width = ((right - address_x).max(0.0) * 0.5).min(96.0);
+    let security_status = Rect::new(
+        (right - status_width).max(0.0),
+        button_y,
+        status_width,
+        side,
+    );
+
+    let address_w = (security_status.x - pad - address_x).max(0.0);
     let address_bar = Rect::new(address_x, button_y, address_w, side);
 
     let status_bar = if vh < STATUS_BAR_HEIGHT {
         Rect::new(0.0, vh, vw, 0.0)
     } else {
         Rect::new(0.0, vh - STATUS_BAR_HEIGHT, vw, STATUS_BAR_HEIGHT)
+    };
+
+    let page_top = (toolbar_y + toolbar_h).min(vh);
+    let page_bottom = status_bar.y.max(page_top);
+    let page_height = (page_bottom - page_top).max(0.0);
+
+    let (permission_panel, permission_allow, permission_deny) = if security.permission.is_some() {
+        let panel_w = (vw - 2.0 * pad).clamp(0.0, 320.0);
+        let panel_h = page_height.min(112.0);
+        let panel_x = ((vw - panel_w) / 2.0).max(0.0);
+        let panel_y = page_top + ((page_height - panel_h) / 2.0).max(0.0);
+        let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+        let inset = pad.min(panel_h / 2.0);
+        let gap = 8.0_f32.min(panel_w / 4.0);
+        let button_w = ((panel_w - 2.0 * inset - gap) / 2.0).max(0.0);
+        let button_h = 28.0_f32.min((panel_h - 2.0 * inset).max(0.0));
+        let button_y = (panel.bottom() - inset - button_h).max(panel.y);
+        let allow = Rect::new(panel.x + inset, button_y, button_w, button_h);
+        let deny = Rect::new(allow.right() + gap, button_y, button_w, button_h);
+        (panel, allow, deny)
+    } else {
+        (Rect::default(), Rect::default(), Rect::default())
+    };
+
+    let (crash_panel, crash_reload) = if security.tab_crashed {
+        let panel_w = (vw - 2.0 * pad).clamp(0.0, 360.0);
+        let panel_h = page_height.min(104.0);
+        let panel_x = ((vw - panel_w) / 2.0).max(0.0);
+        let panel_y = page_top + ((page_height - panel_h) / 2.0).max(0.0);
+        let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+        let inset = pad.min(panel_h / 2.0);
+        let reload_w = (panel_w - 2.0 * inset).clamp(0.0, 140.0);
+        let reload_h = 28.0_f32.min((panel_h - 2.0 * inset).max(0.0));
+        let reload = Rect::new(
+            panel.x + (panel_w - reload_w) / 2.0,
+            (panel.bottom() - inset - reload_h).max(panel.y),
+            reload_w,
+            reload_h,
+        );
+        (panel, reload)
+    } else {
+        (Rect::default(), Rect::default())
     };
 
     ChromeGeometry {
@@ -92,6 +186,14 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
         back_button,
         forward_button,
         reload_button,
+        security_status,
+        blocker_toggle,
+        private_badge,
+        permission_panel,
+        permission_allow,
+        permission_deny,
+        crash_panel,
+        crash_reload,
         status_bar,
     }
 }
@@ -133,6 +235,20 @@ pub enum ChromeHit {
     Forward,
     /// Reload button.
     Reload,
+    /// TLS/security status chip.
+    SecurityStatus,
+    /// Tracker-blocker toggle.
+    BlockerToggle,
+    /// Private-mode badge.
+    PrivateBadge,
+    /// Allow button of the permission prompt.
+    PermissionAllow,
+    /// Deny button of the permission prompt.
+    PermissionDeny,
+    /// Body of the permission prompt (not a button).
+    PermissionPanel,
+    /// Reload control in the tab-crashed fallback.
+    CrashReload,
     /// Status bar strip.
     StatusBar,
     /// Toolbar area outside any control (not page content).
@@ -150,8 +266,9 @@ fn hittable(rect: Rect) -> bool {
 ///
 /// Returns `None` for non-finite points, for points outside the
 /// viewport, and for every point when the viewport is empty.
-/// Check order: buttons, address bar, status bar, tabs, empty tab
-/// strip, then the page.
+/// Check order: permission prompt controls, crashed-tab reload,
+/// toolbar security controls, navigation buttons, address bar,
+/// status bar, tabs, empty tab strip, then the page.
 #[must_use]
 pub fn hit_test_chrome(state: &UiState, viewport: Size, x: f32, y: f32) -> Option<ChromeHit> {
     if !x.is_finite() || !y.is_finite() {
@@ -166,6 +283,30 @@ pub fn hit_test_chrome(state: &UiState, viewport: Size, x: f32, y: f32) -> Optio
     }
 
     let geometry = chrome_geometry(state, viewport);
+
+    // The permission prompt sits above everything else.
+    if hittable(geometry.permission_allow) && geometry.permission_allow.contains(x, y) {
+        return Some(ChromeHit::PermissionAllow);
+    }
+    if hittable(geometry.permission_deny) && geometry.permission_deny.contains(x, y) {
+        return Some(ChromeHit::PermissionDeny);
+    }
+    if hittable(geometry.permission_panel) && geometry.permission_panel.contains(x, y) {
+        return Some(ChromeHit::PermissionPanel);
+    }
+    if hittable(geometry.crash_reload) && geometry.crash_reload.contains(x, y) {
+        return Some(ChromeHit::CrashReload);
+    }
+
+    if hittable(geometry.security_status) && geometry.security_status.contains(x, y) {
+        return Some(ChromeHit::SecurityStatus);
+    }
+    if hittable(geometry.blocker_toggle) && geometry.blocker_toggle.contains(x, y) {
+        return Some(ChromeHit::BlockerToggle);
+    }
+    if hittable(geometry.private_badge) && geometry.private_badge.contains(x, y) {
+        return Some(ChromeHit::PrivateBadge);
+    }
     if hittable(geometry.back_button) && geometry.back_button.contains(x, y) {
         return Some(ChromeHit::Back);
     }
@@ -219,6 +360,15 @@ fn char_budget(width: f32, inset: f32) -> usize {
         0
     } else {
         ((width - inset) / 7.0) as usize
+    }
+}
+
+/// Prompt text for one permission class.
+const fn permission_label(kind: PermissionKind) -> &'static str {
+    match kind {
+        PermissionKind::ClipboardRead => "Allow clipboard read?",
+        PermissionKind::ExternalScheme => "Open external app?",
+        PermissionKind::Download => "Allow download?",
     }
 }
 
@@ -381,6 +531,167 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         );
     }
 
+    // Security/privacy cluster: TLS status, blocker toggle, private badge.
+    let security = state.security();
+    let secure_text_color = if theme.dark {
+        Color::from_rgba(134, 239, 172, 255)
+    } else {
+        Color::from_rgba(21, 128, 61, 255)
+    };
+    let insecure_text_color = if theme.dark {
+        Color::from_rgba(252, 165, 165, 255)
+    } else {
+        Color::from_rgba(185, 28, 28, 255)
+    };
+    let private_text_color = if theme.dark {
+        Color::from_rgba(221, 214, 254, 255)
+    } else {
+        Color::from_rgba(76, 29, 149, 255)
+    };
+    let accent_fill = Color::from_rgba(theme.accent.r, theme.accent.g, theme.accent.b, 190);
+    let accent_text = if theme.dark {
+        Color::from_rgba(10, 14, 22, 255)
+    } else {
+        Color::from_rgba(255, 255, 255, 255)
+    };
+    // Translucent fills only: the glass stays see-through and no blur
+    // or opaque panel is drawn.
+    let overlay_fill = Color::from_rgba(tint_r, tint_g, tint_b, glass_alpha.min(200));
+    let control_fill = Color::from_rgba(
+        tint_r,
+        tint_g,
+        tint_b,
+        glass_alpha.saturating_add(24).min(210),
+    );
+
+    let status_chip = geometry.security_status;
+    if status_chip.width > 0.0 && status_chip.height > 0.0 {
+        push_rect(
+            &mut list,
+            status_chip,
+            status_chip.height / 2.0,
+            control_fill,
+        );
+        let (label, color) = if security.tls_secure {
+            ("Secure", secure_text_color)
+        } else {
+            ("Not secure", insecure_text_color)
+        };
+        push_text(
+            &mut list,
+            status_chip.x + 8.0,
+            status_chip.y + status_chip.height / 2.0 + 4.0,
+            label.to_owned(),
+            color,
+            11.0,
+        );
+    }
+
+    let blocker = geometry.blocker_toggle;
+    if blocker.width > 0.0 && blocker.height > 0.0 {
+        let fill = if security.blocker_enabled {
+            accent_fill
+        } else {
+            control_fill
+        };
+        let color = if security.blocker_enabled {
+            accent_text
+        } else {
+            text_color
+        };
+        push_rect(&mut list, blocker, blocker.height / 2.0, fill);
+        push_text(
+            &mut list,
+            blocker.x + 7.0,
+            blocker.y + blocker.height / 2.0 + 4.0,
+            "Block".to_owned(),
+            color,
+            10.0,
+        );
+    }
+
+    let badge = geometry.private_badge;
+    if security.private && badge.width > 0.0 && badge.height > 0.0 {
+        let fill = Color::from_rgba(theme.accent.r, theme.accent.g, theme.accent.b, 110);
+        push_rect(&mut list, badge, badge.height / 2.0, fill);
+        push_text(
+            &mut list,
+            badge.x + 8.0,
+            badge.y + badge.height / 2.0 + 4.0,
+            "Private".to_owned(),
+            private_text_color,
+            11.0,
+        );
+    }
+
+    // Tab-crashed fallback: message plus a reload control.
+    if security.tab_crashed && geometry.crash_panel.width > 0.0 {
+        let panel = geometry.crash_panel;
+        push_rect(&mut list, panel, 12.0, overlay_fill);
+        push_text(
+            &mut list,
+            panel.x + 16.0,
+            panel.y + 28.0,
+            "Tab crashed - Reload".to_owned(),
+            text_color,
+            14.0,
+        );
+        let reload = geometry.crash_reload;
+        if reload.width > 0.0 && reload.height > 0.0 {
+            push_rect(&mut list, reload, reload.height / 2.0, accent_fill);
+            push_text(
+                &mut list,
+                reload.x + 12.0,
+                reload.y + reload.height / 2.0 + 4.0,
+                "Reload".to_owned(),
+                accent_text,
+                12.0,
+            );
+        }
+    }
+
+    // Permission prompt: minimal glass panel with Allow/Deny.
+    if let Some(kind) = security.permission {
+        if geometry.permission_panel.width > 0.0 {
+            let panel = geometry.permission_panel;
+            push_rect(&mut list, panel, 12.0, overlay_fill);
+            push_text(
+                &mut list,
+                panel.x + 16.0,
+                panel.y + 26.0,
+                permission_label(kind).to_owned(),
+                text_color,
+                13.0,
+            );
+
+            let allow = geometry.permission_allow;
+            if allow.width > 0.0 && allow.height > 0.0 {
+                push_rect(&mut list, allow, allow.height / 2.0, accent_fill);
+                push_text(
+                    &mut list,
+                    allow.x + 10.0,
+                    allow.y + allow.height / 2.0 + 4.0,
+                    "Allow".to_owned(),
+                    accent_text,
+                    12.0,
+                );
+            }
+
+            let deny = geometry.permission_deny;
+            if deny.width > 0.0 && deny.height > 0.0 {
+                push_rect(&mut list, deny, deny.height / 2.0, control_fill);
+                push_text(
+                    &mut list,
+                    deny.x + 10.0,
+                    deny.y + deny.height / 2.0 + 4.0,
+                    "Deny".to_owned(),
+                    text_color,
+                    12.0,
+                );
+            }
+        }
+    }
+
     // Status bar: top hairline and status text.
     let status = geometry.status_bar;
     if status.height >= 1.0 && status.width > 0.0 {
@@ -430,6 +741,24 @@ mod tests {
         list.commands().iter().any(|command| match command {
             DisplayCommand::TextRun { color, .. } => *color == wanted,
             _ => false,
+        })
+    }
+
+    fn rect_center(rect: Rect) -> (f32, f32) {
+        (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    fn has_text(list: &DisplayList, wanted: &str) -> bool {
+        list.commands().iter().any(|command| match command {
+            DisplayCommand::TextRun { text, .. } => text.as_str() == wanted,
+            _ => false,
+        })
+    }
+
+    fn rect_color(list: &DisplayList, wanted: Rect) -> Option<Color> {
+        list.commands().iter().find_map(|command| match command {
+            DisplayCommand::RoundedRect { rect, color, .. } if *rect == wanted => Some(*color),
+            _ => None,
         })
     }
 
@@ -534,5 +863,243 @@ mod tests {
             _ => false,
         });
         assert!(has_ellipsis);
+    }
+
+    #[test]
+    fn privacy_indicators_render_and_hit() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        {
+            let security = state.security_mut();
+            security.private = true;
+            security.blocker_enabled = true;
+            security.tls_secure = true;
+        }
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.private_badge.width > 0.0);
+        assert!(geometry.blocker_toggle.width > 0.0);
+        assert!(geometry.security_status.width > 0.0);
+
+        let (px, py) = rect_center(geometry.private_badge);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, px, py),
+            Some(ChromeHit::PrivateBadge)
+        );
+        let (bx, by) = rect_center(geometry.blocker_toggle);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, bx, by),
+            Some(ChromeHit::BlockerToggle)
+        );
+        let (sx, sy) = rect_center(geometry.security_status);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, sx, sy),
+            Some(ChromeHit::SecurityStatus)
+        );
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "Private"));
+        assert!(has_text(&list, "Block"));
+        assert!(has_text(&list, "Secure"));
+    }
+
+    #[test]
+    fn tls_status_text_switches_when_insecure() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        let viewport = Size::new(800.0, 600.0);
+        state.security_mut().tls_secure = false;
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "Not secure"));
+        assert!(!has_text(&list, "Secure"));
+    }
+
+    #[test]
+    fn blocker_indicator_reflects_enabled_state() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        let disabled = rect_color(
+            &build_chrome_display_list(&state, viewport),
+            geometry.blocker_toggle,
+        );
+        state.security_mut().blocker_enabled = true;
+        let enabled = rect_color(
+            &build_chrome_display_list(&state, viewport),
+            geometry.blocker_toggle,
+        );
+        assert!(disabled.is_some());
+        assert!(enabled.is_some());
+        assert_ne!(disabled, enabled);
+    }
+
+    #[test]
+    fn permission_prompt_renders_and_hits() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        state.security_mut().permission = Some(PermissionKind::Download);
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.permission_panel.width > 0.0);
+        assert!(geometry.permission_allow.width > 0.0);
+        assert!(geometry.permission_deny.width > 0.0);
+
+        let (ax, ay) = rect_center(geometry.permission_allow);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, ax, ay),
+            Some(ChromeHit::PermissionAllow)
+        );
+        let (dx, dy) = rect_center(geometry.permission_deny);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, dx, dy),
+            Some(ChromeHit::PermissionDeny)
+        );
+        assert_eq!(
+            hit_test_chrome(
+                &state,
+                viewport,
+                geometry.permission_panel.x + geometry.permission_panel.width / 2.0,
+                geometry.permission_panel.y + 8.0
+            ),
+            Some(ChromeHit::PermissionPanel)
+        );
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "Allow download?"));
+        assert!(has_text(&list, "Allow"));
+        assert!(has_text(&list, "Deny"));
+    }
+
+    #[test]
+    fn crashed_tab_fallback_renders_and_hits() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        state.security_mut().tab_crashed = true;
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.crash_panel.width > 0.0);
+        assert!(geometry.crash_reload.width > 0.0);
+
+        let (rx, ry) = rect_center(geometry.crash_reload);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, rx, ry),
+            Some(ChromeHit::CrashReload)
+        );
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "Tab crashed - Reload"));
+        assert!(has_text(&list, "Reload"));
+    }
+
+    #[test]
+    fn security_status_contrast_tracks_theme() {
+        let (mut dark_state, _dark_id) = state_with_one_tab(ChromeTheme::default());
+        let (mut light_state, _light_id) = state_with_one_tab(ChromeTheme::light());
+        dark_state.security_mut().tls_secure = true;
+        light_state.security_mut().tls_secure = true;
+        let viewport = Size::new(800.0, 600.0);
+        let dark_list = build_chrome_display_list(&dark_state, viewport);
+        let light_list = build_chrome_display_list(&light_state, viewport);
+        assert!(has_text_color(
+            &dark_list,
+            Color::from_rgba(134, 239, 172, 255)
+        ));
+        assert!(has_text_color(
+            &light_list,
+            Color::from_rgba(21, 128, 61, 255)
+        ));
+    }
+
+    #[test]
+    fn overlays_stay_translucent_without_blur() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        {
+            let security = state.security_mut();
+            security.private = true;
+            security.blocker_enabled = true;
+            security.permission = Some(PermissionKind::ClipboardRead);
+            security.tab_crashed = true;
+        }
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        let list = build_chrome_display_list(&state, viewport);
+        for rect in [
+            geometry.permission_panel,
+            geometry.permission_allow,
+            geometry.crash_panel,
+            geometry.crash_reload,
+            geometry.blocker_toggle,
+            geometry.private_badge,
+        ] {
+            if let Some(color) = rect_color(&list, rect) {
+                assert!(color.a < 255);
+            }
+        }
+        let has_blur = list
+            .commands()
+            .iter()
+            .any(|command| matches!(command, DisplayCommand::BoxShadow { .. }));
+        assert!(!has_blur);
+    }
+
+    #[test]
+    fn overlay_geometry_empty_without_prompt_or_crash() {
+        let (state, _id) = state_with_one_tab(ChromeTheme::default());
+        let geometry = chrome_geometry(&state, Size::new(800.0, 600.0));
+        assert_eq!(geometry.private_badge, Rect::default());
+        assert_eq!(geometry.permission_panel, Rect::default());
+        assert_eq!(geometry.permission_allow, Rect::default());
+        assert_eq!(geometry.permission_deny, Rect::default());
+        assert_eq!(geometry.crash_panel, Rect::default());
+        assert_eq!(geometry.crash_reload, Rect::default());
+    }
+
+    #[test]
+    fn tiny_viewport_with_all_overlays_stays_finite() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        {
+            let security = state.security_mut();
+            security.private = true;
+            security.permission = Some(PermissionKind::ExternalScheme);
+            security.tab_crashed = true;
+        }
+        let viewport = Size::new(4.0, 4.0);
+        let geometry = chrome_geometry(&state, viewport);
+        for rect in [
+            geometry.tab_bar,
+            geometry.toolbar,
+            geometry.address_bar,
+            geometry.back_button,
+            geometry.forward_button,
+            geometry.reload_button,
+            geometry.security_status,
+            geometry.blocker_toggle,
+            geometry.private_badge,
+            geometry.permission_panel,
+            geometry.permission_allow,
+            geometry.permission_deny,
+            geometry.crash_panel,
+            geometry.crash_reload,
+            geometry.status_bar,
+        ] {
+            assert!(rect.x.is_finite());
+            assert!(rect.y.is_finite());
+            assert!(rect.width.is_finite());
+            assert!(rect.height.is_finite());
+            assert!(rect.width >= 0.0);
+            assert!(rect.height >= 0.0);
+        }
+        let list = build_chrome_display_list(&state, viewport);
+        for command in list.commands() {
+            match command {
+                DisplayCommand::RoundedRect { rect, .. } => {
+                    assert!(rect.x.is_finite());
+                    assert!(rect.y.is_finite());
+                }
+                DisplayCommand::TextRun { x, y, .. } => {
+                    assert!(x.is_finite());
+                    assert!(y.is_finite());
+                }
+                _ => {}
+            }
+        }
+        assert!(hit_test_chrome(&state, viewport, 1.0, 1.0).is_some());
+        assert_eq!(hit_test_chrome(&state, viewport, f32::INFINITY, 1.0), None);
     }
 }

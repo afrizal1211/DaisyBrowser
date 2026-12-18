@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use browser_core::{Color, ResourceId, TabId, Url};
+use browser_core::{Color, PermissionKind, ResourceId, TabId, Url};
 use browser_paint::{DisplayList, FrameStatus};
 use thiserror::Error;
 
@@ -228,6 +228,21 @@ pub struct TabSummary {
     pub favicon: Option<ResourceId>,
 }
 
+/// Security and privacy indicators for the active tab.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SecurityState {
+    /// Private/incognito tab.
+    pub private: bool,
+    /// Tracker blocker enabled.
+    pub blocker_enabled: bool,
+    /// TLS is valid for the committed page.
+    pub tls_secure: bool,
+    /// Pending permission prompt.
+    pub permission: Option<PermissionKind>,
+    /// The tab crashed and needs a reload.
+    pub tab_crashed: bool,
+}
+
 /// Scroll position of one page surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScrollState {
@@ -331,6 +346,19 @@ pub enum UiAction {
         /// Viewport y in pixels.
         y: f32,
     },
+    /// Toggle the tracker blocker for the active tab.
+    ToggleBlocker,
+    /// Toggle private mode for a new tab.
+    TogglePrivate,
+    /// Answer a permission prompt.
+    PermissionDecision {
+        /// Permission being answered.
+        kind: PermissionKind,
+        /// User decision.
+        allow: bool,
+    },
+    /// Reload a crashed tab.
+    ReloadCrashedTab,
 }
 
 /// Whole chrome state (no rendering performed here).
@@ -344,6 +372,7 @@ pub struct UiState {
     layout: ChromeLayout,
     backend: BackendKind,
     gpu_preference: GpuPreference,
+    security: SecurityState,
     next_tab_id: u64,
 }
 
@@ -366,8 +395,20 @@ impl UiState {
             layout: ChromeLayout::default(),
             backend: BackendKind::Cpu,
             gpu_preference: GpuPreference::LowPower,
+            security: SecurityState::default(),
             next_tab_id: 1,
         }
+    }
+
+    /// Current security/privacy indicators.
+    #[must_use]
+    pub const fn security(&self) -> &SecurityState {
+        &self.security
+    }
+
+    /// Mutable security/privacy indicators.
+    pub fn security_mut(&mut self) -> &mut SecurityState {
+        &mut self.security
     }
 
     /// Allocates a fresh tab id (monotonic, skips user-assigned ids).

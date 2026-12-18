@@ -18,12 +18,20 @@ use std::time::Duration;
 use browser_core::{DecodedImage, FetchRequest, FetchResponse, ResourceLimits, Url};
 use thiserror::Error;
 
+/// Tracker host blocker (Fase 9).
+pub mod blocker;
 /// Byte-bounded LRU response cache (Fase 1).
 pub mod cache;
 /// Manual redirect loop and per-tab client (Fase 1).
 pub mod client;
 /// Per-tab cookie isolation (Fase 1).
 pub mod cookie_jar;
+/// CORS preflight/response checks for page-initiated fetch (Fase 9).
+pub mod cors;
+/// Content-Security-Policy parser and checker (Fase 9).
+pub mod csp;
+/// In-memory HSTS upgrade store (Fase 9).
+pub mod hsts;
 /// `image`-crate decoder with pre-allocation dimension guards (Fase 1).
 pub mod image_decoder;
 /// Production `reqwest` (rustls) transport (Fase 1).

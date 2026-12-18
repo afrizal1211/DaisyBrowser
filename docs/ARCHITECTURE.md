@@ -425,6 +425,16 @@ are the explicit methods on `JsHost`.
   phase, so `<svg>` content does not paint yet. Adding one later must
   keep strict XML/entity-expansion and output-size caps.
 
+## Process-sandbox stretch (Fase 9)
+
+Thread-level isolation plus per-origin state is the current fault boundary.
+A stronger Linux-only option is a helper process restricted with
+`landlock` (filesystem/network path rules), `seccomp-bpf` (syscall allowlist),
+and namespaces. That would improve crash and compromise containment, but it
+adds IPC, Windows fallback, startup cost, and a large test matrix. It is not
+part of Fase 9; the phase keeps `catch_unwind`/worker-thread containment and
+documents process isolation as a separate stretch.
+
 ## Security notes
 
 - `browser-net::validate_http_url` accepts only `http` and `https` URLs with
