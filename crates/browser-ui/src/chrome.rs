@@ -1756,8 +1756,11 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         }
     }
 
-    // Status bar: top hairline and status text.
+    // Status bar: background fill, top hairline, and status text.
     let status = geometry.status_bar;
+    if status.height > 0.0 && status.width > 0.0 {
+        push_rect(&mut list, status, 0.0, tint);
+    }
     if status.height >= 1.0 && status.width > 0.0 {
         let strip = Rect::new(status.x, status.y, status.width, 1.0);
         push_rect(&mut list, strip, 0.0, hairline);

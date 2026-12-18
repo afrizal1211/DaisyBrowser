@@ -1631,10 +1631,19 @@ impl NavTransport for ChannelNavTransport {
     }
 }
 
-fn translate_commands(commands: &[DisplayCommand], dy: f32) -> Vec<DisplayCommand> {
-    #[allow(unreachable_patterns)]
-    fn shifted_rect(rect: browser_core::Rect, dy: f32) -> browser_core::Rect {
-        browser_core::Rect::new(rect.x, rect.y + dy, rect.width, rect.height)
+/// Scales page commands by `zoom` and shifts them below the
+/// chrome (`dy`). Every variant is transformed — radii, border
+/// widths, and shadow blur scale with the geometry; text scales
+/// by font size so shaped glyphs re-rasterize at the zoom level.
+#[allow(unreachable_patterns)]
+fn translate_commands(commands: &[DisplayCommand], dy: f32, zoom: f32) -> Vec<DisplayCommand> {
+    fn scaled_rect(rect: browser_core::Rect, dy: f32, zoom: f32) -> browser_core::Rect {
+        browser_core::Rect::new(
+            rect.x * zoom,
+            rect.y * zoom + dy,
+            rect.width * zoom,
+            rect.height * zoom,
+        )
     }
     commands
         .iter()
@@ -1644,8 +1653,37 @@ fn translate_commands(commands: &[DisplayCommand], dy: f32) -> Vec<DisplayComman
                 radius,
                 color,
             } => DisplayCommand::RoundedRect {
-                rect: shifted_rect(*rect, dy),
-                radius: *radius,
+                rect: scaled_rect(*rect, dy, zoom),
+                radius: radius * zoom,
+                color: *color,
+            },
+            DisplayCommand::RoundedRectRadii { rect, radii, color } => {
+                DisplayCommand::RoundedRectRadii {
+                    rect: scaled_rect(*rect, dy, zoom),
+                    radii: radii.map(|r| r * zoom),
+                    color: *color,
+                }
+            }
+            DisplayCommand::BorderSides {
+                rect,
+                widths,
+                colors,
+                radii,
+            } => DisplayCommand::BorderSides {
+                rect: scaled_rect(*rect, dy, zoom),
+                widths: widths.map(|w| w * zoom),
+                colors: *colors,
+                radii: radii.map(|r| r * zoom),
+            },
+            DisplayCommand::BoxShadow {
+                rect,
+                radius,
+                blur,
+                color,
+            } => DisplayCommand::BoxShadow {
+                rect: scaled_rect(*rect, dy, zoom),
+                radius: radius * zoom,
+                blur: blur * zoom,
                 color: *color,
             },
             DisplayCommand::TextRun {
@@ -1655,27 +1693,36 @@ fn translate_commands(commands: &[DisplayCommand], dy: f32) -> Vec<DisplayComman
                 color,
                 font_size,
             } => DisplayCommand::TextRun {
-                x: *x,
-                y: y + dy,
+                x: x * zoom,
+                y: y * zoom + dy,
                 text: text.clone(),
                 color: *color,
-                font_size: *font_size,
+                font_size: font_size * zoom,
             },
             DisplayCommand::Image {
                 dest,
                 resource,
                 opacity,
             } => DisplayCommand::Image {
-                dest: shifted_rect(*dest, dy),
+                dest: scaled_rect(*dest, dy, zoom),
                 resource: *resource,
                 opacity: *opacity,
             },
             DisplayCommand::PushClip { rect } => DisplayCommand::PushClip {
-                rect: shifted_rect(*rect, dy),
+                rect: scaled_rect(*rect, dy, zoom),
             },
+            DisplayCommand::PopClip => DisplayCommand::PopClip,
+            // DisplayCommand is #[non_exhaustive]: future variants
+            // pass through unscaled rather than failing to compile.
             other => other.clone(),
         })
         .collect()
+}
+
+/// Zoom factor from the daily-driver percent, clamped to the
+/// range the zoom shortcuts can produce (with headroom).
+fn zoom_factor(state: &UiState) -> f32 {
+    (state.daily().zoom_percent as f32 / 100.0).clamp(0.25, 5.0)
 }
 
 fn element_tag(doc: &browser_dom::Document, node: NodeId) -> Option<String> {
@@ -2867,7 +2914,9 @@ impl WindowDelegate for AppDelegate {
             viewport.width,
             (viewport.height - dy - STATUS_BAR_HEIGHT).max(0.0),
         );
-        self.ensure_layout(page_viewport);
+        let zoom = zoom_factor(state);
+        let layout_viewport = Size::new(page_viewport.width / zoom, page_viewport.height / zoom);
+        self.ensure_layout(layout_viewport);
         // Page first, chrome last: the chrome bars and permission/crash
         // overlays must paint above page content.
         let mut list = browser_paint::DisplayList::new();
@@ -2881,7 +2930,7 @@ impl WindowDelegate for AppDelegate {
                         rect: Rect::new(0.0, dy, viewport.width, page_viewport.height),
                     });
                 }
-                for command in translate_commands(page.surface.display_list.commands(), dy) {
+                for command in translate_commands(page.surface.display_list.commands(), dy, zoom) {
                     list.push(command);
                 }
                 if clipped {
@@ -2895,7 +2944,7 @@ impl WindowDelegate for AppDelegate {
             }
             None => (
                 state.active_tab_id().unwrap_or_else(|| TabId::new(0)),
-                self.scroller.to_scroll_state(page_viewport.height),
+                self.scroller.to_scroll_state(layout_viewport.height),
                 std::collections::BTreeMap::new(),
             ),
         };
@@ -2922,8 +2971,10 @@ impl WindowDelegate for AppDelegate {
         let layout_tree = page.layout_tree.clone();
         // Window coords include the chrome strip at top; page content
         // is translated down by the chrome height in build_frame.
-        let doc_y = y - state.layout().total_height() + self.scroller.offset();
-        let Some(node) = layout_tree.hit_test(x, doc_y) else {
+        let zoom = zoom_factor(state);
+        let doc_x = x / zoom;
+        let doc_y = (y - state.layout().total_height()) / zoom + self.scroller.offset();
+        let Some(node) = layout_tree.hit_test(doc_x, doc_y) else {
             return;
         };
         let (tag, input_type) = match doc_arc.lock() {
@@ -3203,8 +3254,8 @@ impl WindowDelegate for AppDelegate {
         }
     }
 
-    fn scroll(&mut self, _state: &UiState, delta: f32) {
-        self.scroller.scroll_by(delta);
+    fn scroll(&mut self, state: &UiState, delta: f32) {
+        self.scroller.scroll_by(delta / zoom_factor(state));
     }
 
     fn action(&mut self, state: &mut UiState, action: &UiAction) {
@@ -4631,6 +4682,98 @@ mod stop_regression_tests {
         };
         assert!(is_media_url(&video));
         assert!(!is_media_url(&page));
+    }
+
+    #[test]
+    fn translate_commands_scales_every_variant() {
+        let color = browser_core::Color::from_rgba(1, 2, 3, 255);
+        let commands = vec![
+            DisplayCommand::RoundedRect {
+                rect: Rect::new(10.0, 20.0, 30.0, 40.0),
+                radius: 4.0,
+                color,
+            },
+            DisplayCommand::RoundedRectRadii {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                radii: [1.0, 2.0, 3.0, 4.0],
+                color,
+            },
+            DisplayCommand::BorderSides {
+                rect: Rect::new(5.0, 5.0, 20.0, 20.0),
+                widths: [1.0, 2.0, 1.0, 2.0],
+                colors: [color; 4],
+                radii: [2.0; 4],
+            },
+            DisplayCommand::BoxShadow {
+                rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+                radius: 2.0,
+                blur: 6.0,
+                color,
+            },
+            DisplayCommand::TextRun {
+                x: 7.0,
+                y: 9.0,
+                text: "hi".to_owned(),
+                color,
+                font_size: 16.0,
+            },
+            DisplayCommand::PushClip {
+                rect: Rect::new(0.0, 0.0, 100.0, 50.0),
+            },
+            DisplayCommand::PopClip,
+        ];
+        let out = translate_commands(&commands, 100.0, 2.0);
+        assert_eq!(
+            out[0],
+            DisplayCommand::RoundedRect {
+                rect: Rect::new(20.0, 140.0, 60.0, 80.0),
+                radius: 8.0,
+                color,
+            }
+        );
+        assert_eq!(
+            out[1],
+            DisplayCommand::RoundedRectRadii {
+                rect: Rect::new(0.0, 100.0, 20.0, 20.0),
+                radii: [2.0, 4.0, 6.0, 8.0],
+                color,
+            }
+        );
+        assert_eq!(
+            out[2],
+            DisplayCommand::BorderSides {
+                rect: Rect::new(10.0, 110.0, 40.0, 40.0),
+                widths: [2.0, 4.0, 2.0, 4.0],
+                colors: [color; 4],
+                radii: [4.0; 4],
+            }
+        );
+        assert_eq!(
+            out[3],
+            DisplayCommand::BoxShadow {
+                rect: Rect::new(0.0, 100.0, 16.0, 16.0),
+                radius: 4.0,
+                blur: 12.0,
+                color,
+            }
+        );
+        assert_eq!(
+            out[4],
+            DisplayCommand::TextRun {
+                x: 14.0,
+                y: 118.0,
+                text: "hi".to_owned(),
+                color,
+                font_size: 32.0,
+            }
+        );
+        assert_eq!(
+            out[5],
+            DisplayCommand::PushClip {
+                rect: Rect::new(0.0, 100.0, 200.0, 100.0),
+            }
+        );
+        assert_eq!(out[6], DisplayCommand::PopClip);
     }
 
     #[test]
