@@ -93,6 +93,19 @@ pub trait WindowDelegate: Send {
     /// Handles a click on the page surface at viewport coordinates.
     fn content_click(&mut self, state: &UiState, x: f32, y: f32);
 
+    /// Primary button pressed on the page. Default preserves the
+    /// legacy press-to-click behavior; apps with text selection
+    /// override to defer the click until release.
+    fn page_press(&mut self, state: &UiState, x: f32, y: f32) {
+        self.content_click(state, x, y);
+    }
+
+    /// Pointer dragged over the page while the primary button is held.
+    fn page_drag(&mut self, _state: &UiState, _x: f32, _y: f32) {}
+
+    /// Primary button released on the page after `page_press`.
+    fn page_release(&mut self, _state: &UiState, _x: f32, _y: f32) {}
+
     /// Handles a wheel scroll delta in pixels (positive scrolls down).
     fn scroll(&mut self, state: &UiState, delta: f32);
 
@@ -327,6 +340,7 @@ where
         editor: AddressBarEditor::new(),
         modifiers: ModifiersState::default(),
         last_cursor: None,
+        page_dragging: false,
         drag_tab: None,
         window_title: "Daisy".to_owned(),
         last_presented: None,
@@ -377,6 +391,8 @@ struct WindowHandler<P> {
     modifiers: ModifiersState,
     /// Last known cursor position in physical pixels.
     last_cursor: Option<(f64, f64)>,
+    /// A page press is being tracked for drag selection.
+    page_dragging: bool,
     /// Last OS window title pushed (avoids resetting it every frame).
     window_title: String,
     /// Last presented display list; identical frames skip repaint.
@@ -733,7 +749,8 @@ impl<P> WindowHandler<P> {
             }
             Some(ChromeHit::Page) => {
                 self.state.set_focus(ChromeFocus::Page);
-                self.delegate.content_click(&self.state, x as f32, y as f32);
+                self.page_dragging = true;
+                self.delegate.page_press(&self.state, x as f32, y as f32);
             }
             Some(ChromeHit::SecurityStatus) => self.toggle_tls_info(),
             Some(ChromeHit::TabBarEmpty) => {
@@ -901,6 +918,11 @@ where
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor = Some((position.x, position.y));
+                if self.page_dragging {
+                    self.delegate
+                        .page_drag(&self.state, position.x as f32, position.y as f32);
+                    self.request_redraw();
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -917,6 +939,11 @@ where
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.page_dragging {
+                    self.page_dragging = false;
+                    let (x, y) = self.last_cursor.unwrap_or((0.0, 0.0));
+                    self.delegate.page_release(&self.state, x as f32, y as f32);
+                }
                 self.finish_tab_drag();
                 self.request_redraw();
             }
@@ -994,6 +1021,7 @@ mod tests {
             editor: AddressBarEditor::new(),
             modifiers: ModifiersState::default(),
             last_cursor: None,
+            page_dragging: false,
             drag_tab: None,
             window_title: "Daisy".to_owned(),
             last_presented: None,

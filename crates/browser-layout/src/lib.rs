@@ -50,6 +50,8 @@ pub struct LayoutInput {
     pub styles: StyleMap,
     /// Vertical scroll offset in CSS pixels (>= 0).
     pub scroll_y: f32,
+    /// Text nodes covered by the current selection (highlighted).
+    pub selection: std::collections::BTreeSet<NodeId>,
 }
 
 impl LayoutInput {
@@ -61,6 +63,7 @@ impl LayoutInput {
             viewport,
             styles,
             scroll_y: 0.0,
+            selection: std::collections::BTreeSet::new(),
         }
     }
 }

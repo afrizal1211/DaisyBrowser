@@ -287,7 +287,7 @@ fn google_components_fixture_layout_invariants() {
 
     // (e) Two inline anchors share the same line (same y, side by side).
     let anchors = find_nodes(&doc, "a");
-    assert_eq!(anchors.len(), 2);
+    assert_eq!(anchors.len(), 3);
     let first = rect_of(&frame, anchors[0]).expect("first anchor box");
     let second = rect_of(&frame, anchors[1]).expect("second anchor box");
     assert!(
@@ -299,5 +299,114 @@ fn google_components_fixture_layout_invariants() {
     assert!(
         second.x >= first.right() - 0.5,
         "anchors do not flow side by side: {first:?} -> {second:?}"
+    );
+}
+
+#[test]
+fn google_components_paint_and_flow_invariants() {
+    let Some(html) = fixture("google_components.html") else {
+        return;
+    };
+    let Some((doc, frame)) = run_frame(&html, "google_components.html", 800.0, 600.0) else {
+        return;
+    };
+    let commands = frame.display_list.commands();
+
+    // (c) Canvas: body background propagated over the full viewport
+    // even through html (document -> html -> body nesting).
+    assert!(
+        matches!(
+            commands.first(),
+            Some(browser_paint::DisplayCommand::RoundedRect { rect, color, .. })
+                if *color == browser_core::Color::from_rgba(0x20, 0x21, 0x24, 255)
+                    && rect.height == 600.0
+                    && rect.width == 800.0
+        ),
+        "first command should be the dark canvas: {:?}",
+        commands.first()
+    );
+
+    // (a) ViewBox-only SVG (960 units, no attrs/CSS size) is capped
+    // at the 300px replaced-element default, not 960px.
+    let big = find_by_class(&doc, "bigicon");
+    assert_eq!(big.len(), 1);
+    let big_rect = rect_of(&frame, big[0]).expect("big svg box");
+    assert!(
+        big_rect.width <= 300.0 && big_rect.height <= 300.0,
+        "oversized svg box: {big_rect:?}"
+    );
+
+    // (b) [hidden] generates no box; visibility:hidden paints nothing.
+    let buttons = find_nodes(&doc, "button");
+    let hidden_button = buttons
+        .iter()
+        .find(|id| doc.element_attribute(**id, "hidden").is_some())
+        .expect("hidden button in fixture");
+    assert!(
+        frame.tree.get(*hidden_button).is_none(),
+        "[hidden] element must not generate a box"
+    );
+    let ghost_painted = commands.iter().any(|command| {
+        matches!(command, browser_paint::DisplayCommand::TextRun { text, .. } if text.contains("Ghost"))
+    });
+    assert!(!ghost_painted, "visibility:hidden text must not paint");
+
+    // (d) Language line is centered with spaces preserved; the
+    // punctuation paragraph keeps the period glued to the link.
+    let langs = find_by_class(&doc, "langs");
+    assert_eq!(langs.len(), 1);
+    let langs_rect = rect_of(&frame, langs[0]).expect("langs box");
+    let anchors = find_nodes(&doc, "a");
+    assert!(anchors.len() >= 3, "fixture anchors: {}", anchors.len());
+    let english = rect_of(&frame, anchors[0]).expect("english box");
+    let center = langs_rect.x + langs_rect.width / 2.0;
+    assert!(
+        english.x > langs_rect.x + 40.0 && english.x < center + 120.0,
+        "language line not centered: english at {} in {:?}",
+        english.x,
+        langs_rect
+    );
+    let dokumen = rect_of(&frame, anchors[2]).expect("dokumen box");
+    let punct_texts: Vec<NodeId> = {
+        let mut found = Vec::new();
+        let mut stack = vec![doc.root_id()];
+        while let Some(id) = stack.pop() {
+            if let Some(node) = doc.node(id) {
+                if let NodePayload::Text(text) = &node.payload {
+                    if text.trim() == "." {
+                        found.push(id);
+                    }
+                }
+            }
+            let mut children = doc.child_ids(id);
+            children.reverse();
+            stack.extend(children);
+        }
+        found
+    };
+    assert_eq!(punct_texts.len(), 1);
+    let period = rect_of(&frame, punct_texts[0]).expect("period box");
+    assert!(
+        period.x >= dokumen.right() - 1.0 && period.x <= dokumen.right() + 2.0,
+        "period must hug the link (no flex gap): period {period:?} link {dokumen:?}"
+    );
+
+    // (e) AI button icon and label are disjoint and inside the button.
+    let ai_buttons = find_by_class(&doc, "aibtn");
+    assert_eq!(ai_buttons.len(), 1);
+    let ai_rect = rect_of(&frame, ai_buttons[0]).expect("ai button box");
+    let ai_icons = find_by_class(&doc, "aiicon");
+    let ai_labels = find_by_class(&doc, "ailabel");
+    assert_eq!(ai_icons.len(), 1);
+    assert_eq!(ai_labels.len(), 1);
+    let icon_rect = rect_of(&frame, ai_icons[0]).expect("ai icon box");
+    let label_rect = rect_of(&frame, ai_labels[0]).expect("ai label box");
+    assert!(
+        icon_rect.right() <= label_rect.x + 0.5,
+        "AI icon overlaps label: {icon_rect:?} vs {label_rect:?}"
+    );
+    assert!(
+        icon_rect.x >= ai_rect.x && label_rect.right() <= ai_rect.right() + 0.5,
+        "AI content escapes button: icon {icon_rect:?} label {label_rect:?} in {ai_rect:?}"
     );
 }

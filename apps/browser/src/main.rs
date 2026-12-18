@@ -1193,6 +1193,24 @@ mod tests {
     }
 
     #[test]
+    fn svg_stroke_only_icon_keeps_fill_none() {
+        // Outline icon: fill="none" must survive root injection;
+        // interior stays transparent, stroke paints the color.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" color="#00ff00"><path d="M2 2h6v6H2z" fill="none" stroke="currentColor" stroke-width="2"/></svg>"##;
+        let image = render_svg_bytes(svg).expect("svg should rasterize");
+        // Raster is 20x20 (2x of the 10-unit viewBox): (10,10) is
+        // the rect interior, (5,5) sits on the stroke band.
+        let center = ((10 * image.width + 10) * 4) as usize;
+        assert_eq!(&image.rgba[center..center + 4], &[0, 0, 0, 0]);
+        let corner = ((5 * image.width + 5) * 4) as usize;
+        let corner_px = &image.rgba[corner..corner + 4];
+        assert!(
+            corner_px[1] > 200 && corner_px[3] > 200,
+            "stroke pixel should be opaque green, got {corner_px:?}"
+        );
+    }
+
+    #[test]
     fn inline_svg_collects_decoded_entry() {
         let html = "<html><body><svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"#00ff00\"/></svg></body></html>";
         let Ok(base) = Url::parse("https://example.com/") else {

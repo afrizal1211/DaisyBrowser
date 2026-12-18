@@ -2101,6 +2101,68 @@ fn resolve_download_attr(doc: &browser_dom::Document, node: NodeId) -> Option<St
     None
 }
 
+/// Text nodes between `anchor` and `focus` (inclusive) in document
+/// order. Element endpoints map to their first/last text descendant.
+fn selection_text_nodes(
+    doc: &browser_dom::Document,
+    anchor: NodeId,
+    focus: NodeId,
+) -> std::collections::BTreeSet<NodeId> {
+    fn collect_text(doc: &browser_dom::Document, root: NodeId, out: &mut Vec<NodeId>) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if matches!(doc.node_kind(id), Some(browser_core::NodeKind::Text)) {
+                out.push(id);
+            }
+            let mut children = doc.child_ids(id);
+            children.reverse();
+            stack.extend(children);
+        }
+    }
+    fn endpoint_index(
+        doc: &browser_dom::Document,
+        order: &[NodeId],
+        node: NodeId,
+        first: bool,
+    ) -> Option<usize> {
+        if let Some(pos) = order.iter().position(|id| *id == node) {
+            return Some(pos);
+        }
+        let mut mine = Vec::new();
+        collect_text(doc, node, &mut mine);
+        let target = if first { mine.first() } else { mine.last() }?;
+        order.iter().position(|id| id == target)
+    }
+    let mut order = Vec::new();
+    collect_text(doc, doc.root_id(), &mut order);
+    let Some(a) = endpoint_index(doc, &order, anchor, true) else {
+        return Default::default();
+    };
+    let Some(b) = endpoint_index(doc, &order, focus, false) else {
+        return Default::default();
+    };
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    order[lo..=hi].iter().copied().collect()
+}
+
+/// Joins the raw text of the selected nodes in document order.
+fn selection_text(
+    doc: &browser_dom::Document,
+    selection: &std::collections::BTreeSet<NodeId>,
+) -> String {
+    let mut out = String::new();
+    let mut stack = vec![doc.root_id()];
+    while let Some(id) = stack.pop() {
+        if selection.contains(&id) {
+            out.push_str(&doc.text_content(id).unwrap_or_default());
+        }
+        let mut children = doc.child_ids(id);
+        children.reverse();
+        stack.extend(children);
+    }
+    out
+}
+
 fn resolve_href(doc: &browser_dom::Document, node: NodeId, base: &Url) -> Option<Url> {
     let mut current = Some(node);
     while let Some(id) = current {
@@ -2149,6 +2211,9 @@ struct AppDelegate {
     pending_restore_scroll: Option<(TabId, Url, f32)>,
     pending_handoff: Option<Url>,
     pending_download: Option<(TabId, Url, String)>,
+    selection_anchor: Option<(NodeId, f32, f32)>,
+    selection: std::collections::BTreeSet<NodeId>,
+    last_selection_relayout: Option<std::time::Instant>,
     handoff_policy: HandoffPolicy,
     site_prefs: BTreeMap<Origin, SitePrefs>,
     worker_pending: BTreeSet<TabId>,
@@ -2200,11 +2265,31 @@ impl AppDelegate {
             pending_restore_scroll: None,
             pending_handoff: None,
             pending_download: None,
+            selection_anchor: None,
+            selection: std::collections::BTreeSet::new(),
+            last_selection_relayout: None,
             handoff_policy: HandoffPolicy::default(),
             site_prefs: BTreeMap::new(),
             worker_pending: BTreeSet::new(),
             prefers_dark: false,
         }
+    }
+
+    /// Hit-tests window coordinates against the current page,
+    /// returning the tab and deepest node under the point.
+    fn page_hit_node(&self, state: &UiState, x: f32, y: f32) -> Option<(TabId, NodeId)> {
+        let tab = self.current_tab?;
+        let page = self.pages.get(&tab)?;
+        let zoom = zoom_factor(state);
+        let doc_x = x / zoom;
+        let doc_y = (y - state.layout().total_height()) / zoom + self.scroller.offset();
+        let node = page.layout_tree.hit_test(doc_x, doc_y)?;
+        Some((tab, node))
+    }
+
+    fn current_page_mut(&mut self) -> Option<&mut LoadedPage> {
+        let tab = self.current_tab?;
+        self.pages.get_mut(&tab)
     }
 
     fn current_page(&self) -> Option<&LoadedPage> {
@@ -2396,6 +2481,7 @@ impl AppDelegate {
             let mut input =
                 browser_layout::LayoutInput::new(doc_guard.root_id(), viewport, styles.clone());
             input.scroll_y = self.scroller.offset();
+            input.selection = self.selection.clone();
             let frame = engine.layout(&*doc_guard, &input).ok()?;
             let content_height = frame
                 .tree
@@ -2961,7 +3047,7 @@ impl WindowDelegate for AppDelegate {
     }
 
     fn content_click(&mut self, state: &UiState, x: f32, y: f32) {
-        let Some(tab) = self.current_tab else {
+        let Some((tab, node)) = self.page_hit_node(state, x, y) else {
             return;
         };
         let Some(page) = self.pages.get(&tab) else {
@@ -2969,15 +3055,6 @@ impl WindowDelegate for AppDelegate {
         };
         let doc_arc = Arc::clone(&page.document);
         let base_url = page.base_url.clone();
-        let layout_tree = page.layout_tree.clone();
-        // Window coords include the chrome strip at top; page content
-        // is translated down by the chrome height in build_frame.
-        let zoom = zoom_factor(state);
-        let doc_x = x / zoom;
-        let doc_y = (y - state.layout().total_height()) / zoom + self.scroller.offset();
-        let Some(node) = layout_tree.hit_test(doc_x, doc_y) else {
-            return;
-        };
         let (tag, input_type) = match doc_arc.lock() {
             Ok(doc) => (
                 element_tag(&doc, node),
@@ -3137,6 +3214,38 @@ impl WindowDelegate for AppDelegate {
                 return true;
             }
             return false;
+        }
+
+        // Page selection copy/escape (no focused text control).
+        let focused_is_text = focused.is_some_and(|node| {
+            let doc = match doc_arc.lock() {
+                Ok(guard) => guard,
+                Err(poison) => poison.into_inner(),
+            };
+            matches!(
+                element_tag(&doc, node).as_deref(),
+                Some("input" | "textarea")
+            )
+        });
+        if !focused_is_text && ctrl && key.eq_ignore_ascii_case("c") && !self.selection.is_empty() {
+            let text = {
+                let doc = match doc_arc.lock() {
+                    Ok(guard) => guard,
+                    Err(poison) => poison.into_inner(),
+                };
+                selection_text(&doc, &self.selection)
+            };
+            if !text.is_empty() {
+                self.clipboard_set_os(&text);
+                return true;
+            }
+        }
+        if key.eq_ignore_ascii_case("escape") && !self.selection.is_empty() {
+            self.selection.clear();
+            if let Some(page) = self.pages.get_mut(&tab) {
+                page.js_dirty = true;
+            }
+            return true;
         }
 
         let Some(node) = focused else {
@@ -3384,6 +3493,8 @@ impl WindowDelegate for AppDelegate {
                 }
             }
             UiAction::ActivateTab { tab } => {
+                self.selection.clear();
+                self.selection_anchor = None;
                 self.last_active.insert(*tab, std::time::Instant::now());
                 clear_devtools(state);
                 let address = state
@@ -3535,6 +3646,61 @@ impl WindowDelegate for AppDelegate {
         self.clipboard_set_os(text);
     }
 
+    fn page_press(&mut self, state: &UiState, x: f32, y: f32) {
+        self.selection.clear();
+        self.selection_anchor = self
+            .page_hit_node(state, x, y)
+            .map(|(_, node)| (node, x, y));
+        self.last_selection_relayout = None;
+    }
+
+    fn page_drag(&mut self, state: &UiState, x: f32, y: f32) {
+        let Some((anchor, _, _)) = self.selection_anchor else {
+            return;
+        };
+        let Some((_, focus)) = self.page_hit_node(state, x, y) else {
+            return;
+        };
+        let Some(page) = self.current_page() else {
+            return;
+        };
+        let doc_arc = Arc::clone(&page.document);
+        let next = {
+            let doc = match doc_arc.lock() {
+                Ok(guard) => guard,
+                Err(poison) => poison.into_inner(),
+            };
+            selection_text_nodes(&doc, anchor, focus)
+        };
+        if next != self.selection {
+            self.selection = next;
+            let due = self
+                .last_selection_relayout
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(80));
+            if due {
+                self.last_selection_relayout = Some(std::time::Instant::now());
+                if let Some(page) = self.current_page_mut() {
+                    page.js_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn page_release(&mut self, state: &UiState, x: f32, y: f32) {
+        let Some((_, press_x, press_y)) = self.selection_anchor.take() else {
+            return;
+        };
+        let dragged = (x - press_x).abs() + (y - press_y).abs() > 6.0;
+        if dragged {
+            if let Some(page) = self.current_page_mut() {
+                page.js_dirty = true;
+            }
+        } else {
+            self.selection.clear();
+            self.content_click(state, x, y);
+        }
+    }
+
     fn wants_redraw(&self) -> bool {
         !self.worker_pending.is_empty()
             || self.scroller.velocity().abs() > 0.0
@@ -3553,6 +3719,8 @@ impl WindowDelegate for AppDelegate {
         loop {
             match self.event_rx.try_recv() {
                 Ok(NavEvent::Committed { tab, url, .. }) => {
+                    self.selection.clear();
+                    self.selection_anchor = None;
                     state.set_tab_url(tab, url.clone());
                     state.security_mut().tab_crashed = false;
                     state.security_mut().tls_secure = url.scheme() == "https";
@@ -4775,6 +4943,45 @@ mod stop_regression_tests {
             }
         );
         assert_eq!(out[6], DisplayCommand::PopClip);
+    }
+
+    #[test]
+    fn selection_text_nodes_span_in_document_order() {
+        let Ok(base) = Url::parse("https://example.com/") else {
+            return;
+        };
+        let Ok(doc) = browser_dom::Html5Parser::new().parse(
+            "<html><body><p>hello <b>wide</b> world</p></body></html>",
+            Some(base),
+            &ResourceLimits::default(),
+        ) else {
+            return;
+        };
+        fn find_text(doc: &browser_dom::Document, needle: &str) -> Option<NodeId> {
+            let mut stack = vec![doc.root_id()];
+            while let Some(id) = stack.pop() {
+                if matches!(doc.node_kind(id), Some(browser_core::NodeKind::Text))
+                    && doc
+                        .text_content(id)
+                        .is_some_and(|text| text.contains(needle))
+                {
+                    return Some(id);
+                }
+                let mut children = doc.child_ids(id);
+                children.reverse();
+                stack.extend(children);
+            }
+            None
+        }
+        let (Some(hello), Some(world)) = (find_text(&doc, "hello"), find_text(&doc, "world"))
+        else {
+            return;
+        };
+        let selected = selection_text_nodes(&doc, hello, world);
+        assert_eq!(selected.len(), 3);
+        assert_eq!(selection_text(&doc, &selected), "hello wide world");
+        let backwards = selection_text_nodes(&doc, world, hello);
+        assert_eq!(backwards, selected);
     }
 
     #[test]

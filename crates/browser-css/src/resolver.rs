@@ -20,7 +20,7 @@ use crate::{
     AlignItems, BoxSizing, ComputedStyle, Cursor, Display, ElementSignature, FlexDirection,
     FontWeight, JustifyContent, JustifyItems, LengthValue, MediaContext, Overflow, Position,
     Specificity, StyleMap, StyleOrigin, StyleResolver, Stylesheet, SvgPaint, TextAlign,
-    TextDecoration, WhiteSpace,
+    TextDecoration, Visibility, WhiteSpace,
 };
 
 const MAX_CACHED_SELECTORS: usize = 4096;
@@ -137,7 +137,8 @@ impl CascadeResolver {
         Some(complex)
     }
 
-    fn apply_ua_defaults(style: &mut ComputedStyle, tag: &str) {
+    fn apply_ua_defaults(style: &mut ComputedStyle, element: &ElementSignature) {
+        let tag = &element.tag;
         let lowered = tag.trim().to_ascii_lowercase();
         let tag = lowered.as_str();
         if matches!(
@@ -227,6 +228,11 @@ impl CascadeResolver {
         if tag == "a" {
             style.color = Color::from_rgba(0, 0, 238, 255);
         }
+        // UA rule: `[hidden]` is display:none (author display wins
+        // because the cascade runs after these defaults).
+        if element.attributes.contains_key("hidden") {
+            style.display = Display::None;
+        }
     }
 
     fn apply_property(style: &mut ComputedStyle, property: &str, value: &str) {
@@ -270,6 +276,11 @@ impl CascadeResolver {
             "text-align" => {
                 if let Ok(parsed) = TextAlign::parse_keyword(value) {
                     style.text_align = parsed;
+                }
+            }
+            "visibility" => {
+                if let Ok(parsed) = Visibility::parse_keyword(value) {
+                    style.visibility = parsed;
                 }
             }
             "font-weight" => {
@@ -875,7 +886,7 @@ impl CascadeResolver {
         ctx: &MediaContext,
     ) -> ComputedStyle {
         let mut style = ComputedStyle::default();
-        Self::apply_ua_defaults(&mut style, &element.tag);
+        Self::apply_ua_defaults(&mut style, element);
         let _custom = self.apply_cascade(
             &mut style,
             element,
@@ -932,8 +943,9 @@ impl CascadeResolver {
             style.font_size = parent_style.font_size;
             style.font_weight = parent_style.font_weight;
             style.text_align = parent_style.text_align;
+            style.visibility = parent_style.visibility;
         }
-        Self::apply_ua_defaults(&mut style, &element.tag);
+        Self::apply_ua_defaults(&mut style, element);
         let custom = self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx, budget);
         (style, custom)
     }

@@ -20,8 +20,12 @@
   .aibtn {
     background: transparent; border: none; color: #e8eaf2;
     display: flex; align-items: center; justify-content: center;
-    width: 36px; height: 36px; padding: 0;
+    gap: 6px; height: 36px; padding: 0 10px; flex-shrink: 0;
   }
+  .aiicon { display: flex; width: 20px; height: 20px; flex-shrink: 0; }
+  .bigwrap { width: 100%; margin-top: 12px; }
+  .bigicon { color: #e8eaf2; }
+  .ghost { color: #e8eaf2; visibility: hidden; }
   .icon { fill: currentColor; }
   .chips { display: flex; gap: 8px; justify-content: center; margin-top: 16px; }
   .chip {
@@ -30,7 +34,7 @@
     border-radius: 18px; padding: 6px 12px; white-space: nowrap;
     font-size: 14px;
   }
-  .langs { font-size: 13px; margin-top: 24px; }
+  .langs { font-size: 13px; margin-top: 24px; text-align: center; }
   .langs a { color: #8ab4f8; }
 </style>
 </head>
@@ -41,7 +45,7 @@
     <div class="icons">
       <button class="iconbtn" aria-label="Suara"><svg width="20" height="20" viewBox="0 0 24 24" class="icon"><path d="M12 3v10" stroke="currentColor" fill="none"/></svg></button>
       <button class="iconbtn" aria-label="Gambar"><svg width="20" height="20" viewBox="0 0 24 24" class="icon"><path d="M4 4h16v16H4z" fill="currentColor"/></svg></button>
-      <button class="aibtn" aria-label="Mode AI"><svg width="20" height="20" viewBox="0 0 24 24" class="icon"><path d="M12 2l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor"/></svg></button>
+      <button class="aibtn" aria-label="Mode AI"><span class="aiicon"><svg width="20" height="20" viewBox="0 0 24 24" class="icon"><path d="M12 2l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor"/></svg></span><span class="ailabel">Mode AI</span></button>
     </div>
   </div>
   <div class="chips">
@@ -49,5 +53,9 @@
     <button class="chip"><svg width="16" height="16" viewBox="0 0 24 24" class="icon"><path d="M4 4h16v16H4z" fill="currentColor"/></svg><span>Tanya tentang file</span></button>
   </div>
   <div class="langs">Google tersedia dalam bahasa: <a href="https://example.com/en">English</a> <a href="https://example.com/id">Basa Bali</a></div>
+  <p class="punct">Lihat <a href="https://example.com/docs">dokumen</a>.</p>
+  <div class="bigwrap"><svg class="bigicon" viewBox="0 0 960 960"><path d="M100 100h200v200H100z" fill="none" stroke="currentColor"/></svg></div>
+  <button hidden>Secret</button>
+  <p class="ghost">Ghost</p>
 </body>
 </html>

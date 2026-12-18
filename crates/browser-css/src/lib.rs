@@ -367,6 +367,19 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// CSS `visibility` value.
+    pub enum Visibility {
+        #[default]
+        /// `visible`.
+        Visible => "visible",
+        /// `hidden`.
+        Hidden => "hidden",
+        /// `collapse`.
+        Collapse => "collapse",
+    }
+}
+
+keyword_enum! {
     /// CSS `white-space` value.
     pub enum WhiteSpace {
         #[default]
@@ -751,6 +764,8 @@ pub struct ComputedStyle {
     pub svg_fill: Option<SvgPaint>,
     /// Declared SVG `stroke` paint, when the author specified one.
     pub svg_stroke: Option<SvgPaint>,
+    /// `visibility`.
+    pub visibility: Visibility,
     /// `font-size`.
     pub font_size: LengthValue,
     /// `font-weight`.
@@ -845,6 +860,7 @@ impl Default for ComputedStyle {
             box_declared: false,
             svg_fill: None,
             svg_stroke: None,
+            visibility: Visibility::Visible,
             font_size: LengthValue::Px(16.0),
             font_weight: FontWeight::Normal,
             text_align: TextAlign::Start,

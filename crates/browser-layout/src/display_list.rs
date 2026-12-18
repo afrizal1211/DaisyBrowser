@@ -363,12 +363,31 @@ fn canvas_background(dom: &dyn DomTree, input: &LayoutInput) -> Option<browser_c
     if let Some(color) = opaque(input.root) {
         return Some(color);
     }
+    // Real documents nest body inside html inside the document
+    // node: document -> html -> body. Test DOMs often root at the
+    // html element itself, so body may also be a direct child.
     for child in dom.child_ids(input.root) {
-        if dom
-            .element_tag_name(child)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case("body"))
-        {
-            return opaque(child);
+        let Some(tag) = dom.element_tag_name(child) else {
+            continue;
+        };
+        if tag.eq_ignore_ascii_case("body") {
+            if let Some(color) = opaque(child) {
+                return Some(color);
+            }
+        } else if tag.eq_ignore_ascii_case("html") {
+            if let Some(color) = opaque(child) {
+                return Some(color);
+            }
+            for grandchild in dom.child_ids(child) {
+                if dom
+                    .element_tag_name(grandchild)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("body"))
+                {
+                    if let Some(color) = opaque(grandchild) {
+                        return Some(color);
+                    }
+                }
+            }
         }
     }
     None
@@ -386,17 +405,23 @@ pub(crate) fn build_display_list(
     // Canvas background propagation: browsers paint the root/body
     // background over the whole viewport, so a short dark page does
     // not leave a white strip below the content.
-    if let Some(color) = canvas_background(dom, input) {
-        out.push(DisplayCommand::RoundedRect {
-            rect: Rect::new(
-                0.0,
-                input.scroll_y,
-                input.viewport.width,
-                input.viewport.height,
-            ),
-            radius: 0.0,
-            color,
-        });
+    let viewport_usable = input.viewport.width.is_finite()
+        && input.viewport.height.is_finite()
+        && input.viewport.width > 0.0
+        && input.viewport.height > 0.0;
+    if viewport_usable {
+        if let Some(color) = canvas_background(dom, input) {
+            out.push(DisplayCommand::RoundedRect {
+                rect: Rect::new(
+                    0.0,
+                    input.scroll_y,
+                    input.viewport.width,
+                    input.viewport.height,
+                ),
+                radius: 0.0,
+                color,
+            });
+        }
     }
     let bounds = cull_bounds(input.viewport, input.scroll_y);
     emit(
@@ -458,6 +483,15 @@ fn emit(
             let mut owned_style = *style_ref;
             apply_element_opacity(&mut owned_style);
             let style = &owned_style;
+            if matches!(
+                style.visibility,
+                browser_css::Visibility::Hidden | browser_css::Visibility::Collapse
+            ) {
+                // Layout keeps the box; painting skips the subtree
+                // (a visibility:visible descendant is not rescued
+                // in v1 — documented simplification).
+                return;
+            }
             let font_px = resolve_font_px(style, parent_font_px, input.viewport);
             let doc_rect = layout_box.rect;
             let rect = shifted(layout_box.rect, input.scroll_y);
@@ -718,6 +752,18 @@ fn emit(
                     TextAlign::End | TextAlign::Right => (content.width - line.width).max(0.0),
                     _ => 0.0,
                 };
+                if input.selection.contains(&node) {
+                    out.push(DisplayCommand::RoundedRect {
+                        rect: Rect::new(
+                            content.x + align_offset,
+                            content.y + index as f32 * font_px * LINE_HEIGHT_FACTOR,
+                            line.width,
+                            font_px * LINE_HEIGHT_FACTOR,
+                        ),
+                        radius: 0.0,
+                        color: browser_core::Color::from_rgba(90, 140, 255, 110),
+                    });
+                }
                 out.push(DisplayCommand::TextRun {
                     x: content.x + align_offset,
                     y: content.y + index as f32 * font_px * LINE_HEIGHT_FACTOR + font_px,
