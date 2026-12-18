@@ -744,6 +744,17 @@ impl TaffyLayoutEngine {
                     if matches!(style.text_align, browser_css::TextAlign::Center) {
                         taffy_style.justify_content = TaffyJustifyContent::CENTER;
                     }
+                    // Items keep their max-content width: shrinking
+                    // an inline item would wrap its text mid-line
+                    // (e.g. the last language link) instead of
+                    // overflowing like real inline layout.
+                    for child_id in &child_ids {
+                        if let Ok(existing) = tree.style(*child_id) {
+                            let mut child_style = existing.clone();
+                            child_style.flex_shrink = 0.0;
+                            let _ = tree.set_style(*child_id, child_style);
+                        }
+                    }
                 }
                 let created = if child_ids.is_empty() {
                     tree.new_leaf_with_context(taffy_style, MeasureCtx::Element)
