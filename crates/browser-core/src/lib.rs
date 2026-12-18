@@ -883,6 +883,31 @@ pub enum NavEvent {
         /// Human-readable failure description.
         message: String,
     },
+    /// A navigation resolved to a downloadable response; the UI
+    /// asks permission before the worker saves it.
+    DownloadRequested {
+        /// Tab that triggered the download.
+        tab: TabId,
+        /// Final URL after redirects.
+        url: Url,
+        /// Suggested file name (bounded; the net engine sanitizes
+        /// it again before touching disk).
+        filename: String,
+    },
+    /// Download progress line for the status bar.
+    DownloadProgress {
+        /// Tab performing the download.
+        tab: TabId,
+        /// Human-readable progress text.
+        message: String,
+    },
+    /// Download finished (completed, failed, or cancelled).
+    DownloadFinished {
+        /// Tab that performed the download.
+        tab: TabId,
+        /// Human-readable outcome text for the status bar.
+        message: String,
+    },
 }
 
 /// Kind of a DOM node, as exposed through [`DomTree`].

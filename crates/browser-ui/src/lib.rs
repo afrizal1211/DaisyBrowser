@@ -508,6 +508,22 @@ pub enum UiAction {
     ToggleBookmarks,
     /// Bookmark the active page (toggle: adds or removes).
     BookmarkActivePage,
+    /// Download a URL (`<a download>` click or script-driven).
+    Download {
+        /// URL to download.
+        url: Url,
+        /// Optional suggested file name from the `download` attribute.
+        filename: Option<String>,
+    },
+    /// User approved a download prompt; run it now.
+    DownloadConfirmed {
+        /// Tab that requested the download.
+        tab: TabId,
+        /// URL to download.
+        url: Url,
+        /// Suggested file name.
+        filename: String,
+    },
     /// Toggle reader mode.
     ToggleReader,
     /// Advance to the next find match.
