@@ -23,7 +23,7 @@ use browser_css::{MediaContext, StyleMap};
 use browser_dom::HtmlParser as _;
 use browser_js::{
     ControlSnapshot, JsEngine, JsError, JsFetchResponse, JsFetchResult, JsHost, JsHostError,
-    JsLimits, QuickJsEngine, StorageKind,
+    JsLimits, QuickJsEngine, StorageKind, WINDOW_EVENT_HANDLE,
 };
 use browser_layout::LayoutEngine as _;
 #[cfg(feature = "backend-cpu")]
@@ -959,49 +959,63 @@ impl Worker {
             }
         };
         let mutated = Arc::new(AtomicBool::new(false));
+        let make_host = || AppJsHost {
+            client: Arc::clone(&self.client),
+            tab,
+            token: token.clone(),
+            runtime: self.runtime.handle().clone(),
+            doc: Arc::clone(doc_arc),
+            origin: base.clone(),
+            pending: Arc::clone(&pending),
+            mutated: Arc::clone(&mutated),
+            storage_hub: Arc::clone(&self.storage_hub),
+            devtools_console: Arc::clone(&devtools_console),
+            devtools_network: Arc::clone(&devtools_network),
+            nav_pending: Arc::clone(&nav_pending),
+        };
         let mut ran_any = false;
         for (source, _script_origin) in &scripts {
             if token.is_cancelled() {
                 break;
             }
             ran_any = true;
-            let host = AppJsHost {
-                client: Arc::clone(&self.client),
-                tab,
-                token: token.clone(),
-                runtime: self.runtime.handle().clone(),
-                doc: Arc::clone(doc_arc),
-                origin: base.clone(),
-                pending: Arc::clone(&pending),
-                mutated: Arc::clone(&mutated),
-                storage_hub: Arc::clone(&self.storage_hub),
-                devtools_console: Arc::clone(&devtools_console),
-                devtools_network: Arc::clone(&devtools_network),
-                nav_pending: Arc::clone(&nav_pending),
-            };
+            let host = make_host();
             if let Err(err) = engine.eval_script(source, base, Box::new(host)) {
+                eprintln!("script error: {err}");
+            }
+        }
+        // DOMContentLoaded: document first, then window (bubbling
+        // order), so startup handlers run before the first frame.
+        let doc_root = match doc_arc.lock() {
+            Ok(guard) => guard.root_id(),
+            Err(poison) => poison.into_inner().root_id(),
+        };
+        for (node, event_type) in [
+            (doc_root, "DOMContentLoaded"),
+            (NodeId::new(WINDOW_EVENT_HANDLE), "DOMContentLoaded"),
+        ] {
+            if token.is_cancelled() {
+                break;
+            }
+            if let Err(err) = engine.dispatch_event(node, event_type, Box::new(make_host())) {
                 eprintln!("script error: {err}");
             }
         }
         // Drain timers/fetches registered by the scripts a few turns.
         for _ in 0..3 {
-            let host = AppJsHost {
-                client: Arc::clone(&self.client),
-                tab,
-                token: token.clone(),
-                runtime: self.runtime.handle().clone(),
-                doc: Arc::clone(doc_arc),
-                origin: base.clone(),
-                pending: Arc::clone(&pending),
-                mutated: Arc::clone(&mutated),
-                storage_hub: Arc::clone(&self.storage_hub),
-                devtools_console: Arc::clone(&devtools_console),
-                devtools_network: Arc::clone(&devtools_network),
-                nav_pending: Arc::clone(&nav_pending),
-            };
+            let host = make_host();
             if let Err(err) = engine.tick_timers(now_ms_pub(), Box::new(host)) {
                 eprintln!("script timer error: {err}");
                 break;
+            }
+        }
+        if !token.is_cancelled() {
+            if let Err(err) = engine.dispatch_event(
+                NodeId::new(WINDOW_EVENT_HANDLE),
+                "load",
+                Box::new(make_host()),
+            ) {
+                eprintln!("script error: {err}");
             }
         }
         if ran_any {

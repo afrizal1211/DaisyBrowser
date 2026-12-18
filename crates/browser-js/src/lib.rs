@@ -52,6 +52,11 @@ pub enum JsValue {
     Object(String),
 }
 
+/// Listener-registry key for `window` itself (the global object):
+/// real shadow handles are small sequential ids, so `u64::MAX`
+/// never collides with an element or the document root.
+pub const WINDOW_EVENT_HANDLE: u64 = u64::MAX;
+
 /// Hard limits for one sandboxed engine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JsLimits {
