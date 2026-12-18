@@ -2087,6 +2087,7 @@ struct AppDelegate {
     #[allow(dead_code)]
     bookmarks: Vec<Bookmark>,
     clipboard: String,
+    os_clipboard: Option<arboard::Clipboard>,
     storage_hub: Arc<StorageHub>,
     private_next: Arc<AtomicBool>,
     preferences: UiPreferences,
@@ -2131,6 +2132,7 @@ impl AppDelegate {
             history: Vec::new(),
             bookmarks: Vec::new(),
             clipboard: String::new(),
+            os_clipboard: None,
             // Replaced with the persistent hub by the caller.
             storage_hub: Arc::new(StorageHub {
                 normal: Arc::new(browser_storage::OriginStorage::private(
@@ -2807,6 +2809,37 @@ impl AppDelegate {
         }
     }
 
+    /// Reads the OS clipboard, falling back to the in-process one.
+    fn clipboard_get_os(&mut self) -> Option<String> {
+        if self.os_clipboard.is_none() {
+            self.os_clipboard = arboard::Clipboard::new().ok();
+        }
+        if let Some(clipboard) = self.os_clipboard.as_mut() {
+            if let Ok(text) = clipboard.get_text() {
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        if self.clipboard.is_empty() {
+            None
+        } else {
+            Some(self.clipboard.clone())
+        }
+    }
+
+    /// Writes both the OS clipboard (when available) and the
+    /// in-process fallback, so copy/paste works headless too.
+    fn clipboard_set_os(&mut self, text: &str) {
+        self.clipboard = text.to_owned();
+        if self.os_clipboard.is_none() {
+            self.os_clipboard = arboard::Clipboard::new().ok();
+        }
+        if let Some(clipboard) = self.os_clipboard.as_mut() {
+            let _ = clipboard.set_text(text.to_owned());
+        }
+    }
+
     fn save_prefs(&self, state: &UiState) {
         if let Some(store) = &self.storage {
             let theme = state.theme();
@@ -3093,7 +3126,8 @@ impl WindowDelegate for AppDelegate {
                     {
                         return true;
                     }
-                    self.clipboard = control.input_value.clone();
+                    let value = control.input_value.clone();
+                    self.clipboard_set_os(&value);
                     return true;
                 }
                 "x" => {
@@ -3103,12 +3137,15 @@ impl WindowDelegate for AppDelegate {
                     {
                         return true;
                     }
-                    self.clipboard = std::mem::take(&mut control.input_value);
+                    let cut = std::mem::take(&mut control.input_value);
+                    self.clipboard_set_os(&cut);
                     self.commit_control(tab, node, control, &["input", "change"]);
                     return true;
                 }
                 "v" => {
-                    control.input_value.push_str(&self.clipboard);
+                    let pasted = self.clipboard_get_os().unwrap_or_default();
+                    let bounded: String = pasted.chars().take(8192).collect();
+                    control.input_value.push_str(&bounded);
                     self.commit_control(tab, node, control, &["input"]);
                     return true;
                 }
@@ -3436,6 +3473,14 @@ impl WindowDelegate for AppDelegate {
             }
             _ => {}
         }
+    }
+
+    fn clipboard_get(&mut self) -> Option<String> {
+        self.clipboard_get_os()
+    }
+
+    fn clipboard_set(&mut self, text: &str) {
+        self.clipboard_set_os(text);
     }
 
     fn wants_redraw(&self) -> bool {
@@ -4042,6 +4087,7 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     state.security_mut().blocker_enabled = true;
     state.set_gpu_preference(options.gpu_preference);
     let mut loaded_preferences = UiPreferences::default();
+    let mut prefs_were_loaded = false;
     if let Some(store) = &storage {
         if let Ok(Some(prefs)) = store.load_preferences() {
             let mut theme = state.theme();
@@ -4055,7 +4101,13 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
                 state.set_gpu_preference(GpuPreference::HighPerformance);
             }
             loaded_preferences = prefs;
+            prefs_were_loaded = true;
         }
+    }
+    if !prefs_were_loaded && super::system_prefers_dark() {
+        let mut theme = state.theme();
+        theme.dark = true;
+        state.set_theme(theme);
     }
     let mut delegate = AppDelegate::new(
         transport.clone(),

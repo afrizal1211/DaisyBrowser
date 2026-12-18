@@ -24,6 +24,12 @@ pub struct AddressBarEditor {
 pub enum AddressBarKeyOutcome {
     /// Text or selection changed.
     Edited,
+    /// Ctrl+C with a selection: caller copies `selected_text()`.
+    Copy,
+    /// Ctrl+X with a selection: caller copies, then cuts.
+    Cut,
+    /// Ctrl+V: caller pastes host clipboard text via `insert_pasted`.
+    PasteRequest,
     /// Enter was pressed; carries the text to navigate to.
     Submit(String),
     /// A global shortcut matched; the caller handles it.
@@ -112,6 +118,23 @@ impl AddressBarEditor {
             Some((start, end)) => self.text.get(start..end).map(str::to_owned),
             None => None,
         }
+    }
+
+    /// Inserts pasted text (bounded to 8 KiB), replacing any
+    /// selection. Returns true when anything was inserted.
+    pub fn insert_pasted(&mut self, text: &str) -> bool {
+        let bounded: String = text.chars().take(8192).collect();
+        if bounded.is_empty() {
+            return false;
+        }
+        self.insert_text(&bounded);
+        true
+    }
+
+    /// Deletes the current selection (cut). Returns true when a
+    /// selection was removed.
+    pub fn cut_selection(&mut self) -> bool {
+        self.delete_selection()
     }
 
     /// Deletes the current selection without inserting text.
@@ -259,6 +282,15 @@ impl AddressBarEditor {
         if ctrl && key.eq_ignore_ascii_case("a") {
             self.select_all();
             return AddressBarKeyOutcome::Edited;
+        }
+        if ctrl && key.eq_ignore_ascii_case("c") && self.has_selection() {
+            return AddressBarKeyOutcome::Copy;
+        }
+        if ctrl && key.eq_ignore_ascii_case("x") && self.has_selection() {
+            return AddressBarKeyOutcome::Cut;
+        }
+        if ctrl && key.eq_ignore_ascii_case("v") {
+            return AddressBarKeyOutcome::PasteRequest;
         }
         if let Some(shortcut) = UiShortcut::from_key(ctrl, alt, shift, key) {
             return AddressBarKeyOutcome::Shortcut(shortcut);
