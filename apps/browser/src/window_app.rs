@@ -1225,7 +1225,17 @@ impl NavTransport for ChannelNavTransport {
             | UiAction::ToggleBlocker
             | UiAction::TogglePrivate
             | UiAction::PermissionDecision { .. }
-            | UiAction::ReloadCrashedTab => Ok(()),
+            | UiAction::ReloadCrashedTab
+            | UiAction::ZoomIn
+            | UiAction::ZoomOut
+            | UiAction::ZoomReset
+            | UiAction::ToggleHistory
+            | UiAction::ToggleBookmarks
+            | UiAction::ToggleReader
+            | UiAction::FindNext
+            | UiAction::FindPrevious
+            | UiAction::FindClose
+            | UiAction::ExportScreenshot => Ok(()),
         }
     }
 }
@@ -1366,6 +1376,11 @@ struct AppDelegate {
     clipboard: String,
     storage_hub: Arc<StorageHub>,
     private_next: Arc<AtomicBool>,
+    preferences: UiPreferences,
+    last_session: Vec<String>,
+    last_find_query: String,
+    last_find_active: usize,
+    find_matches: Vec<NodeId>,
 }
 
 impl AppDelegate {
@@ -1401,6 +1416,11 @@ impl AppDelegate {
                 private: Mutex::new(BTreeMap::new()),
             }),
             private_next: Arc::new(AtomicBool::new(false)),
+            preferences: UiPreferences::default(),
+            last_session: Vec::new(),
+            last_find_query: String::new(),
+            last_find_active: 0,
+            find_matches: Vec::new(),
         }
     }
 
@@ -1562,16 +1582,153 @@ impl AppDelegate {
         }
     }
 
+    fn mark_current_dirty(&mut self) {
+        if let Some(tab) = self.current_tab {
+            if let Some(page) = self.pages.get_mut(&tab) {
+                page.js_dirty = true;
+            }
+        }
+    }
+
+    #[cfg(feature = "backend-cpu")]
+    fn export_screenshot(&mut self, state: &mut UiState) {
+        use browser_paint::cpu::CpuRenderer;
+
+        let Some(page) = self.current_page() else {
+            return;
+        };
+        let width = page.viewport.width.round().clamp(1.0, 8192.0) as u32;
+        let height = page.viewport.height.round().clamp(1.0, 8192.0) as u32;
+        let list = page.surface.display_list.clone();
+        let dir = download_root(&self.preferences);
+        let path = dir.join(format!(
+            "screenshot-{}.png",
+            browser_net::now_unix_ms().max(0)
+        ));
+        let result = (|| -> Result<(), String> {
+            std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+            let mut renderer = CpuRenderer::new(width, height).map_err(|err| err.to_string())?;
+            let _ = renderer.load_system_font();
+            let pixmap = renderer
+                .render_to_owned_pixmap(&list)
+                .map_err(|err| err.to_string())?;
+            let png = pixmap.encode_png().map_err(|err| err.to_string())?;
+            std::fs::write(&path, png).map_err(|err| err.to_string())?;
+            Ok(())
+        })();
+        state.daily_mut().download_status = Some(match result {
+            Ok(()) => format!("screenshot saved: {}", path.display()),
+            Err(err) => format!("screenshot failed: {err}"),
+        });
+    }
+
+    fn refresh_find(&mut self, state: &mut UiState) {
+        let find = state.daily().find.clone();
+        if !find.visible || find.query.is_empty() {
+            if !self.find_matches.is_empty() {
+                self.find_matches.clear();
+                state.daily_mut().find.matches = 0;
+                state.daily_mut().find.active = 0;
+            }
+            self.last_find_query.clear();
+            self.last_find_active = 0;
+            return;
+        }
+        let mut should_scroll = false;
+        if find.query != self.last_find_query {
+            self.last_find_query = find.query.clone();
+            let needle = find.query.to_lowercase();
+            let mut matches = Vec::new();
+            if let Some(page) = self.current_page() {
+                let doc = match page.document.lock() {
+                    Ok(guard) => guard,
+                    Err(poison) => poison.into_inner(),
+                };
+                let mut stack = vec![doc.root_id()];
+                while let Some(id) = stack.pop() {
+                    if matches!(
+                        doc.node(id).map(|node| &node.payload),
+                        Some(browser_dom::NodePayload::Text(_))
+                    ) {
+                        if let Some(text) = doc.text_content(id) {
+                            if text.to_lowercase().contains(&needle) {
+                                matches.push(id);
+                                if matches.len() >= 1000 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let mut children = doc.child_ids(id);
+                    children.reverse();
+                    stack.extend(children);
+                }
+            }
+            self.find_matches = matches;
+            state.daily_mut().find.matches = self.find_matches.len();
+            state.daily_mut().find.active = 0;
+            self.last_find_active = 0;
+            should_scroll = true;
+        }
+        if find.active != self.last_find_active {
+            self.last_find_active = find.active;
+            should_scroll = true;
+        }
+        if should_scroll {
+            if let Some(node) = self.find_matches.get(find.active).copied() {
+                let target = self.current_page().and_then(|page| {
+                    page.layout_tree
+                        .get(node)
+                        .map(|layout_box| layout_box.rect.y)
+                });
+                if let Some(target) = target {
+                    self.scroller.scroll_to(target);
+                }
+            }
+        }
+    }
+
+    fn persist_session(&mut self, state: &UiState) {
+        if !self.preferences.restore_session {
+            return;
+        }
+        let mut urls = Vec::new();
+        let mut active_index = 0usize;
+        for tab in state.tabs() {
+            if self.js_client.tab_mode(tab.id) != TabMode::Normal {
+                continue;
+            }
+            if let Some(url) = &tab.url {
+                if state.active_tab_id() == Some(tab.id) {
+                    active_index = urls.len();
+                }
+                urls.push(url.to_string());
+            }
+        }
+        if urls == self.last_session {
+            return;
+        }
+        self.last_session = urls.clone();
+        if let Some(store) = &self.storage {
+            let session = browser_storage::StoredSession {
+                open_urls: urls,
+                active_index,
+            };
+            if let Err(err) = store.save_session(&session) {
+                eprintln!("browser: cannot save session: {err}");
+            }
+        }
+    }
+
     fn save_prefs(&self, state: &UiState) {
         if let Some(store) = &self.storage {
             let theme = state.theme();
-            let prefs = UiPreferences {
-                dark_theme: theme.dark,
-                glass_opacity: theme.glass_opacity,
-                reduce_transparency: theme.reduce_transparency,
-                font_scale_percent: 100,
-                restore_session: false,
-            };
+            let mut prefs = self.preferences.clone();
+            prefs.dark_theme = theme.dark;
+            prefs.glass_opacity = theme.glass_opacity;
+            prefs.reduce_transparency = theme.reduce_transparency;
+            prefs.blocker_enabled = state.security().blocker_enabled;
+            prefs.search_engine_template = state.daily().search_engine_template.clone();
             if let Err(err) = store.save_preferences(&prefs) {
                 eprintln!("browser: cannot save preferences: {err}");
             }
@@ -1934,6 +2091,51 @@ impl WindowDelegate for AppDelegate {
             UiAction::ActivateTab { .. } => {
                 self.sync_security_from_active_tab(state);
             }
+            UiAction::ZoomIn => {
+                let zoom = state.daily().zoom_percent.saturating_add(10).min(300);
+                state.daily_mut().zoom_percent = zoom;
+                self.mark_current_dirty();
+            }
+            UiAction::ZoomOut => {
+                let zoom = state.daily().zoom_percent.saturating_sub(10).max(50);
+                state.daily_mut().zoom_percent = zoom;
+                self.mark_current_dirty();
+            }
+            UiAction::ZoomReset => {
+                state.daily_mut().zoom_percent = 100;
+                self.mark_current_dirty();
+            }
+            UiAction::ToggleHistory => {
+                let open = state.daily().history_open;
+                state.daily_mut().history_open = !open;
+            }
+            UiAction::ToggleBookmarks => {
+                let open = state.daily().bookmarks_open;
+                state.daily_mut().bookmarks_open = !open;
+            }
+            UiAction::ToggleReader => {
+                let reader = state.daily().reader_mode;
+                state.daily_mut().reader_mode = !reader;
+                self.mark_current_dirty();
+            }
+            UiAction::FindNext => {
+                state.daily_mut().find.next();
+            }
+            UiAction::FindPrevious => {
+                state.daily_mut().find.previous();
+            }
+            UiAction::FindClose => {
+                state.daily_mut().find.close();
+            }
+            UiAction::ExportScreenshot => {
+                #[cfg(feature = "backend-cpu")]
+                self.export_screenshot(state);
+                #[cfg(not(feature = "backend-cpu"))]
+                state
+                    .daily_mut()
+                    .download_status
+                    .replace("screenshot requires the CPU backend".to_owned());
+            }
             _ => {}
         }
     }
@@ -2040,6 +2242,29 @@ impl WindowDelegate for AppDelegate {
                 Err(_) => eprintln!("browser: js tick panic contained"),
             }
         }
+        self.refresh_find(state);
+        self.persist_session(state);
+    }
+}
+
+fn download_root(preferences: &UiPreferences) -> PathBuf {
+    if !preferences.download_dir.is_empty() {
+        return PathBuf::from(&preferences.download_dir);
+    }
+    if let Ok(dir) = std::env::var("XDG_DOWNLOAD_DIR") {
+        let path = PathBuf::from(dir);
+        if path.is_absolute() {
+            return path;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join("Downloads");
+        }
+    }
+    match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(_) => PathBuf::from("."),
     }
 }
 
@@ -2049,6 +2274,19 @@ fn storage_root_path() -> Result<PathBuf, String> {
         let xdg_path = PathBuf::from(&xdg);
         if xdg_path.is_absolute() {
             return Ok(xdg_path.join("browser"));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return Ok(PathBuf::from(appdata).join("browser"));
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return Ok(PathBuf::from(profile)
+                .join("AppData")
+                .join("Roaming")
+                .join("browser"));
         }
     }
     let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_owned())?;
@@ -2342,10 +2580,12 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
         Ok(transport) => transport,
         Err(err) => return Err(format!("cannot build HTTP transport: {err}")),
     };
+    let transport = Arc::new(transport);
     let js_client = Arc::new(browser_net::TabbedNetClient::new(
-        Arc::new(transport),
+        transport.clone(),
         ResourceLimits::default(),
     ));
+    js_client.set_streaming_transport(transport);
     let worker_client = Arc::clone(&js_client);
     let storage_hub = default_storage_hub();
     let private_next = Arc::new(AtomicBool::new(false));
@@ -2372,6 +2612,7 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     state.set_backend(options.backend);
     state.security_mut().blocker_enabled = true;
     state.set_gpu_preference(options.gpu_preference);
+    let mut loaded_preferences = UiPreferences::default();
     if let Some(store) = &storage {
         if let Ok(Some(prefs)) = store.load_preferences() {
             let mut theme = state.theme();
@@ -2379,6 +2620,12 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
             theme.glass_opacity = prefs.glass_opacity;
             theme.reduce_transparency = prefs.reduce_transparency;
             state.set_theme(theme);
+            state.security_mut().blocker_enabled = prefs.blocker_enabled;
+            state.daily_mut().search_engine_template = prefs.search_engine_template.clone();
+            if prefs.high_perf_gpu && options.gpu_preference == GpuPreference::LowPower {
+                state.set_gpu_preference(GpuPreference::HighPerformance);
+            }
+            loaded_preferences = prefs;
         }
     }
     let mut delegate = AppDelegate::new(
@@ -2391,12 +2638,33 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     );
     delegate.storage_hub = Arc::clone(&storage_hub);
     delegate.private_next = Arc::clone(&private_next);
+    delegate.preferences = loaded_preferences.clone();
     if let Some(store) = &storage {
         if let Ok(list) = store.load_history() {
             delegate.history = list;
         }
         if let Ok(list) = store.load_bookmarks() {
             delegate.bookmarks = list;
+        }
+    }
+    if options.url.is_none() && loaded_preferences.restore_session {
+        if let Some(store) = &storage {
+            if let Ok(Some(session)) = store.load_session() {
+                for text in &session.open_urls {
+                    if let Ok(url) = Url::parse(text) {
+                        state.open_tab(Some(url));
+                    }
+                }
+                let tab_ids: Vec<TabId> = state.tabs().map(|tab| tab.id).collect();
+                if let Some(active) = tab_ids.get(session.active_index).copied() {
+                    let _ = state.activate_tab(active);
+                }
+                if let Some(url) = state.active_tab().and_then(|tab| tab.url.clone()) {
+                    if let Err(err) = transport.dispatch(&UiAction::Navigate { url }) {
+                        eprintln!("browser: session navigation dispatch failed: {err}");
+                    }
+                }
+            }
         }
     }
     if let Some(url) = &options.url {
@@ -2413,7 +2681,7 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
         transparent: true,
     };
     let backend = options.backend;
-    let high_perf = matches!(options.gpu_preference, GpuPreference::HighPerformance);
+    let high_perf = matches!(state.gpu_preference(), GpuPreference::HighPerformance);
     let result = browser_ui::run_window_loop(
         config,
         state,

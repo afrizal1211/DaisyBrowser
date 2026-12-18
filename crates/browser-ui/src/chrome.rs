@@ -8,10 +8,19 @@
 use browser_core::{Color, PermissionKind, Rect, Size, TabId};
 use browser_paint::{DisplayCommand, DisplayList};
 
-use crate::UiState;
+use crate::{ChromeFocus, UiState};
 
 /// Height of the status bar strip at the viewport bottom.
 pub const STATUS_BAR_HEIGHT: f32 = 20.0;
+
+/// Height of the bookmark bar overlay.
+const BOOKMARK_BAR_HEIGHT: f32 = 28.0;
+/// Height of the find bar overlay.
+const FIND_BAR_HEIGHT: f32 = 32.0;
+/// Height of one omnibox suggestion row.
+const SUGGESTION_ROW_HEIGHT: f32 = 26.0;
+/// Maximum suggestion rows drawn at once.
+const MAX_SUGGESTION_ROWS: usize = 6;
 
 /// Concrete chrome rectangles for one viewport size.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +55,28 @@ pub struct ChromeGeometry {
     pub crash_reload: Rect,
     /// Status text strip at the bottom.
     pub status_bar: Rect,
+    /// Bookmark bar overlay (empty when closed).
+    pub bookmark_bar: Rect,
+    /// Close control inside the bookmark bar.
+    pub bookmark_close: Rect,
+    /// History drawer overlay (empty when closed).
+    pub history_drawer: Rect,
+    /// Close control inside the history drawer.
+    pub history_close: Rect,
+    /// Find bar (empty while closed).
+    pub find_bar: Rect,
+    /// Previous-match control.
+    pub find_previous: Rect,
+    /// Next-match control.
+    pub find_next: Rect,
+    /// Close control.
+    pub find_close: Rect,
+    /// Reader-mode toggle in the toolbar.
+    pub reader_toggle: Rect,
+    /// Omnibox autocomplete dropdown (empty when hidden).
+    pub omnibox_suggestions: Rect,
+    /// TLS details popover (empty without info).
+    pub tls_popover: Rect,
 }
 
 /// Returns `value` when it is finite and positive, else zero.
@@ -107,6 +138,9 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
         Rect::default()
     };
 
+    let reader_toggle = Rect::new((right - side).max(0.0), button_y, side, side);
+    right = (reader_toggle.x - pad).max(0.0);
+
     let blocker_width = (side * 1.5).max(0.0);
     let blocker_toggle = Rect::new(
         (right - blocker_width).max(0.0),
@@ -138,6 +172,132 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     let page_top = (toolbar_y + toolbar_h).min(vh);
     let page_bottom = status_bar.y.max(page_top);
     let page_height = (page_bottom - page_top).max(0.0);
+
+    // Daily-driver overlays float over the page area without changing
+    // the chrome heights. Each one collapses to an empty rect when its
+    // state is off or the viewport is too small.
+    let daily = state.daily();
+
+    let bookmark_bar = if daily.bookmarks_open && page_height > 0.0 {
+        Rect::new(0.0, page_top, vw, BOOKMARK_BAR_HEIGHT.min(page_height))
+    } else {
+        Rect::default()
+    };
+    let bookmark_close = if bookmark_bar.width >= 28.0 && bookmark_bar.height >= 20.0 {
+        Rect::new(
+            bookmark_bar.right() - 24.0,
+            bookmark_bar.y + 4.0,
+            20.0,
+            20.0,
+        )
+    } else {
+        Rect::default()
+    };
+
+    let panel_top = if bookmark_bar.height > 0.0 {
+        bookmark_bar.bottom()
+    } else {
+        page_top
+    };
+
+    let find_top = (panel_top + pad).min(page_bottom);
+    let find_bar = if daily.find.visible && page_height > 0.0 {
+        let width = (vw - 2.0 * pad).clamp(0.0, 380.0);
+        let height = FIND_BAR_HEIGHT.min((page_bottom - find_top).max(0.0));
+        Rect::new(pad, find_top, width, height)
+    } else {
+        Rect::default()
+    };
+    let find_button = 20.0_f32.min((find_bar.height - 8.0).max(0.0));
+    let find_button_y = find_bar.y + ((find_bar.height - find_button) / 2.0).max(0.0);
+    let find_close = if find_bar.width >= 72.0 && find_button > 0.0 {
+        Rect::new(
+            find_bar.right() - 4.0 - find_button,
+            find_button_y,
+            find_button,
+            find_button,
+        )
+    } else {
+        Rect::default()
+    };
+    let find_next = if find_close.width > 0.0 {
+        Rect::new(
+            (find_close.x - 4.0 - find_button).max(find_bar.x),
+            find_button_y,
+            find_button,
+            find_button,
+        )
+    } else {
+        Rect::default()
+    };
+    let find_previous = if find_next.width > 0.0 {
+        Rect::new(
+            (find_next.x - 4.0 - find_button).max(find_bar.x),
+            find_button_y,
+            find_button,
+            find_button,
+        )
+    } else {
+        Rect::default()
+    };
+
+    let drawer_top = if find_bar.height > 0.0 {
+        (find_bar.bottom() + pad).min(page_bottom)
+    } else {
+        panel_top
+    };
+    let history_drawer = if daily.history_open && page_height > 0.0 {
+        let width = (vw * 0.6).clamp(0.0, 320.0).min(vw);
+        Rect::new(
+            vw - width,
+            drawer_top,
+            width,
+            (page_bottom - drawer_top).max(0.0),
+        )
+    } else {
+        Rect::default()
+    };
+    let history_close = if history_drawer.width >= 28.0 && history_drawer.height >= 20.0 {
+        Rect::new(
+            history_drawer.right() - 24.0,
+            history_drawer.y + 4.0,
+            20.0,
+            20.0,
+        )
+    } else {
+        Rect::default()
+    };
+
+    let suggestion_rows = daily.omnibox_suggestions.len().min(MAX_SUGGESTION_ROWS);
+    let omnibox_suggestions = if state.focus() == ChromeFocus::AddressBar
+        && suggestion_rows > 0
+        && address_bar.width > 0.0
+    {
+        let available = (page_bottom - address_bar.bottom() - 2.0).max(0.0);
+        let height = (suggestion_rows as f32 * SUGGESTION_ROW_HEIGHT + 4.0).min(available);
+        Rect::new(
+            address_bar.x,
+            address_bar.bottom() + 2.0,
+            address_bar.width,
+            height,
+        )
+    } else {
+        Rect::default()
+    };
+
+    let tls_popover = if daily.tls_info.is_some() && security_status.width > 0.0 {
+        let width = (vw - 2.0 * pad).clamp(0.0, 240.0);
+        let max_x = (vw - pad - width).max(pad);
+        let height = 36.0_f32.min((page_bottom - security_status.bottom() - 2.0).max(0.0));
+        Rect::new(
+            (security_status.right() - width).clamp(pad, max_x),
+            security_status.bottom() + 2.0,
+            width,
+            height,
+        )
+    } else {
+        Rect::default()
+    };
 
     let (permission_panel, permission_allow, permission_deny) = if security.permission.is_some() {
         let panel_w = (vw - 2.0 * pad).clamp(0.0, 320.0);
@@ -195,6 +355,17 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
         crash_panel,
         crash_reload,
         status_bar,
+        bookmark_bar,
+        bookmark_close,
+        history_drawer,
+        history_close,
+        find_bar,
+        find_previous,
+        find_next,
+        find_close,
+        reader_toggle,
+        omnibox_suggestions,
+        tls_popover,
     }
 }
 
@@ -255,6 +426,28 @@ pub enum ChromeHit {
     ToolbarEmpty,
     /// Page surface below the chrome.
     Page,
+    /// Omnibox autocomplete row (zero-based).
+    OmniboxSuggestion(usize),
+    /// TLS details popover body.
+    TlsPopover,
+    /// Find bar body.
+    FindBar,
+    /// Previous find match.
+    FindPrevious,
+    /// Next find match.
+    FindNext,
+    /// Close find bar.
+    FindClose,
+    /// Bookmark bar body.
+    BookmarkBar,
+    /// Close bookmark bar.
+    BookmarkClose,
+    /// History drawer body.
+    HistoryDrawer,
+    /// Close history drawer.
+    HistoryClose,
+    /// Reader-mode toggle.
+    ReaderToggle,
 }
 
 /// Returns true for a rectangle usable for hit testing.
@@ -296,6 +489,56 @@ pub fn hit_test_chrome(state: &UiState, viewport: Size, x: f32, y: f32) -> Optio
     }
     if hittable(geometry.crash_reload) && geometry.crash_reload.contains(x, y) {
         return Some(ChromeHit::CrashReload);
+    }
+
+    // Daily overlays sit above the page but below the permission and
+    // crash prompts handled above. The TLS popover paints above the
+    // suggestion dropdown, so it is hit first.
+    if hittable(geometry.tls_popover) && geometry.tls_popover.contains(x, y) {
+        return Some(ChromeHit::TlsPopover);
+    }
+    if hittable(geometry.omnibox_suggestions) && geometry.omnibox_suggestions.contains(x, y) {
+        let row = ((y - geometry.omnibox_suggestions.y - 2.0) / SUGGESTION_ROW_HEIGHT).floor();
+        if row >= 0.0 {
+            let index = row as usize;
+            if index
+                < state
+                    .daily()
+                    .omnibox_suggestions
+                    .len()
+                    .min(MAX_SUGGESTION_ROWS)
+            {
+                return Some(ChromeHit::OmniboxSuggestion(index));
+            }
+        }
+        return Some(ChromeHit::ToolbarEmpty);
+    }
+    if hittable(geometry.find_close) && geometry.find_close.contains(x, y) {
+        return Some(ChromeHit::FindClose);
+    }
+    if hittable(geometry.find_next) && geometry.find_next.contains(x, y) {
+        return Some(ChromeHit::FindNext);
+    }
+    if hittable(geometry.find_previous) && geometry.find_previous.contains(x, y) {
+        return Some(ChromeHit::FindPrevious);
+    }
+    if hittable(geometry.find_bar) && geometry.find_bar.contains(x, y) {
+        return Some(ChromeHit::FindBar);
+    }
+    if hittable(geometry.bookmark_close) && geometry.bookmark_close.contains(x, y) {
+        return Some(ChromeHit::BookmarkClose);
+    }
+    if hittable(geometry.bookmark_bar) && geometry.bookmark_bar.contains(x, y) {
+        return Some(ChromeHit::BookmarkBar);
+    }
+    if hittable(geometry.history_close) && geometry.history_close.contains(x, y) {
+        return Some(ChromeHit::HistoryClose);
+    }
+    if hittable(geometry.history_drawer) && geometry.history_drawer.contains(x, y) {
+        return Some(ChromeHit::HistoryDrawer);
+    }
+    if hittable(geometry.reader_toggle) && geometry.reader_toggle.contains(x, y) {
+        return Some(ChromeHit::ReaderToggle);
     }
 
     if hittable(geometry.security_status) && geometry.security_status.contains(x, y) {
@@ -386,6 +629,38 @@ fn push_rect(list: &mut DisplayList, rect: Rect, radius: f32, color: Color) {
             radius,
             color,
         });
+    }
+}
+
+/// Pushes a one-pixel hairline outline around `rect`.
+fn push_outline(list: &mut DisplayList, rect: Rect, color: Color) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    push_rect(list, Rect::new(rect.x, rect.y, rect.width, 1.0), 0.0, color);
+    if rect.height > 1.0 {
+        push_rect(
+            list,
+            Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
+            0.0,
+            color,
+        );
+    }
+    if rect.height > 2.0 {
+        push_rect(
+            list,
+            Rect::new(rect.x, rect.y + 1.0, 1.0, rect.height - 2.0),
+            0.0,
+            color,
+        );
+        if rect.width > 1.0 {
+            push_rect(
+                list,
+                Rect::new(rect.right() - 1.0, rect.y + 1.0, 1.0, rect.height - 2.0),
+                0.0,
+                color,
+            );
+        }
     }
 }
 
@@ -533,6 +808,7 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
 
     // Security/privacy cluster: TLS status, blocker toggle, private badge.
     let security = state.security();
+    let daily = state.daily();
     let secure_text_color = if theme.dark {
         Color::from_rgba(134, 239, 172, 255)
     } else {
@@ -577,11 +853,30 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         } else {
             ("Not secure", insecure_text_color)
         };
+        let center_y = status_chip.y + status_chip.height / 2.0;
+        // Minimal padlock: filled shackle over a rounded body.
+        let lock_width = if status_chip.width >= 24.0 { 14.0 } else { 0.0 };
+        if lock_width > 0.0 {
+            push_rect(
+                &mut list,
+                Rect::new(status_chip.x + 9.0, center_y - 5.0, 4.0, 5.0),
+                2.0,
+                color,
+            );
+            push_rect(
+                &mut list,
+                Rect::new(status_chip.x + 7.0, center_y - 1.0, 8.0, 6.0),
+                2.0,
+                color,
+            );
+        }
+        let text_x = status_chip.x + 7.0 + lock_width;
+        let budget = char_budget(status_chip.width, text_x - status_chip.x + 4.0);
         push_text(
             &mut list,
-            status_chip.x + 8.0,
-            status_chip.y + status_chip.height / 2.0 + 4.0,
-            label.to_owned(),
+            text_x,
+            center_y + 4.0,
+            truncate_chars(label, budget),
             color,
             11.0,
         );
@@ -621,6 +916,204 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             "Private".to_owned(),
             private_text_color,
             11.0,
+        );
+    }
+
+    // Daily-driver overlays: bookmark bar, history drawer, find bar,
+    // omnibox suggestions, TLS popover, reader toggle. Fills stay
+    // translucent with hairline outlines; no blur or opaque panels.
+    let bookmark = geometry.bookmark_bar;
+    if bookmark.width > 0.0 && bookmark.height > 0.0 {
+        push_rect(&mut list, bookmark, 0.0, overlay_fill);
+        push_outline(&mut list, bookmark, hairline);
+        push_text(
+            &mut list,
+            bookmark.x + 12.0,
+            bookmark.y + 18.0,
+            "Bookmarks".to_owned(),
+            text_color,
+            12.0,
+        );
+        let close = geometry.bookmark_close;
+        if close.width > 0.0 && close.height > 0.0 {
+            push_rect(&mut list, close, close.height / 2.0, control_fill);
+            push_text(
+                &mut list,
+                close.x + 7.0,
+                close.y + 14.0,
+                "x".to_owned(),
+                text_color,
+                11.0,
+            );
+        }
+    }
+
+    let drawer = geometry.history_drawer;
+    if drawer.width > 0.0 && drawer.height > 0.0 {
+        push_rect(&mut list, drawer, 0.0, overlay_fill);
+        push_outline(&mut list, drawer, hairline);
+        push_text(
+            &mut list,
+            drawer.x + 12.0,
+            drawer.y + 22.0,
+            "History".to_owned(),
+            text_color,
+            13.0,
+        );
+        push_text(
+            &mut list,
+            drawer.x + 12.0,
+            drawer.y + 40.0,
+            "Ctrl+H to close".to_owned(),
+            muted,
+            11.0,
+        );
+        let close = geometry.history_close;
+        if close.width > 0.0 && close.height > 0.0 {
+            push_rect(&mut list, close, close.height / 2.0, control_fill);
+            push_text(
+                &mut list,
+                close.x + 7.0,
+                close.y + 14.0,
+                "x".to_owned(),
+                text_color,
+                11.0,
+            );
+        }
+    }
+
+    let find = geometry.find_bar;
+    if find.width > 0.0 && find.height > 0.0 {
+        push_rect(&mut list, find, 8.0, overlay_fill);
+        push_outline(&mut list, find, hairline);
+        let find_state = &daily.find;
+        let query_display = if find_state.query.is_empty() {
+            "Find in page".to_owned()
+        } else {
+            find_state.query.clone()
+        };
+        let query_color = if find_state.query.is_empty() {
+            muted
+        } else {
+            text_color
+        };
+        let counter = if find_state.matches == 0 {
+            "0/0".to_owned()
+        } else {
+            format!(
+                "{}/{}",
+                find_state.active.saturating_add(1),
+                find_state.matches
+            )
+        };
+        let buttons_left = if geometry.find_previous.width > 0.0 {
+            geometry.find_previous.x
+        } else {
+            find.right() - 8.0
+        };
+        let counter_width = counter.chars().count() as f32 * 6.0;
+        let counter_x = (buttons_left - 8.0 - counter_width).max(find.x + 8.0);
+        let query_budget = char_budget(counter_x - (find.x + 10.0), 0.0);
+        push_text(
+            &mut list,
+            find.x + 10.0,
+            find.y + find.height / 2.0 + 4.0,
+            truncate_chars(&query_display, query_budget),
+            query_color,
+            12.0,
+        );
+        push_text(
+            &mut list,
+            counter_x,
+            find.y + find.height / 2.0 + 4.0,
+            counter,
+            muted,
+            11.0,
+        );
+        for (rect, label) in [
+            (geometry.find_previous, "<"),
+            (geometry.find_next, ">"),
+            (geometry.find_close, "x"),
+        ] {
+            if rect.width > 0.0 && rect.height > 0.0 {
+                push_rect(&mut list, rect, rect.height / 2.0, control_fill);
+                push_text(
+                    &mut list,
+                    rect.x + 7.0,
+                    rect.y + rect.height / 2.0 + 4.0,
+                    label.to_owned(),
+                    text_color,
+                    12.0,
+                );
+            }
+        }
+    }
+
+    let suggestions = geometry.omnibox_suggestions;
+    if suggestions.width > 0.0 && suggestions.height > 0.0 {
+        push_rect(&mut list, suggestions, 8.0, overlay_fill);
+        push_outline(&mut list, suggestions, hairline);
+        let rows = (((suggestions.height - 4.0).max(0.0) / SUGGESTION_ROW_HEIGHT) as usize)
+            .min(daily.omnibox_suggestions.len())
+            .min(MAX_SUGGESTION_ROWS);
+        for (index, suggestion) in daily.omnibox_suggestions.iter().take(rows).enumerate() {
+            let row_y = suggestions.y + 2.0 + index as f32 * SUGGESTION_ROW_HEIGHT;
+            push_text(
+                &mut list,
+                suggestions.x + 10.0,
+                row_y + 17.0,
+                truncate_chars(suggestion, char_budget(suggestions.width, 20.0)),
+                text_color,
+                12.0,
+            );
+            if index + 1 < rows {
+                let separator = Rect::new(
+                    suggestions.x + 8.0,
+                    row_y + SUGGESTION_ROW_HEIGHT,
+                    (suggestions.width - 16.0).max(0.0),
+                    1.0,
+                );
+                push_rect(&mut list, separator, 0.0, hairline);
+            }
+        }
+    }
+
+    if let Some(info) = &daily.tls_info {
+        let popover = geometry.tls_popover;
+        if popover.width > 0.0 && popover.height > 0.0 {
+            push_rect(&mut list, popover, 8.0, overlay_fill);
+            push_outline(&mut list, popover, hairline);
+            push_text(
+                &mut list,
+                popover.x + 10.0,
+                popover.y + 16.0,
+                truncate_chars(info, char_budget(popover.width, 20.0)),
+                text_color,
+                11.0,
+            );
+        }
+    }
+
+    let reader = geometry.reader_toggle;
+    if reader.width > 0.0 && reader.height > 0.0 {
+        let fill = if daily.reader_mode {
+            accent_fill
+        } else {
+            control_fill
+        };
+        let color = if daily.reader_mode {
+            accent_text
+        } else {
+            text_color
+        };
+        push_rect(&mut list, reader, reader.height / 2.0, fill);
+        push_text(
+            &mut list,
+            reader.x + 8.0,
+            reader.y + reader.height / 2.0 + 4.0,
+            "Aa".to_owned(),
+            color,
+            12.0,
         );
     }
 
@@ -698,7 +1191,26 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         let strip = Rect::new(status.x, status.y, status.width, 1.0);
         push_rect(&mut list, strip, 0.0, hairline);
     }
-    if status.height > 0.0 {
+    if status.height > 0.0 && status.width > 0.0 {
+        let mut right = status.right() - 8.0;
+        if daily.zoom_percent != 100 {
+            let zoom = daily.zoom_percent;
+            let label = format!("{zoom}%");
+            let width = label.chars().count() as f32 * 6.0;
+            right -= width;
+            push_text(&mut list, right, status.y + 15.0, label, muted, 11.0);
+            right -= 10.0;
+        }
+        if let Some(download) = &daily.download_status {
+            let budget = ((right - 8.0).max(0.0) / 6.0) as usize;
+            let text = truncate_chars(download, budget);
+            if !text.is_empty() {
+                let width = text.chars().count() as f32 * 6.0;
+                right -= width;
+                push_text(&mut list, right, status.y + 15.0, text, muted, 11.0);
+                right -= 10.0;
+            }
+        }
         let text = if let Some(tab) = state.active_tab() {
             if tab.loading {
                 "Loading\u{2026}".to_owned()
@@ -710,7 +1222,15 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         } else {
             String::new()
         };
-        push_text(&mut list, 8.0, status.y + 15.0, text, muted, 11.0);
+        let budget = char_budget((right - 8.0).max(0.0), 0.0);
+        push_text(
+            &mut list,
+            8.0,
+            status.y + 15.0,
+            truncate_chars(&text, budget),
+            muted,
+            11.0,
+        );
     }
 
     list
@@ -1059,6 +1579,16 @@ mod tests {
             security.permission = Some(PermissionKind::ExternalScheme);
             security.tab_crashed = true;
         }
+        {
+            let daily = state.daily_mut();
+            daily.bookmarks_open = true;
+            daily.history_open = true;
+            daily.find.open();
+            daily.omnibox_suggestions = vec!["x".to_owned()];
+            daily.tls_info = Some("TLS".to_owned());
+            daily.reader_mode = true;
+        }
+        state.set_focus(ChromeFocus::AddressBar);
         let viewport = Size::new(4.0, 4.0);
         let geometry = chrome_geometry(&state, viewport);
         for rect in [
@@ -1077,6 +1607,17 @@ mod tests {
             geometry.crash_panel,
             geometry.crash_reload,
             geometry.status_bar,
+            geometry.bookmark_bar,
+            geometry.bookmark_close,
+            geometry.history_drawer,
+            geometry.history_close,
+            geometry.find_bar,
+            geometry.find_previous,
+            geometry.find_next,
+            geometry.find_close,
+            geometry.reader_toggle,
+            geometry.omnibox_suggestions,
+            geometry.tls_popover,
         ] {
             assert!(rect.x.is_finite());
             assert!(rect.y.is_finite());
@@ -1101,5 +1642,202 @@ mod tests {
         }
         assert!(hit_test_chrome(&state, viewport, 1.0, 1.0).is_some());
         assert_eq!(hit_test_chrome(&state, viewport, f32::INFINITY, 1.0), None);
+    }
+
+    #[test]
+    fn omnibox_suggestions_render_and_hit() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        state.set_focus(ChromeFocus::AddressBar);
+        state.daily_mut().omnibox_suggestions =
+            vec!["example.com".to_owned(), "rust language".to_owned()];
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.omnibox_suggestions.width > 0.0);
+        assert!(geometry.omnibox_suggestions.height >= SUGGESTION_ROW_HEIGHT);
+
+        let x = geometry.omnibox_suggestions.x + 4.0;
+        let first_y = geometry.omnibox_suggestions.y + 2.0 + SUGGESTION_ROW_HEIGHT / 2.0;
+        assert_eq!(
+            hit_test_chrome(&state, viewport, x, first_y),
+            Some(ChromeHit::OmniboxSuggestion(0))
+        );
+        let second_y = first_y + SUGGESTION_ROW_HEIGHT;
+        assert_eq!(
+            hit_test_chrome(&state, viewport, x, second_y),
+            Some(ChromeHit::OmniboxSuggestion(1))
+        );
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "example.com"));
+        assert!(has_text(&list, "rust language"));
+
+        state.set_focus(ChromeFocus::Page);
+        assert_eq!(
+            chrome_geometry(&state, viewport).omnibox_suggestions,
+            Rect::default()
+        );
+    }
+
+    #[test]
+    fn find_bar_renders_and_hits() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        {
+            let find = &mut state.daily_mut().find;
+            find.open();
+            find.query = "rust".to_owned();
+            find.matches = 3;
+            find.active = 1;
+        }
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.find_bar.width > 0.0);
+        for (rect, expected) in [
+            (geometry.find_previous, ChromeHit::FindPrevious),
+            (geometry.find_next, ChromeHit::FindNext),
+            (geometry.find_close, ChromeHit::FindClose),
+        ] {
+            let (x, y) = rect_center(rect);
+            assert_eq!(hit_test_chrome(&state, viewport, x, y), Some(expected));
+        }
+        assert_eq!(
+            hit_test_chrome(
+                &state,
+                viewport,
+                geometry.find_bar.x + 8.0,
+                geometry.find_bar.y + geometry.find_bar.height / 2.0
+            ),
+            Some(ChromeHit::FindBar)
+        );
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "rust"));
+        assert!(has_text(&list, "2/3"));
+    }
+
+    #[test]
+    fn bookmark_and_history_overlays_render_and_hit() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        state.daily_mut().bookmarks_open = true;
+        state.daily_mut().history_open = true;
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.bookmark_bar.width > 0.0);
+        assert!(geometry.history_drawer.width > 0.0);
+
+        let (bx, by) = rect_center(geometry.bookmark_close);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, bx, by),
+            Some(ChromeHit::BookmarkClose)
+        );
+        let (hx, hy) = rect_center(geometry.history_close);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, hx, hy),
+            Some(ChromeHit::HistoryClose)
+        );
+
+        assert_eq!(
+            hit_test_chrome(
+                &state,
+                viewport,
+                geometry.bookmark_bar.x + 10.0,
+                geometry.bookmark_bar.y + geometry.bookmark_bar.height / 2.0
+            ),
+            Some(ChromeHit::BookmarkBar)
+        );
+        assert_eq!(
+            hit_test_chrome(
+                &state,
+                viewport,
+                geometry.history_drawer.x + 10.0,
+                geometry.history_drawer.y + geometry.history_drawer.height / 2.0
+            ),
+            Some(ChromeHit::HistoryDrawer)
+        );
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "Bookmarks"));
+        assert!(has_text(&list, "History"));
+        assert!(has_text(&list, "Ctrl+H to close"));
+    }
+
+    #[test]
+    fn tls_popover_renders_and_hits() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        state.security_mut().tls_secure = true;
+        state.daily_mut().tls_info = Some("TLS 1.3 valid".to_owned());
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.tls_popover.width > 0.0);
+        assert!(geometry.tls_popover.height > 0.0);
+        let (x, y) = rect_center(geometry.tls_popover);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, x, y),
+            Some(ChromeHit::TlsPopover)
+        );
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "TLS 1.3 valid"));
+        assert!(has_text(&list, "Secure"));
+    }
+
+    #[test]
+    fn reader_toggle_renders_and_hits() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.reader_toggle.width > 0.0);
+        let (x, y) = rect_center(geometry.reader_toggle);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, x, y),
+            Some(ChromeHit::ReaderToggle)
+        );
+
+        state.daily_mut().reader_mode = true;
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "Aa"));
+    }
+
+    #[test]
+    fn status_bar_shows_download_and_zoom() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        state.daily_mut().download_status = Some("file.zip 42%".to_owned());
+        state.daily_mut().zoom_percent = 125;
+        let list = build_chrome_display_list(&state, Size::new(800.0, 600.0));
+        assert!(has_text(&list, "file.zip 42%"));
+        assert!(has_text(&list, "125%"));
+    }
+
+    #[test]
+    fn daily_overlays_stay_translucent_without_blur() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        state.set_focus(ChromeFocus::AddressBar);
+        {
+            let daily = state.daily_mut();
+            daily.bookmarks_open = true;
+            daily.history_open = true;
+            daily.find.open();
+            daily.omnibox_suggestions = vec!["example.com".to_owned()];
+            daily.tls_info = Some("TLS".to_owned());
+            daily.reader_mode = true;
+        }
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        let list = build_chrome_display_list(&state, viewport);
+        for rect in [
+            geometry.bookmark_bar,
+            geometry.history_drawer,
+            geometry.find_bar,
+            geometry.omnibox_suggestions,
+            geometry.tls_popover,
+            geometry.reader_toggle,
+        ] {
+            if let Some(color) = rect_color(&list, rect) {
+                assert!(color.a < 255);
+            }
+        }
+        let has_blur = list
+            .commands()
+            .iter()
+            .any(|command| matches!(command, DisplayCommand::BoxShadow { .. }));
+        assert!(!has_blur);
     }
 }

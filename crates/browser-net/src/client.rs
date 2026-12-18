@@ -10,12 +10,15 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use browser_core::{
-    CancellationToken, CspPolicy, FetchRequest, FetchResponse, HttpMethod, Origin, ResourceLimits,
-    TabId, TabMode, Url,
+    CancellationToken, CspPolicy, DownloadEvent, DownloadId, DownloadObserver, DownloadProgress,
+    DownloadRequest, FetchRequest, FetchResponse, HttpMethod, Origin, ResourceLimits, TabId,
+    TabMode, Url,
 };
+use futures_util::StreamExt;
 
 use super::blocker::{BlockerResource, HostBlocker};
 use super::cache::ByteLruCache;
@@ -25,6 +28,10 @@ use super::cors::{
     requested_header_names, serialize_origin, CorsError, CredentialsMode,
 };
 use super::csp::{parse_csp_headers, CspChecker};
+use super::download::{
+    next_download_id, response_filename, DownloadTarget, ProgressThrottle, StreamingHttpTransport,
+    StreamingResponse,
+};
 use super::hsts::HstsStore;
 use super::{
     is_sensitive_header, now_unix_ms, parse_max_age, validate_http_url, CacheEntry, HttpTransport,
@@ -309,6 +316,7 @@ const fn cache_budget_bytes(limits: &ResourceLimits) -> usize {
 /// Network client with per-tab cookie jars and a byte-bounded cache.
 pub struct TabbedNetClient {
     transport: Arc<dyn HttpTransport>,
+    stream_transport: Mutex<Option<Arc<dyn StreamingHttpTransport>>>,
     limits: ResourceLimits,
     cache: Mutex<ByteLruCache>,
     jars: TabCookieJars,
@@ -327,6 +335,7 @@ impl TabbedNetClient {
         Self {
             cache: Mutex::new(ByteLruCache::new(cache_budget_bytes(&limits), limits)),
             transport,
+            stream_transport: Mutex::new(None),
             limits,
             jars: TabCookieJars::new(),
             tab_modes: Mutex::new(BTreeMap::new()),
@@ -593,6 +602,300 @@ impl TabbedNetClient {
     ) -> Result<FetchResponse, NetError> {
         self.fetch_for_tab_inner(tab, request, context, Some(token), Some(origin))
             .await
+    }
+
+    /// Configures the streaming transport used by
+    /// [`TabbedNetClient::download_for_tab`]. Downloads fail with
+    /// [`NetError::Transport`] until one is set.
+    pub fn set_streaming_transport(&self, transport: Arc<dyn StreamingHttpTransport>) {
+        if let Ok(mut slot) = self.stream_transport.lock() {
+            *slot = Some(transport);
+        }
+    }
+
+    /// Downloads a response body for `tab` to disk as it streams.
+    ///
+    /// The body is written chunk by chunk to a temporary file in
+    /// `request.directory`, progress is throttled to one event per
+    /// 64 KiB or 100 ms, and the file is renamed to a sanitized,
+    /// collision-free final name. Requires
+    /// [`TabbedNetClient::set_streaming_transport`].
+    ///
+    /// # Errors
+    /// Returns [`NetError::Cancelled`] when `token` is cancelled (the
+    /// temporary file is removed), [`NetError::ResponseTooLarge`]
+    /// beyond `limits.max_response_bytes`, and transport or validation
+    /// errors otherwise.
+    pub async fn download_for_tab(
+        &self,
+        tab: TabId,
+        request: &DownloadRequest,
+        observer: &mut dyn DownloadObserver,
+        token: &CancellationToken,
+    ) -> Result<PathBuf, NetError> {
+        self.download_for_tab_ctx(
+            tab,
+            request,
+            FetchContext::UserInitiated,
+            None,
+            observer,
+            token,
+        )
+        .await
+    }
+
+    /// Page-triggered download: [`FetchContext::PageInitiated`] (SSRF
+    /// guard on every hop) with redirects pinned to the download URL's
+    /// origin.
+    ///
+    /// # Errors
+    /// Returns the errors of [`TabbedNetClient::download_for_tab_ctx`].
+    pub async fn download_for_tab_page(
+        &self,
+        tab: TabId,
+        request: &DownloadRequest,
+        observer: &mut dyn DownloadObserver,
+        token: &CancellationToken,
+    ) -> Result<PathBuf, NetError> {
+        self.download_for_tab_ctx(
+            tab,
+            request,
+            FetchContext::PageInitiated,
+            Some(&request.url),
+            observer,
+            token,
+        )
+        .await
+    }
+
+    /// Like [`TabbedNetClient::download_for_tab`] under an explicit
+    /// [`FetchContext`]. `allowed_origin` pins every hop (including
+    /// redirects) to one origin before the request is sent.
+    ///
+    /// # Errors
+    /// Returns the errors of [`TabbedNetClient::download_for_tab`] plus
+    /// [`NetError::CrossOriginBlocked`] for a cross-origin hop.
+    pub async fn download_for_tab_ctx(
+        &self,
+        tab: TabId,
+        request: &DownloadRequest,
+        context: FetchContext,
+        allowed_origin: Option<&Url>,
+        observer: &mut dyn DownloadObserver,
+        token: &CancellationToken,
+    ) -> Result<PathBuf, NetError> {
+        let transport = match self.stream_transport.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => None,
+        };
+        let Some(transport) = transport else {
+            return Err(NetError::Transport(
+                "no streaming transport configured for downloads".to_owned(),
+            ));
+        };
+        let id = next_download_id();
+        let outcome = self
+            .download_loop(
+                transport.as_ref(),
+                id,
+                tab,
+                request,
+                context,
+                allowed_origin,
+                observer,
+                token,
+            )
+            .await;
+        if let Err(error) = &outcome {
+            match error {
+                NetError::Cancelled => observer.on_event(&DownloadEvent::Cancelled { id }),
+                other => observer.on_event(&DownloadEvent::Failed {
+                    id,
+                    message: other.to_string(),
+                }),
+            }
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_loop(
+        &self,
+        transport: &dyn StreamingHttpTransport,
+        id: DownloadId,
+        tab: TabId,
+        request: &DownloadRequest,
+        context: FetchContext,
+        allowed_origin: Option<&Url>,
+        observer: &mut dyn DownloadObserver,
+        token: &CancellationToken,
+    ) -> Result<PathBuf, NetError> {
+        let generation = self.tab_generation(tab);
+        let csp_snapshot = if context == FetchContext::PageInitiated {
+            self.csp_for_tab(tab)
+        } else {
+            None
+        };
+        let mut current_url = request.url.clone();
+        let mut followed: u32 = 0;
+        loop {
+            if token.is_cancelled() {
+                return Err(NetError::Cancelled);
+            }
+            validate_http_url(&current_url)?;
+            if let Some(origin) = allowed_origin {
+                if !same_origin(origin, &current_url) {
+                    return Err(NetError::CrossOriginBlocked {
+                        from: origin.to_string(),
+                        to: current_url.to_string(),
+                    });
+                }
+            }
+            if current_url.scheme() == "http" {
+                if let Ok(store) = self.hsts.lock() {
+                    if let Some(upgraded) = store.upgrade_url(&current_url, now_unix_ms()) {
+                        current_url = upgraded;
+                    }
+                }
+            }
+            if context == FetchContext::PageInitiated {
+                let blocked = match self.blocker.lock() {
+                    Ok(blocker) => {
+                        blocker.should_block(tab, &current_url, BlockerResource::Subresource)
+                    }
+                    Err(_) => true,
+                };
+                if blocked {
+                    return Err(NetError::Transport(format!(
+                        "blocked by tracker blocker: {}",
+                        current_url.host_str().unwrap_or("")
+                    )));
+                }
+                if let Some((doc_origin, policies)) = &csp_snapshot {
+                    let checker = CspChecker::new(policies, doc_origin);
+                    if !checker.allows_connect(&current_url) {
+                        return Err(NetError::Transport(format!(
+                            "blocked by CSP connect-src: {}",
+                            current_url.host_str().unwrap_or("")
+                        )));
+                    }
+                }
+                validate_page_target(&current_url, &self.limits).await?;
+            }
+            let mut wire = FetchRequest::get(current_url.clone());
+            let cookie_header = self.jars.header_for(tab, &current_url);
+            if !cookie_header.is_empty() {
+                wire.headers.push(("Cookie".to_owned(), cookie_header));
+            }
+            let response =
+                tokio::time::timeout(self.limits.request_timeout, transport.fetch_stream(wire))
+                    .await
+                    .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
+            // The tab may have been closed while this hop was in flight;
+            // drop every side effect for the stale generation.
+            if self.tab_generation(tab) != generation {
+                return Err(NetError::Cancelled);
+            }
+            for (name, value) in &response.headers {
+                if name.eq_ignore_ascii_case("set-cookie") {
+                    self.jars.set_from_header(tab, value, &response.final_url)?;
+                }
+            }
+            if let Ok(mut store) = self.hsts.lock() {
+                store.observe_headers(&response.final_url, &response.headers, now_unix_ms());
+            }
+            if !is_redirect_status(response.status) {
+                if !(200..=299).contains(&response.status) {
+                    return Err(NetError::Transport(format!(
+                        "download failed with HTTP status {}",
+                        response.status
+                    )));
+                }
+                return self
+                    .save_download(id, request, response, observer, token)
+                    .await;
+            }
+            let Some(location) = response.header("location").map(str::to_owned) else {
+                return Err(NetError::Transport(
+                    "redirect response without Location".to_owned(),
+                ));
+            };
+            if followed >= self.limits.max_redirects {
+                return Err(NetError::TooManyRedirects {
+                    max: self.limits.max_redirects,
+                });
+            }
+            let target = match response.final_url.join(&location) {
+                Ok(target) => target,
+                Err(_) => {
+                    return Err(NetError::Transport(format!(
+                        "invalid redirect Location: {location}"
+                    )))
+                }
+            };
+            validate_http_url(&target)?;
+            current_url = target;
+            followed = followed.saturating_add(1);
+        }
+    }
+
+    async fn save_download(
+        &self,
+        id: DownloadId,
+        request: &DownloadRequest,
+        response: StreamingResponse,
+        observer: &mut dyn DownloadObserver,
+        token: &CancellationToken,
+    ) -> Result<PathBuf, NetError> {
+        let total = response.content_length();
+        if let Some(total) = total {
+            if total > self.limits.max_response_bytes as u64 {
+                return Err(NetError::ResponseTooLarge {
+                    max: self.limits.max_response_bytes,
+                });
+            }
+        }
+        let name = response_filename(
+            &response.headers,
+            &response.final_url,
+            &request.suggested_name,
+        );
+        let directory = PathBuf::from(&request.directory);
+        let mut target = DownloadTarget::create(&directory, &name)?;
+        let path_text = target.final_path().to_string_lossy().into_owned();
+        observer.on_event(&DownloadEvent::Started {
+            id,
+            path: path_text.clone(),
+        });
+        let mut throttle = ProgressThrottle::new();
+        let mut body = response.body;
+        loop {
+            if token.is_cancelled() {
+                return Err(NetError::Cancelled);
+            }
+            let next = tokio::time::timeout(self.limits.request_timeout, body.next()).await;
+            let chunk = match next {
+                Err(_) => return Err(NetError::Timeout(self.limits.request_timeout)),
+                Ok(None) => break,
+                Ok(Some(Err(error))) => return Err(error),
+                Ok(Some(Ok(chunk))) => chunk,
+            };
+            let written = target.write_chunk(&chunk, self.limits.max_response_bytes)?;
+            if throttle.should_report(written) {
+                observer.on_event(&DownloadEvent::Progress(DownloadProgress {
+                    id,
+                    downloaded: written,
+                    total,
+                    path: path_text.clone(),
+                }));
+            }
+        }
+        let path = target.finalize()?;
+        observer.on_event(&DownloadEvent::Completed {
+            id,
+            path: path.to_string_lossy().into_owned(),
+        });
+        Ok(path)
     }
 
     /// CORS-aware fetch for page-initiated requests (scripts calling
@@ -990,9 +1293,14 @@ impl TabbedNetClient {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use bytes::Bytes;
+    use futures_util::{stream, StreamExt};
 
     use super::super::mock::MockHttpTransport;
     use super::*;
+    use crate::BoxFuture;
 
     fn parse_url(text: &str) -> Option<Url> {
         Url::parse(text).ok()
@@ -2011,5 +2319,441 @@ mod tests {
         assert!(client.jars.header_for(tab, &page).contains("sid=secret"));
         client.open_tab(tab, TabMode::Private);
         assert_eq!(client.jars.header_for(tab, &page), "");
+    }
+
+    #[derive(Clone)]
+    struct MockStreamReply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        chunks: Vec<Vec<u8>>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockStreamingTransport {
+        replies: Arc<Mutex<BTreeMap<String, MockStreamReply>>>,
+        calls: Arc<Mutex<Vec<String>>>,
+        polled: Arc<AtomicUsize>,
+        cancel_after: Arc<Mutex<Option<(usize, CancellationToken)>>>,
+    }
+
+    impl MockStreamingTransport {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn respond(
+            &self,
+            url: &str,
+            status: u16,
+            headers: Vec<(String, String)>,
+            chunks: Vec<Vec<u8>>,
+        ) {
+            if let Ok(mut replies) = self.replies.lock() {
+                replies.insert(
+                    url.to_owned(),
+                    MockStreamReply {
+                        status,
+                        headers,
+                        chunks,
+                    },
+                );
+            }
+        }
+
+        fn cancel_after(&self, polls: usize, token: &CancellationToken) {
+            if let Ok(mut slot) = self.cancel_after.lock() {
+                *slot = Some((polls, token.clone()));
+            }
+        }
+    }
+
+    impl StreamingHttpTransport for MockStreamingTransport {
+        fn fetch_stream<'a>(
+            &'a self,
+            request: FetchRequest,
+        ) -> BoxFuture<'a, Result<StreamingResponse, NetError>> {
+            Box::pin(async move {
+                if let Ok(mut calls) = self.calls.lock() {
+                    calls.push(request.url.to_string());
+                }
+                let reply = {
+                    let replies = self.replies.lock().map_err(|_| {
+                        NetError::Transport("mock streaming lock poisoned".to_owned())
+                    })?;
+                    replies.get(&request.url.to_string()).cloned()
+                };
+                let Some(reply) = reply else {
+                    return Err(NetError::Transport(format!(
+                        "no streamed mock response for {}",
+                        request.url
+                    )));
+                };
+                let polled = Arc::clone(&self.polled);
+                let cancel = self.cancel_after.lock().ok().and_then(|slot| slot.clone());
+                let chunks = reply
+                    .chunks
+                    .into_iter()
+                    .map(|chunk| Ok::<Bytes, NetError>(Bytes::from(chunk)));
+                let body = stream::iter(chunks)
+                    .inspect(move |_| {
+                        let count = polled.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some((after, token)) = &cancel {
+                            if count == *after {
+                                token.cancel();
+                            }
+                        }
+                    })
+                    .boxed();
+                Ok(StreamingResponse {
+                    status: reply.status,
+                    headers: reply.headers,
+                    final_url: request.url,
+                    body,
+                })
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        events: Vec<DownloadEvent>,
+        polled_at_first_progress: Option<usize>,
+        polled: Option<Arc<AtomicUsize>>,
+    }
+
+    impl DownloadObserver for RecordingObserver {
+        fn on_event(&mut self, event: &DownloadEvent) {
+            if matches!(event, DownloadEvent::Progress(_))
+                && self.polled_at_first_progress.is_none()
+            {
+                if let Some(polled) = &self.polled {
+                    self.polled_at_first_progress = Some(polled.load(Ordering::SeqCst));
+                }
+            }
+            self.events.push(event.clone());
+        }
+    }
+
+    fn temp_download_dir(label: &str) -> Option<PathBuf> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "browser-net-download-{label}-{}-{counter}",
+            std::process::id()
+        ));
+        match std::fs::create_dir_all(&directory) {
+            Ok(()) => Some(directory),
+            Err(_) => None,
+        }
+    }
+
+    fn download_request(url: &str, directory: &std::path::Path) -> Option<DownloadRequest> {
+        parse_url(url).map(|url| DownloadRequest {
+            url,
+            suggested_name: "suggested.bin".to_owned(),
+            directory: directory.to_string_lossy().into_owned(),
+        })
+    }
+
+    fn download_client(
+        transport: MockStreamingTransport,
+        limits: ResourceLimits,
+    ) -> TabbedNetClient {
+        let client = TabbedNetClient::new(Arc::new(MockHttpTransport::new()), limits);
+        client.set_streaming_transport(Arc::new(transport));
+        client
+    }
+
+    fn entry_count(directory: &std::path::Path) -> usize {
+        std::fs::read_dir(directory)
+            .map(|entries| entries.count())
+            .unwrap_or(usize::MAX)
+    }
+
+    #[tokio::test]
+    async fn download_streams_chunks_with_monotonic_progress() {
+        let Some(directory) = temp_download_dir("progress") else {
+            return;
+        };
+        let Some(request) = download_request("https://a.example/files/report.bin", &directory)
+        else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        let transport = MockStreamingTransport::new();
+        let chunk = vec![b'x'; 64 * 1024];
+        let total = 4 * chunk.len();
+        transport.respond(
+            "https://a.example/files/report.bin",
+            200,
+            vec![("Content-Length".to_owned(), total.to_string())],
+            vec![chunk.clone(), chunk.clone(), chunk.clone(), chunk],
+        );
+        let polled = Arc::clone(&transport.polled);
+        let client = download_client(transport, ResourceLimits::default());
+        let mut observer = RecordingObserver {
+            polled: Some(polled),
+            ..RecordingObserver::default()
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .download_for_tab(TabId::new(1), &request, &mut observer, &token)
+            .await;
+        let Ok(path) = result else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        assert_eq!(
+            std::fs::metadata(&path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0),
+            total as u64
+        );
+        let progress: Vec<u64> = observer
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                DownloadEvent::Progress(progress) => Some(progress.downloaded),
+                _ => None,
+            })
+            .collect();
+        assert!(!progress.is_empty());
+        assert!(progress.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(matches!(
+            observer.polled_at_first_progress,
+            Some(polled) if polled < 4
+        ));
+        assert!(matches!(
+            observer.events.last(),
+            Some(DownloadEvent::Completed { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_removes_temporary_and_reserved_files() {
+        let Some(directory) = temp_download_dir("cancel") else {
+            return;
+        };
+        let Some(request) = download_request("https://a.example/cancel.bin", &directory) else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        let transport = MockStreamingTransport::new();
+        let chunk = vec![b'y'; 64 * 1024];
+        transport.respond(
+            "https://a.example/cancel.bin",
+            200,
+            Vec::new(),
+            vec![chunk.clone(), chunk.clone(), chunk],
+        );
+        let token = CancellationToken::new();
+        transport.cancel_after(2, &token);
+        let client = download_client(transport, ResourceLimits::default());
+        let mut observer = RecordingObserver::default();
+        let result = client
+            .download_for_tab(TabId::new(2), &request, &mut observer, &token)
+            .await;
+        assert!(matches!(result, Err(NetError::Cancelled)));
+        assert_eq!(entry_count(&directory), 0);
+        assert!(observer
+            .events
+            .iter()
+            .any(|event| matches!(event, DownloadEvent::Cancelled { .. })));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn existing_name_gets_numeric_suffix_without_overwrite() {
+        let Some(directory) = temp_download_dir("collision") else {
+            return;
+        };
+        let existing = directory.join("report.txt");
+        if std::fs::write(&existing, b"keep").is_err() {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        }
+        let Some(request) = download_request("https://a.example/report.txt", &directory) else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        let transport = MockStreamingTransport::new();
+        transport.respond(
+            "https://a.example/report.txt",
+            200,
+            vec![(
+                "Content-Disposition".to_owned(),
+                "attachment; filename=report.txt".to_owned(),
+            )],
+            vec![b"new".to_vec()],
+        );
+        let client = download_client(transport, ResourceLimits::default());
+        let token = CancellationToken::new();
+        let mut observer = RecordingObserver::default();
+        let first = client
+            .download_for_tab(TabId::new(3), &request, &mut observer, &token)
+            .await;
+        let Ok(first) = first else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        assert_eq!(
+            first.file_name().and_then(|name| name.to_str()),
+            Some("report-1.txt")
+        );
+        assert_eq!(std::fs::read(&existing).ok(), Some(b"keep".to_vec()));
+        assert_eq!(std::fs::read(&first).ok(), Some(b"new".to_vec()));
+        let second = client
+            .download_for_tab(TabId::new(3), &request, &mut observer, &token)
+            .await;
+        let Ok(second) = second else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        assert_eq!(
+            second.file_name().and_then(|name| name.to_str()),
+            Some("report-2.txt")
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn download_stops_at_response_size_cap() {
+        let Some(directory) = temp_download_dir("size-cap") else {
+            return;
+        };
+        let Some(request) = download_request("https://a.example/big.bin", &directory) else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        let transport = MockStreamingTransport::new();
+        transport.respond(
+            "https://a.example/big.bin",
+            200,
+            Vec::new(),
+            vec![vec![b'a'; 8], vec![b'b'; 8]],
+        );
+        let limits = ResourceLimits {
+            max_response_bytes: 10,
+            ..ResourceLimits::default()
+        };
+        let client = download_client(transport, limits);
+        let token = CancellationToken::new();
+        let mut observer = RecordingObserver::default();
+        let result = client
+            .download_for_tab(TabId::new(4), &request, &mut observer, &token)
+            .await;
+        assert!(matches!(
+            result,
+            Err(NetError::ResponseTooLarge { max: 10 })
+        ));
+        assert_eq!(entry_count(&directory), 0);
+        assert!(observer
+            .events
+            .iter()
+            .any(|event| matches!(event, DownloadEvent::Failed { .. })));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn page_initiated_download_blocks_loopback() {
+        let Some(directory) = temp_download_dir("ssrf") else {
+            return;
+        };
+        let Some(request) = download_request("http://127.0.0.1/file.bin", &directory) else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        let client = download_client(MockStreamingTransport::new(), ResourceLimits::default());
+        let token = CancellationToken::new();
+        let mut observer = RecordingObserver::default();
+        let result = client
+            .download_for_tab_ctx(
+                TabId::new(5),
+                &request,
+                FetchContext::PageInitiated,
+                None,
+                &mut observer,
+                &token,
+            )
+            .await;
+        assert!(matches!(result, Err(NetError::BlockedAddress(_))));
+        assert_eq!(entry_count(&directory), 0);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn same_origin_download_rejects_cross_origin_redirect() {
+        let Some(directory) = temp_download_dir("same-origin") else {
+            return;
+        };
+        let Some(request) = download_request("https://a.example/start", &directory) else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        let transport = MockStreamingTransport::new();
+        transport.respond(
+            "https://a.example/start",
+            302,
+            vec![("Location".to_owned(), "https://b.example/file".to_owned())],
+            Vec::new(),
+        );
+        let calls = Arc::clone(&transport.calls);
+        let client = download_client(transport, ResourceLimits::default());
+        let Some(origin) = parse_url("https://a.example/start") else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        let token = CancellationToken::new();
+        let mut observer = RecordingObserver::default();
+        let result = client
+            .download_for_tab_ctx(
+                TabId::new(6),
+                &request,
+                FetchContext::UserInitiated,
+                Some(&origin),
+                &mut observer,
+                &token,
+            )
+            .await;
+        assert!(matches!(result, Err(NetError::CrossOriginBlocked { .. })));
+        assert_eq!(calls.lock().map(|calls| calls.len()).unwrap_or(0), 1);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn download_redirects_stay_bounded() {
+        let Some(directory) = temp_download_dir("redirects") else {
+            return;
+        };
+        let Some(request) = download_request("https://a.example/start", &directory) else {
+            let _ = std::fs::remove_dir_all(&directory);
+            return;
+        };
+        let transport = MockStreamingTransport::new();
+        transport.respond(
+            "https://a.example/start",
+            302,
+            vec![("Location".to_owned(), "https://b.example/next".to_owned())],
+            Vec::new(),
+        );
+        transport.respond(
+            "https://b.example/next",
+            302,
+            vec![("Location".to_owned(), "https://a.example/start".to_owned())],
+            Vec::new(),
+        );
+        let limits = ResourceLimits {
+            max_redirects: 2,
+            ..ResourceLimits::default()
+        };
+        let client = download_client(transport, limits);
+        let token = CancellationToken::new();
+        let mut observer = RecordingObserver::default();
+        let result = client
+            .download_for_tab(TabId::new(7), &request, &mut observer, &token)
+            .await;
+        assert!(matches!(result, Err(NetError::TooManyRedirects { max: 2 })));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }
