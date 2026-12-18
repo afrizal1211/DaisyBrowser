@@ -6,7 +6,7 @@
 //! rectangles with `wgpu`. This crate deliberately has no `winit`
 //! dependency: windowing/surface ownership lives in the app/UI layer.
 
-use browser_core::{Color, Rect, ResourceId};
+use browser_core::{Color, DecodedImage, Rect, ResourceId};
 use thiserror::Error;
 
 #[cfg(feature = "backend-cpu")]
@@ -45,6 +45,78 @@ pub enum FrameStatus {
     Skipped,
 }
 
+/// Opaque handle to an uploaded image texture.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ImageHandle(u64);
+
+impl ImageHandle {
+    /// Creates a handle from a backend-owned identifier.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Raw backend identifier.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Opaque handle to one rasterized glyph in the glyph atlas.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct GlyphHandle(u64);
+
+impl GlyphHandle {
+    /// Creates a handle from a backend-owned identifier.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Raw backend identifier.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// One rasterized glyph bitmap in RGBA8 order.
+#[derive(Clone, Debug, Default)]
+pub struct GlyphBitmap {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Row-major RGBA pixels.
+    pub rgba: Vec<u8>,
+}
+
+/// Optional backend contract for uploading image and glyph payloads.
+///
+/// This does not change [`DisplayCommand`]: a backend may use the handles
+/// internally while the display list keeps its existing resource ids.
+pub trait TextureRegistry {
+    /// Uploads a decoded image and returns its handle.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] when the image exceeds backend limits or
+    /// allocation fails.
+    fn upload_image(&mut self, image: &DecodedImage) -> Result<ImageHandle, PaintError>;
+
+    /// Releases one image texture. Unknown handles are ignored.
+    fn release_image(&mut self, handle: ImageHandle);
+
+    /// Uploads a glyph bitmap and returns its atlas handle.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] when the glyph exceeds atlas limits.
+    fn upload_glyph(&mut self, glyph: &GlyphBitmap) -> Result<GlyphHandle, PaintError>;
+
+    /// Releases one glyph. Unknown handles are ignored.
+    fn release_glyph(&mut self, handle: GlyphHandle);
+}
+
 /// One drawing operation in a [`DisplayList`].
 ///
 /// Marked `#[non_exhaustive]`: matches outside this crate must include a
@@ -59,6 +131,37 @@ pub enum DisplayCommand {
         /// Corner radius in CSS pixels (clamped to half the smaller side).
         radius: f32,
         /// Fill color.
+        color: Color,
+    },
+    /// Filled rounded rectangle with per-corner radii.
+    RoundedRectRadii {
+        /// Bounds in CSS pixels.
+        rect: Rect,
+        /// Radii as [top-left, top-right, bottom-right, bottom-left].
+        radii: [f32; 4],
+        /// Fill color.
+        color: Color,
+    },
+    /// Per-side border with optional corner radii.
+    BorderSides {
+        /// Border box in CSS pixels.
+        rect: Rect,
+        /// Widths as [top, right, bottom, left].
+        widths: [f32; 4],
+        /// Colors as [top, right, bottom, left].
+        colors: [Color; 4],
+        /// Radii as [top-left, top-right, bottom-right, bottom-left].
+        radii: [f32; 4],
+    },
+    /// Lightweight outer box shadow.
+    BoxShadow {
+        /// Shadow bounds in CSS pixels.
+        rect: Rect,
+        /// Corner radius.
+        radius: f32,
+        /// Blur radius.
+        blur: f32,
+        /// Shadow color, already alpha-adjusted.
         color: Color,
     },
     /// A run of text at a baseline origin.

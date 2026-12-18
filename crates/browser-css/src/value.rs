@@ -1,9 +1,11 @@
 //! CSS value parsing helpers: colors, `!important`, shorthand
 //! expansion, the `border` shorthand, and opacity.
 
+use std::collections::BTreeMap;
+
 use browser_core::Color;
 
-use crate::{CssError, Declaration, LengthValue};
+use crate::{BoxShadow, CssError, Declaration, GridTrack, LengthValue};
 
 fn invalid_color(input: &str) -> CssError {
     CssError::InvalidValue {
@@ -413,7 +415,7 @@ pub fn parse_border(value: &str) -> Result<BorderShorthand, CssError> {
             }
             _ => {}
         }
-        if let Ok(length) = LengthValue::parse_length(token) {
+        if let Ok(length) = parse_length_or_calc(token) {
             if length != LengthValue::Auto {
                 shorthand.width = length;
                 continue;
@@ -444,6 +446,589 @@ pub fn parse_opacity(value: &str) -> Option<f32> {
         }
         Some(parsed.clamp(0.0, 1.0))
     }
+}
+
+/// Maximum nesting depth accepted when expanding `var()` references.
+pub const MAX_VAR_DEPTH: usize = 32;
+/// Maximum expanded size of one `var()` substitution, in bytes.
+const MAX_VAR_OUTPUT: usize = 64 * 1024;
+
+fn starts_var_function(chars: &[char], pos: usize) -> bool {
+    let boundary = pos == 0
+        || !matches!(
+            chars.get(pos - 1),
+            Some(ch) if ch.is_alphanumeric() || *ch == '-' || *ch == '_'
+        );
+    if !boundary {
+        return false;
+    }
+    let Some(&v) = chars.get(pos) else {
+        return false;
+    };
+    let Some(&a) = chars.get(pos + 1) else {
+        return false;
+    };
+    let Some(&r) = chars.get(pos + 2) else {
+        return false;
+    };
+    let Some(&open) = chars.get(pos + 3) else {
+        return false;
+    };
+    v.eq_ignore_ascii_case(&'v')
+        && a.eq_ignore_ascii_case(&'a')
+        && r.eq_ignore_ascii_case(&'r')
+        && open == '('
+}
+
+/// Splits `var()` arguments at the first top-level comma.
+fn split_var_arguments(inner: &str) -> (&str, Option<&str>) {
+    let mut paren_depth: usize = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in inner.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => paren_depth = paren_depth.saturating_add(1),
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ',' if paren_depth == 0 => {
+                return (&inner[..index], Some(inner[index + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    (inner.trim(), None)
+}
+
+fn substitute_variables_inner(
+    value: &str,
+    custom: &BTreeMap<String, String>,
+    depth: usize,
+    visited: &mut Vec<String>,
+) -> Option<String> {
+    if depth > MAX_VAR_DEPTH {
+        return None;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::new();
+    let mut pos: usize = 0;
+    while let Some(&ch) = chars.get(pos) {
+        if !starts_var_function(&chars, pos) {
+            out.push(ch);
+            if out.len() > MAX_VAR_OUTPUT {
+                return None;
+            }
+            pos += 1;
+            continue;
+        }
+        pos += 4;
+        let start = pos;
+        let mut paren_depth: usize = 1;
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut end: Option<usize> = None;
+        while let Some(&inner) = chars.get(pos) {
+            pos += 1;
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if inner == '\\' {
+                    escaped = true;
+                } else if inner == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match inner {
+                '"' | '\'' => quote = Some(inner),
+                '(' => paren_depth = paren_depth.saturating_add(1),
+                ')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if paren_depth == 0 {
+                        end = Some(pos - 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end?;
+        let inner: String = chars.get(start..end)?.iter().collect();
+        let (name, fallback) = split_var_arguments(&inner);
+        let name = name.trim();
+        if !name.starts_with("--") || name.len() < 3 {
+            return None;
+        }
+        if visited.iter().any(|seen| seen.as_str() == name) {
+            return None;
+        }
+        let replacement = match custom.get(name) {
+            Some(raw) => {
+                visited.push(name.to_owned());
+                let resolved = substitute_variables_inner(raw, custom, depth + 1, visited);
+                visited.pop();
+                resolved?
+            }
+            None => substitute_variables_inner(fallback?, custom, depth + 1, visited)?,
+        };
+        if out.len().saturating_add(replacement.len()) > MAX_VAR_OUTPUT {
+            return None;
+        }
+        out.push_str(&replacement);
+    }
+    Some(out)
+}
+
+/// Replaces `var(--name, fallback)` references using `custom`.
+///
+/// Returns `None` for unknown names without a fallback, reference
+/// cycles, nesting deeper than [`MAX_VAR_DEPTH`], or output larger than
+/// the internal bound. Custom property names are case-sensitive.
+#[must_use]
+pub fn substitute_variables(value: &str, custom: &BTreeMap<String, String>) -> Option<String> {
+    substitute_variables_inner(value, custom, 0, &mut Vec::new())
+}
+
+/// Maximum characters accepted inside a `calc()` expression.
+pub const MAX_CALC_LENGTH: usize = 1024;
+/// Maximum parenthesis depth accepted in `calc()`.
+pub const MAX_CALC_DEPTH: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CalcUnit {
+    None,
+    Px,
+    Percent,
+    Em,
+    Rem,
+    Vw,
+    Vh,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CalcValue {
+    magnitude: f32,
+    unit: CalcUnit,
+}
+
+struct CalcParser {
+    chars: Vec<char>,
+    pos: usize,
+    depth: usize,
+}
+
+impl CalcParser {
+    fn new(input: &str) -> Self {
+        Self {
+            chars: input.chars().collect(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(ch) if ch.is_whitespace()) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_expression(&mut self) -> Option<CalcValue> {
+        self.parse_sum()
+    }
+
+    fn parse_sum(&mut self) -> Option<CalcValue> {
+        let mut left = self.parse_product()?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('+') => {
+                    self.pos += 1;
+                    let right = self.parse_product()?;
+                    left = combine_add(left, right, false)?;
+                }
+                Some('-') => {
+                    self.pos += 1;
+                    let right = self.parse_product()?;
+                    left = combine_add(left, right, true)?;
+                }
+                _ => break,
+            }
+        }
+        Some(left)
+    }
+
+    fn parse_product(&mut self) -> Option<CalcValue> {
+        let mut left = self.parse_factor()?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('*') => {
+                    self.pos += 1;
+                    let right = self.parse_factor()?;
+                    left = combine_mul(left, right)?;
+                }
+                Some('/') => {
+                    self.pos += 1;
+                    let right = self.parse_factor()?;
+                    left = combine_div(left, right)?;
+                }
+                _ => break,
+            }
+        }
+        Some(left)
+    }
+
+    fn parse_factor(&mut self) -> Option<CalcValue> {
+        self.skip_ws();
+        match self.peek() {
+            Some('(') => {
+                if self.depth >= MAX_CALC_DEPTH {
+                    return None;
+                }
+                self.pos += 1;
+                self.depth += 1;
+                let inner = self.parse_sum()?;
+                self.skip_ws();
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.pos += 1;
+                self.depth -= 1;
+                Some(inner)
+            }
+            Some('-') => {
+                self.pos += 1;
+                let value = self.parse_factor()?;
+                Some(CalcValue {
+                    magnitude: -value.magnitude,
+                    unit: value.unit,
+                })
+            }
+            Some('+') => {
+                self.pos += 1;
+                self.parse_factor()
+            }
+            _ => self.parse_number_with_unit(),
+        }
+    }
+
+    fn parse_number_with_unit(&mut self) -> Option<CalcValue> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(ch) if ch.is_ascii_digit() || ch == '.') {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        let number: String = self.chars.get(start..self.pos)?.iter().collect();
+        let magnitude: f32 = number.parse().ok()?;
+        if !magnitude.is_finite() {
+            return None;
+        }
+        let unit_start = self.pos;
+        while matches!(self.peek(), Some(ch) if ch.is_ascii_alphabetic() || ch == '%') {
+            self.pos += 1;
+        }
+        let unit_text: String = self
+            .chars
+            .get(unit_start..self.pos)?
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let unit = match unit_text.as_str() {
+            "" => CalcUnit::None,
+            "px" => CalcUnit::Px,
+            "%" => CalcUnit::Percent,
+            "em" => CalcUnit::Em,
+            "rem" => CalcUnit::Rem,
+            "vw" => CalcUnit::Vw,
+            "vh" => CalcUnit::Vh,
+            _ => return None,
+        };
+        Some(CalcValue { magnitude, unit })
+    }
+}
+
+fn combine_add(left: CalcValue, right: CalcValue, subtract: bool) -> Option<CalcValue> {
+    if left.unit != right.unit {
+        return None;
+    }
+    let right_magnitude = if subtract {
+        -right.magnitude
+    } else {
+        right.magnitude
+    };
+    Some(CalcValue {
+        magnitude: left.magnitude + right_magnitude,
+        unit: left.unit,
+    })
+}
+
+fn combine_mul(left: CalcValue, right: CalcValue) -> Option<CalcValue> {
+    let unit = match (left.unit, right.unit) {
+        (CalcUnit::None, unit) | (unit, CalcUnit::None) => unit,
+        _ => return None,
+    };
+    Some(CalcValue {
+        magnitude: left.magnitude * right.magnitude,
+        unit,
+    })
+}
+
+fn combine_div(left: CalcValue, right: CalcValue) -> Option<CalcValue> {
+    if right.magnitude == 0.0 {
+        return None;
+    }
+    match (left.unit, right.unit) {
+        (unit, CalcUnit::None) => Some(CalcValue {
+            magnitude: left.magnitude / right.magnitude,
+            unit,
+        }),
+        (a, b) if a == b => Some(CalcValue {
+            magnitude: left.magnitude / right.magnitude,
+            unit: CalcUnit::None,
+        }),
+        _ => None,
+    }
+}
+
+/// Evaluates a `calc()` expression over lengths.
+///
+/// Supports `+ - * /` with parentheses and `px`, `%`, `em`, `rem`,
+/// `vw`, `vh`. Returns `None` for mixed units that cannot be represented
+/// by one [`LengthValue`], a unitless result, invalid syntax, input
+/// longer than [`MAX_CALC_LENGTH`], or nesting deeper than
+/// [`MAX_CALC_DEPTH`].
+#[must_use]
+pub fn parse_calc(input: &str) -> Option<LengthValue> {
+    let trimmed = input.trim();
+    let expression = if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc("))
+    {
+        let tail = trimmed.get(5..)?;
+        tail.strip_suffix(')')?
+    } else {
+        trimmed
+    };
+    if expression.len() > MAX_CALC_LENGTH {
+        return None;
+    }
+    let mut parser = CalcParser::new(expression);
+    let value = parser.parse_expression()?;
+    parser.skip_ws();
+    if parser.peek().is_some() {
+        return None;
+    }
+    if !value.magnitude.is_finite() {
+        return None;
+    }
+    match value.unit {
+        CalcUnit::Px => Some(LengthValue::Px(value.magnitude)),
+        CalcUnit::Percent => Some(LengthValue::Percent(value.magnitude)),
+        CalcUnit::Em => Some(LengthValue::Em(value.magnitude)),
+        CalcUnit::Rem => Some(LengthValue::Rem(value.magnitude)),
+        CalcUnit::Vw => Some(LengthValue::Vw(value.magnitude)),
+        CalcUnit::Vh => Some(LengthValue::Vh(value.magnitude)),
+        CalcUnit::None => None,
+    }
+}
+
+/// Parses a length declaration value, accepting `calc(...)`.
+///
+/// # Errors
+/// Returns [`CssError::InvalidValue`] for malformed tokens or a
+/// `calc()` expression that does not reduce to one length unit.
+pub fn parse_length_or_calc(value: &str) -> Result<LengthValue, CssError> {
+    let trimmed = value.trim();
+    let is_calc = trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc"))
+        && trimmed
+            .get(4..)
+            .is_some_and(|rest| rest.trim_start().starts_with('('));
+    if is_calc {
+        return parse_calc(trimmed).ok_or_else(|| CssError::InvalidValue {
+            property: "length",
+            value: value.to_owned(),
+        });
+    }
+    LengthValue::parse_length(trimmed)
+}
+
+/// Expands a 1..=4 token value into `[top, right, bottom, left]` text.
+pub fn expand_four_sides(value: &str) -> Option<[String; 4]> {
+    let tokens = split_value_tokens(value);
+    if tokens.is_empty() || tokens.len() > 4 {
+        return None;
+    }
+    let pick = |index: usize| tokens.get(index).cloned().unwrap_or_default();
+    let sides = match tokens.len() {
+        1 => {
+            let only = pick(0);
+            [only.clone(), only.clone(), only.clone(), only]
+        }
+        2 => [pick(0), pick(1), pick(0), pick(1)],
+        3 => [pick(0), pick(1), pick(2), pick(1)],
+        _ => [pick(0), pick(1), pick(2), pick(3)],
+    };
+    Some(sides)
+}
+
+/// Expands `border-radius` into `[top-left, top-right, bottom-right,
+/// bottom-left]`. The elliptical `/ vertical` part is parsed but ignored.
+#[must_use]
+pub fn parse_border_radius(value: &str) -> Option<[LengthValue; 4]> {
+    let horizontal = match value.split_once('/') {
+        Some((left, _right)) => left,
+        None => value,
+    };
+    let tokens = split_value_tokens(horizontal);
+    if tokens.is_empty() || tokens.len() > 4 {
+        return None;
+    }
+    let mut parsed: Vec<LengthValue> = Vec::new();
+    for token in &tokens {
+        let length = parse_length_or_calc(token).ok()?;
+        if length == LengthValue::Auto {
+            return None;
+        }
+        parsed.push(length);
+    }
+    let pick = |index: usize| parsed.get(index).copied().unwrap_or(LengthValue::ZERO);
+    let corners = match parsed.len() {
+        1 => [pick(0); 4],
+        2 => [pick(0), pick(1), pick(0), pick(1)],
+        3 => [pick(0), pick(1), pick(2), pick(1)],
+        _ => [pick(0), pick(1), pick(2), pick(3)],
+    };
+    Some(corners)
+}
+
+/// Parses a `grid-template-columns`/`grid-template-rows` track list
+/// (Fase 8): whitespace-separated lengths, percentages, `fr` fractions
+/// and `auto`. Bounded to `MAX_GRID_TRACKS` tracks. `none`, `repeat(...)` and
+/// `minmax(...)` are unsupported and yield `None` (the declaration is
+/// then ignored, matching the tolerant-parser policy).
+#[must_use]
+pub fn parse_grid_template(value: &str) -> Option<Vec<GridTrack>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let tokens = split_value_tokens(trimmed);
+    if tokens.is_empty() || tokens.len() > crate::MAX_GRID_TRACKS {
+        return None;
+    }
+    let mut tracks = Vec::with_capacity(tokens.len());
+    for token in &tokens {
+        let lower = token.to_ascii_lowercase();
+        if lower == "auto" {
+            tracks.push(GridTrack::Auto);
+        } else if let Some(fraction) = lower.strip_suffix("fr") {
+            let flex: f32 = fraction.parse().ok()?;
+            if !flex.is_finite() || flex <= 0.0 {
+                return None;
+            }
+            tracks.push(GridTrack::Fr(flex));
+        } else {
+            let length = parse_length_or_calc(token).ok()?;
+            if length == LengthValue::Auto {
+                return None;
+            }
+            tracks.push(GridTrack::Length(length));
+        }
+    }
+    Some(tracks)
+}
+
+fn split_top_level_commas(value: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in value.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => paren_depth = paren_depth.saturating_add(1),
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ',' if paren_depth == 0 => {
+                parts.push(&value[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+/// Parses the first layer of a `box-shadow` value. `none`, an empty
+/// value, or invalid input yields `None`.
+#[must_use]
+pub fn parse_box_shadow(value: &str) -> Option<BoxShadow> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let layer = split_top_level_commas(trimmed).into_iter().next()?;
+    let mut shadow = BoxShadow::default();
+    let mut lengths: Vec<LengthValue> = Vec::new();
+    let mut color: Option<Color> = None;
+    for token in split_value_tokens(layer) {
+        if token.eq_ignore_ascii_case("inset") {
+            shadow.inset = true;
+            continue;
+        }
+        if let Ok(parsed) = parse_length_or_calc(&token) {
+            if parsed != LengthValue::Auto {
+                lengths.push(parsed);
+                continue;
+            }
+        }
+        if let Ok(parsed) = parse_color(&token) {
+            color = Some(parsed);
+            continue;
+        }
+        return None;
+    }
+    if lengths.len() < 2 || lengths.len() > 4 {
+        return None;
+    }
+    shadow.offset_x = *lengths.first()?;
+    shadow.offset_y = *lengths.get(1)?;
+    if let Some(blur) = lengths.get(2) {
+        shadow.blur = *blur;
+    }
+    if let Some(spread) = lengths.get(3) {
+        shadow.spread = *spread;
+    }
+    shadow.color = color.unwrap_or(Color::TRANSPARENT);
+    Some(shadow)
 }
 
 #[cfg(test)]
@@ -667,5 +1252,196 @@ mod tests {
         assert_eq!(parse_opacity("banana"), None);
         assert_eq!(parse_opacity("inf"), None);
         assert_eq!(parse_opacity("NaN"), None);
+    }
+
+    #[test]
+    fn length_units_and_calc() {
+        assert_eq!(
+            parse_length_or_calc("2rem").ok(),
+            Some(LengthValue::Rem(2.0))
+        );
+        assert_eq!(parse_length_or_calc("2em").ok(), Some(LengthValue::Em(2.0)));
+        assert_eq!(
+            parse_length_or_calc("10vw").ok(),
+            Some(LengthValue::Vw(10.0))
+        );
+        assert_eq!(
+            parse_length_or_calc("10vh").ok(),
+            Some(LengthValue::Vh(10.0))
+        );
+        assert_eq!(
+            parse_length_or_calc("calc(2 * 5px)").ok(),
+            Some(LengthValue::Px(10.0))
+        );
+        assert_eq!(
+            parse_length_or_calc("calc((10px + 2px) / 3)").ok(),
+            Some(LengthValue::Px(4.0))
+        );
+        assert_eq!(
+            parse_length_or_calc("calc(50% + 25%)").ok(),
+            Some(LengthValue::Percent(75.0))
+        );
+        assert_eq!(
+            parse_length_or_calc("calc(1rem + 2rem)").ok(),
+            Some(LengthValue::Rem(3.0))
+        );
+        assert_eq!(
+            parse_length_or_calc("calc(2 * 3em)").ok(),
+            Some(LengthValue::Em(6.0))
+        );
+        assert_eq!(
+            parse_length_or_calc("calc(10vw / 2)").ok(),
+            Some(LengthValue::Vw(5.0))
+        );
+        assert_eq!(
+            parse_length_or_calc("calc(10vh - 2vh)").ok(),
+            Some(LengthValue::Vh(8.0))
+        );
+        assert_eq!(parse_calc("10px"), Some(LengthValue::Px(10.0)));
+        // Mixed units cannot collapse into one LengthValue.
+        assert!(parse_length_or_calc("calc(100% - 20px)").is_err());
+        assert!(parse_length_or_calc("calc(2em + 1rem)").is_err());
+        assert!(parse_length_or_calc("calc(1px / 0)").is_err());
+        assert!(parse_length_or_calc("calc(calc(1px))").is_err());
+        assert!(parse_length_or_calc("calc(1px +)").is_err());
+        assert!(parse_length_or_calc("banana").is_err());
+    }
+
+    #[test]
+    fn calc_bounds() {
+        let deep = format!(
+            "calc({}1px{})",
+            "(".repeat(MAX_CALC_DEPTH + 1),
+            ")".repeat(MAX_CALC_DEPTH + 1)
+        );
+        assert_eq!(parse_calc(&deep), None);
+        let shallow = format!("calc({}1px{})", "(".repeat(5), ")".repeat(5));
+        assert_eq!(parse_calc(&shallow), Some(LengthValue::Px(1.0)));
+        let long = format!("calc({}1px)", "1px + ".repeat(MAX_CALC_LENGTH));
+        assert_eq!(parse_calc(&long), None);
+    }
+
+    fn custom(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn variable_substitution() {
+        let vars = custom(&[
+            ("--main", "red"),
+            ("--pad", "4px"),
+            ("--nested", "var(--pad)"),
+        ]);
+        assert_eq!(
+            substitute_variables("var(--main)", &vars),
+            Some("red".to_owned())
+        );
+        assert_eq!(
+            substitute_variables("1px solid var(--main)", &vars),
+            Some("1px solid red".to_owned())
+        );
+        assert_eq!(
+            substitute_variables("var(--nested)", &vars),
+            Some("4px".to_owned())
+        );
+        assert_eq!(
+            substitute_variables("var(--missing, 2px)", &vars),
+            Some("2px".to_owned())
+        );
+        assert_eq!(substitute_variables("var(--missing)", &vars), None);
+        assert_eq!(
+            substitute_variables("var(--missing, var(--pad))", &vars),
+            Some("4px".to_owned())
+        );
+        // Custom property names are case-sensitive.
+        assert_eq!(substitute_variables("var(--Main)", &vars), None);
+        // Only the var() function is expanded.
+        assert_eq!(
+            substitute_variables("myvar(--main)", &vars),
+            Some("myvar(--main)".to_owned())
+        );
+    }
+
+    #[test]
+    fn variable_cycles_and_depth_are_bounded() {
+        let cycle = custom(&[("--a", "var(--b)"), ("--b", "var(--a)")]);
+        assert_eq!(substitute_variables("var(--a)", &cycle), None);
+        let mut chain = std::collections::BTreeMap::new();
+        for index in 0..=(MAX_VAR_DEPTH + 5) {
+            chain.insert(format!("--v{index}"), format!("var(--v{})", index + 1));
+        }
+        chain.insert(format!("--v{}", MAX_VAR_DEPTH + 6), "1px".to_owned());
+        assert_eq!(substitute_variables("var(--v0)", &chain), None);
+        let mut short = std::collections::BTreeMap::new();
+        for index in 0..5 {
+            short.insert(format!("--s{index}"), format!("var(--s{})", index + 1));
+        }
+        short.insert("--s5".to_owned(), "2px".to_owned());
+        assert_eq!(
+            substitute_variables("var(--s0)", &short),
+            Some("2px".to_owned())
+        );
+    }
+
+    #[test]
+    fn border_radius_and_shadow_parsing() {
+        assert_eq!(parse_border_radius("4px"), Some([LengthValue::Px(4.0); 4]));
+        assert_eq!(
+            parse_border_radius("4px 8px"),
+            Some([
+                LengthValue::Px(4.0),
+                LengthValue::Px(8.0),
+                LengthValue::Px(4.0),
+                LengthValue::Px(8.0)
+            ])
+        );
+        assert_eq!(
+            parse_border_radius("1px 2px 3px"),
+            Some([
+                LengthValue::Px(1.0),
+                LengthValue::Px(2.0),
+                LengthValue::Px(3.0),
+                LengthValue::Px(2.0)
+            ])
+        );
+        assert_eq!(
+            parse_border_radius("10% / 20%"),
+            Some([LengthValue::Percent(10.0); 4])
+        );
+        assert_eq!(parse_border_radius("1px 2px 3px 4px 5px"), None);
+        assert_eq!(parse_border_radius("auto"), None);
+
+        assert_eq!(
+            parse_box_shadow("1px 2px 3px 4px black inset"),
+            Some(BoxShadow {
+                offset_x: LengthValue::Px(1.0),
+                offset_y: LengthValue::Px(2.0),
+                blur: LengthValue::Px(3.0),
+                spread: LengthValue::Px(4.0),
+                color: Color::from_rgba(0, 0, 0, 255),
+                inset: true,
+            })
+        );
+        assert_eq!(
+            parse_box_shadow("2px 3px red"),
+            Some(BoxShadow {
+                offset_x: LengthValue::Px(2.0),
+                offset_y: LengthValue::Px(3.0),
+                blur: LengthValue::ZERO,
+                spread: LengthValue::ZERO,
+                color: Color::from_rgba(255, 0, 0, 255),
+                inset: false,
+            })
+        );
+        assert_eq!(parse_box_shadow("none"), None);
+        assert_eq!(parse_box_shadow("1px"), None);
+        assert_eq!(parse_box_shadow("1px 2px banana"), None);
+        assert_eq!(
+            parse_box_shadow("1px 1px red, 5px 5px blue").map(|shadow| shadow.offset_x),
+            Some(LengthValue::Px(1.0))
+        );
     }
 }

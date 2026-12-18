@@ -71,6 +71,18 @@ pub trait WindowDelegate: Send {
     /// Observes (and may augment) every dispatched action.
     fn action(&mut self, state: &mut UiState, action: &UiAction);
 
+    /// Handles a key aimed at page content. Returns true when consumed.
+    fn content_key(
+        &mut self,
+        _state: &UiState,
+        _key: &str,
+        _ctrl: bool,
+        _alt: bool,
+        _shift: bool,
+    ) -> bool {
+        false
+    }
+
     /// Per-pump hook: poll worker channels, advance animations.
     fn tick(&mut self, _state: &mut UiState) {}
 }
@@ -315,6 +327,10 @@ impl<P> WindowHandler<P> {
             }
         } else if let Some(shortcut) = UiShortcut::from_key(ctrl, alt, shift, &key_str) {
             self.handle_shortcut(shortcut);
+        } else {
+            let _ = self
+                .delegate
+                .content_key(&self.state, &key_str, ctrl, alt, shift);
         }
         self.request_redraw();
     }

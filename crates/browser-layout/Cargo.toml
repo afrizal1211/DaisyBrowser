@@ -10,5 +10,5 @@ browser-core = { path = "../browser-core" }
 browser-css = { path = "../browser-css" }
 browser-paint = { path = "../browser-paint", default-features = false }
 cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "monospace_fallback"] }
-taffy = { version = "0.17.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout"] }
+taffy = { version = "0.17.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "grid"] }
 thiserror = "2.0.21"

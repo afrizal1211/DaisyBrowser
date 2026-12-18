@@ -100,8 +100,15 @@ fn parse_declaration_chunk(chunk: &str) -> Option<Declaration> {
     {
         return None;
     }
+    // Custom property names are case-sensitive per spec; regular
+    // property names are ASCII case-insensitive.
+    let property = if property.starts_with("--") {
+        property.to_owned()
+    } else {
+        property.to_lowercase()
+    };
     Some(Declaration {
-        property: property.to_lowercase(),
+        property,
         value: value.to_owned(),
     })
 }
@@ -906,6 +913,30 @@ mod tests {
             .collect();
         assert!(selectors.contains(&"div p"), "selectors={selectors:?}");
         assert!(selectors.contains(&"div"));
+    }
+
+    #[test]
+    fn custom_properties_keep_case() {
+        let declarations = StandardCssParser::new()
+            .parse_declarations("--Main-Color: red; COLOR: blue; --x: calc(100% - 2px)")
+            .ok();
+        assert_eq!(
+            declarations,
+            Some(vec![
+                Declaration {
+                    property: "--Main-Color".to_owned(),
+                    value: "red".to_owned(),
+                },
+                Declaration {
+                    property: "color".to_owned(),
+                    value: "blue".to_owned(),
+                },
+                Declaration {
+                    property: "--x".to_owned(),
+                    value: "calc(100% - 2px)".to_owned(),
+                },
+            ])
+        );
     }
 
     #[test]

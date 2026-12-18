@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use browser_core::{DomTree, NodeId, NodeKind, ResourceLimits, Url};
+use browser_core::{DomTree, FormState, NodeId, NodeKind, ResourceLimits, Url};
 use thiserror::Error;
 
 /// Internal arena construction helpers.
@@ -120,6 +120,7 @@ pub struct Document {
     style_blocks: Vec<String>,
     limits: ResourceLimits,
     next_id: u64,
+    form_state: FormState,
 }
 
 impl Document {
@@ -145,6 +146,7 @@ impl Document {
             style_blocks: Vec::new(),
             limits,
             next_id: 2,
+            form_state: FormState::default(),
         }
     }
 
@@ -158,6 +160,17 @@ impl Document {
     #[must_use]
     pub const fn limits(&self) -> ResourceLimits {
         self.limits
+    }
+
+    /// Shared form state for this document.
+    #[must_use]
+    pub const fn form_state(&self) -> &FormState {
+        &self.form_state
+    }
+
+    /// Mutable form state for script/UI synchronization.
+    pub fn form_state_mut(&mut self) -> &mut FormState {
+        &mut self.form_state
     }
 
     /// Looks up a node by identifier.
@@ -522,6 +535,24 @@ impl DomTree for Document {
 
     fn document_url(&self) -> Option<Url> {
         self.url.clone()
+    }
+
+    fn element_tag_name(&self, node: NodeId) -> Option<String> {
+        match &self.nodes.get(&node)?.payload {
+            NodePayload::Element(data) => Some(data.tag.clone()),
+            _ => None,
+        }
+    }
+
+    fn element_attribute(&self, node: NodeId, name: &str) -> Option<String> {
+        match &self.nodes.get(&node)?.payload {
+            NodePayload::Element(data) => data.get_attribute(name).map(ToOwned::to_owned),
+            _ => None,
+        }
+    }
+
+    fn form_state(&self) -> Option<&FormState> {
+        Some(&self.form_state)
     }
 }
 

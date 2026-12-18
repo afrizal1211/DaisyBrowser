@@ -1,15 +1,56 @@
-//! `wgpu` GPU backend (Fase 4).
+//! `wgpu` GPU backend (Fase 4, atlas support added in Fase 8).
 //!
-//! Only `RoundedRect` commands draw, as instanced quads shaded by
-//! `shader.wgsl`. `PushClip`/`PopClip` apply through the fixed-function
-//! scissor rectangle: pending quads are flushed in command order
-//! whenever the clip changes, so draws stay ordered back to front.
-//! `TextRun` and `Image` are staged fallbacks in the GPU path: the
-//! pipeline has no text/image support yet (a glyph atlas/texture
-//! pipeline is a follow-up), so those commands are ignored safely
-//! rather than drawn incorrectly.
+//! The backend draws rounded rectangles (per-corner radii), per-side
+//! borders, light box shadows, and atlas-textured glyph/image quads.
+//! `PushClip`/`PopClip` apply through the fixed-function scissor
+//! rectangle, clamped to the surface: pending instances are flushed in
+//! command order whenever the clip changes, so draws stay ordered back
+//! to front.
+//!
+//! Two fixed-size RGBA8 atlases hold textures: a glyph atlas
+//! ([`GLYPH_ATLAS_SIZE`]) and an image atlas ([`IMAGE_ATLAS_SIZE`]).
+//! Both use a deterministic shelf allocator; uploads past the fixed
+//! budget fail with [`PaintError::Resource`] instead of growing
+//! without bound. Vertex buffers grow to the next power of two and are
+//! reused across frames, bounded by `MAX_INSTANCE_BYTES`.
+//!
+//! Text staging needs a font. When the crate is built with
+//! `backend-cpu` (the default) `fontdue` is available, so
+//! [`GpuRenderer::set_font`]/[`GpuRenderer::load_system_font`] rasterize
+//! glyphs into the atlas on demand. Without that feature `TextRun`
+//! commands are ignored safely, like before.
 
-use crate::{DisplayCommand, DisplayList, FrameStatus, PaintError};
+use crate::{
+    DisplayCommand, DisplayList, FrameStatus, GlyphBitmap, GlyphHandle, ImageHandle, PaintError,
+    TextureRegistry,
+};
+use browser_core::{DecodedImage, Rect, ResourceId};
+use std::collections::BTreeMap;
+
+/// Width and height in pixels of the glyph atlas texture (RGBA8).
+pub const GLYPH_ATLAS_SIZE: u32 = 1024;
+/// Width and height in pixels of the image atlas texture (RGBA8).
+pub const IMAGE_ATLAS_SIZE: u32 = 2048;
+/// Hard ceiling for combined atlas storage in bytes.
+pub const ATLAS_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+const GLYPH_ATLAS_BYTES: usize = GLYPH_ATLAS_SIZE as usize * GLYPH_ATLAS_SIZE as usize * 4;
+const IMAGE_ATLAS_BYTES: usize = IMAGE_ATLAS_SIZE as usize * IMAGE_ATLAS_SIZE as usize * 4;
+
+/// Maximum bytes of per-frame instance data (all vertex buffers).
+const MAX_INSTANCE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of live regions in one atlas.
+const MAX_ATLAS_ENTRIES: usize = 65_536;
+/// Maximum number of cached glyphs for text staging.
+#[cfg(feature = "backend-cpu")]
+const MAX_GLYPH_CACHE_ENTRIES: usize = 4_096;
+/// Largest font size rasterized for GPU text (mirrors the CPU backend).
+#[cfg(feature = "backend-cpu")]
+const MAX_GPU_FONT_SIZE: f32 = 512.0;
+
+const QUAD_STRIDE: u64 = 48;
+const BORDER_STRIDE: u64 = 112;
+const TEXTURE_STRIDE: u64 = 48;
 
 /// Uniform viewport data uploaded each frame (16 bytes).
 ///
@@ -26,10 +67,9 @@ pub struct Globals {
 
 /// One instanced rounded rectangle (48 bytes).
 ///
-/// Offsets match the vertex attribute layout in `Self::new`:
-/// `rect` at 0, `radii` at 16, `color` at 32. Alignment is 4
-/// (`f32` arrays), with each 16-byte field starting at a 16-byte
-/// offset, as the shader's `vec4` attributes expect.
+/// Offsets match the vertex attribute layout: `rect` at 0, `radii` at
+/// 16, `color` at 32. For `BoxShadow` instances `radii` carries
+/// `[radius, blur, 0, 0]` and the shadow pipeline expands the quad.
 #[repr(C)]
 #[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug)]
 pub struct QuadInstance {
@@ -38,8 +78,34 @@ pub struct QuadInstance {
     color: [f32; 4],
 }
 
+/// One instanced border box (112 bytes).
+///
+/// `rect` at 0, `widths` at 16, `radii` at 32, then four colors at
+/// 48/64/80/96 in `[top, right, bottom, left]` order.
+#[repr(C)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug)]
+struct BorderInstance {
+    rect: [f32; 4],
+    widths: [f32; 4],
+    radii: [f32; 4],
+    colors: [[f32; 4]; 4],
+}
+
+/// One instanced atlas-textured quad (48 bytes).
+///
+/// `rect` at 0, `uv` (min u, min v, max u, max v) at 16, `color` at 32.
+#[repr(C)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug)]
+struct TextureInstance {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    color: [f32; 4],
+}
+
 const _: [(); 16] = [(); core::mem::size_of::<Globals>()];
 const _: [(); 48] = [(); core::mem::size_of::<QuadInstance>()];
+const _: [(); 112] = [(); core::mem::size_of::<BorderInstance>()];
+const _: [(); 48] = [(); core::mem::size_of::<TextureInstance>()];
 
 /// Configuration for [`GpuRenderer::new_with_config`].
 #[derive(Clone, Copy, Debug)]
@@ -60,20 +126,369 @@ impl Default for GpuConfig {
     }
 }
 
-/// `wgpu` renderer presenting rounded rectangles to a surface.
-pub struct GpuRenderer {
-    surface: wgpu::Surface<'static>,
-    _instance: wgpu::Instance,
-    _device: wgpu::Device,
-    _queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    globals_buffer: wgpu::Buffer,
-    globals_bind_group: wgpu::BindGroup,
-    quads_buffer: Option<wgpu::Buffer>,
-    quads_capacity: usize,
+/// One rectangular region inside an atlas.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AtlasRegion {
+    x: u32,
+    y: u32,
     width: u32,
     height: u32,
+}
+
+/// One shelf row in the atlas.
+#[derive(Clone, Copy, Debug)]
+struct Shelf {
+    y: u32,
+    height: u32,
+    x: u32,
+}
+
+/// Deterministic shelf allocator with a free list for released regions.
+///
+/// Allocation is first-fit in shelf order (best-fit area for the free
+/// list); no randomness, so identical command streams produce
+/// identical layouts.
+#[derive(Clone, Debug)]
+struct ShelfAllocator {
+    width: u32,
+    height: u32,
+    shelves: Vec<Shelf>,
+    next_y: u32,
+    free: Vec<AtlasRegion>,
+    used_bytes: usize,
+    capacity_bytes: usize,
+}
+
+impl ShelfAllocator {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            shelves: Vec::new(),
+            next_y: 0,
+            free: Vec::new(),
+            used_bytes: 0,
+            capacity_bytes: (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4),
+        }
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    fn allocate(&mut self, width: u32, height: u32) -> Option<AtlasRegion> {
+        if width == 0 || height == 0 || width > self.width || height > self.height {
+            return None;
+        }
+        // Best-fit from released regions (smallest area that fits).
+        let mut best: Option<usize> = None;
+        let mut best_area = u64::MAX;
+        for (index, region) in self.free.iter().enumerate() {
+            if region.width >= width && region.height >= height {
+                let area = u64::from(region.width) * u64::from(region.height);
+                if area < best_area {
+                    best_area = area;
+                    best = Some(index);
+                }
+            }
+        }
+        if let Some(index) = best {
+            let region = self.free.swap_remove(index);
+            let allocated = AtlasRegion {
+                x: region.x,
+                y: region.y,
+                width,
+                height,
+            };
+            let rest_w = region.width - width;
+            let rest_h = region.height - height;
+            if rest_w > 0 {
+                self.free.push(AtlasRegion {
+                    x: region.x + width,
+                    y: region.y,
+                    width: rest_w,
+                    height: region.height,
+                });
+            }
+            if rest_h > 0 {
+                self.free.push(AtlasRegion {
+                    x: region.x,
+                    y: region.y + height,
+                    width,
+                    height: rest_h,
+                });
+            }
+            self.used_bytes = self.used_bytes.saturating_add(region_bytes(allocated));
+            return Some(allocated);
+        }
+        // First existing shelf with room.
+        let atlas_width = self.width;
+        for shelf in &mut self.shelves {
+            if shelf.height >= height && atlas_width.saturating_sub(shelf.x) >= width {
+                let region = AtlasRegion {
+                    x: shelf.x,
+                    y: shelf.y,
+                    width,
+                    height,
+                };
+                shelf.x = shelf.x.saturating_add(width);
+                self.used_bytes = self.used_bytes.saturating_add(region_bytes(region));
+                return Some(region);
+            }
+        }
+        // New shelf.
+        let bottom = self.next_y.checked_add(height)?;
+        if bottom > self.height {
+            return None;
+        }
+        let region = AtlasRegion {
+            x: 0,
+            y: self.next_y,
+            width,
+            height,
+        };
+        self.shelves.push(Shelf {
+            y: self.next_y,
+            height,
+            x: width,
+        });
+        self.next_y = bottom;
+        self.used_bytes = self.used_bytes.saturating_add(region_bytes(region));
+        Some(region)
+    }
+
+    fn release(&mut self, region: AtlasRegion) {
+        if region.width == 0 || region.height == 0 {
+            return;
+        }
+        self.used_bytes = self.used_bytes.saturating_sub(region_bytes(region));
+        self.free.push(region);
+    }
+}
+
+fn region_bytes(region: AtlasRegion) -> usize {
+    (region.width as usize)
+        .saturating_mul(region.height as usize)
+        .saturating_mul(4)
+}
+
+/// One fixed-size RGBA8 atlas texture plus its allocator and handles.
+struct Atlas {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    allocator: ShelfAllocator,
+    entries: BTreeMap<u64, AtlasRegion>,
+    next_handle: u64,
+}
+
+impl Atlas {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        size: u32,
+        label: &str,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        Self {
+            texture,
+            bind_group,
+            allocator: ShelfAllocator::new(size, size),
+            entries: BTreeMap::new(),
+            next_handle: 0,
+        }
+    }
+
+    fn upload(
+        &mut self,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<u64, PaintError> {
+        if width == 0 || height == 0 {
+            return Err(PaintError::Resource(
+                "atlas upload has a zero dimension".to_string(),
+            ));
+        }
+        if width > self.allocator.width || height > self.allocator.height {
+            return Err(PaintError::Resource(format!(
+                "atlas upload {width}x{height} exceeds {}x{}",
+                self.allocator.width, self.allocator.height
+            )));
+        }
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| PaintError::Resource("atlas upload size overflow".to_string()))?;
+        if bytes != rgba.len() {
+            return Err(PaintError::Resource(format!(
+                "atlas upload buffer is {} bytes, expected {bytes}",
+                rgba.len()
+            )));
+        }
+        if self.entries.len() >= MAX_ATLAS_ENTRIES {
+            return Err(PaintError::Resource(format!(
+                "atlas entry budget exceeded: {MAX_ATLAS_ENTRIES}"
+            )));
+        }
+        let capacity = self.allocator.capacity_bytes();
+        let used = self.allocator.used_bytes();
+        if used.saturating_add(bytes) > capacity {
+            return Err(PaintError::Resource(format!(
+                "atlas byte budget exceeded: {used} + {bytes} > {capacity}"
+            )));
+        }
+        let Some(bytes_per_row) = width.checked_mul(4) else {
+            return Err(PaintError::Resource("atlas row size overflow".to_string()));
+        };
+        let region = self.allocator.allocate(width, height).ok_or_else(|| {
+            PaintError::Resource(format!("atlas is full for a {width}x{height} upload"))
+        })?;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: region.x,
+                    y: region.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let handle = self.next_handle;
+        let Some(next) = self.next_handle.checked_add(1) else {
+            self.allocator.release(region);
+            return Err(PaintError::Resource(
+                "atlas handle space exhausted".to_string(),
+            ));
+        };
+        self.next_handle = next;
+        self.entries.insert(handle, region);
+        Ok(handle)
+    }
+
+    fn release(&mut self, handle: u64) {
+        if let Some(region) = self.entries.remove(&handle) {
+            self.allocator.release(region);
+        }
+    }
+
+    fn region(&self, handle: u64) -> Option<AtlasRegion> {
+        self.entries.get(&handle).copied()
+    }
+}
+
+/// One rasterized glyph cached for text staging.
+#[cfg(feature = "backend-cpu")]
+#[derive(Clone, Copy, Debug)]
+struct CachedGlyph {
+    handle: Option<GlyphHandle>,
+    xmin: i32,
+    ymin: i32,
+    width: u32,
+    height: u32,
+    advance_width: f32,
+}
+
+/// Draw kind of one contiguous instance segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SegmentKind {
+    Rect,
+    Shadow,
+    Border,
+    Glyph,
+    Image,
+}
+
+/// One contiguous run of instances drawn with one pipeline and clip.
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    kind: SegmentKind,
+    clip: Option<Rect>,
+    start: usize,
+    count: usize,
+}
+
+/// Finishes the pending segment, keeping only non-empty runs.
+fn flush_segment(pending: &mut Option<Segment>, segments: &mut Vec<Segment>) {
+    if let Some(segment) = pending.take() {
+        if segment.count > 0 {
+            segments.push(segment);
+        }
+    }
+}
+
+/// Starts or extends the pending segment for one new instance.
+fn push_segment_instance(
+    segments: &mut Vec<Segment>,
+    pending: &mut Option<Segment>,
+    kind: SegmentKind,
+    clip: Option<Rect>,
+    start: usize,
+) {
+    let same = pending
+        .as_ref()
+        .is_some_and(|segment| segment.kind == kind && segment.clip == clip);
+    if !same {
+        flush_segment(pending, segments);
+        *pending = Some(Segment {
+            kind,
+            clip,
+            start,
+            count: 0,
+        });
+    }
+    if let Some(segment) = pending.as_mut() {
+        segment.count += 1;
+    }
 }
 
 /// Folds a clip stack into a single intersection rectangle.
@@ -118,6 +533,182 @@ fn apply_scissor(
     pass.set_scissor_rect(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
 }
 
+/// True for a positive, finite rectangle.
+fn valid_rect(rect: &Rect) -> bool {
+    !rect.is_empty()
+        && rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+}
+
+/// Straight RGBA color as 0.0..=1.0 floats.
+fn color_float(color: &browser_core::Color) -> [f32; 4] {
+    [
+        f32::from(color.r) / 255.0,
+        f32::from(color.g) / 255.0,
+        f32::from(color.b) / 255.0,
+        f32::from(color.a) / 255.0,
+    ]
+}
+
+/// Normalizes per-corner radii like CSS: clamp negatives, scale
+/// overlapping pairs, then cap at half the smaller side. The shader
+/// applies the same final cap.
+fn normalize_radii(rect: &Rect, radii: [f32; 4]) -> [f32; 4] {
+    let mut result = [0.0_f32; 4];
+    for (slot, value) in result.iter_mut().zip(radii) {
+        *slot = if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        };
+    }
+    let pair_limit = |a: f32, b: f32, side: f32| -> f32 {
+        let sum = a + b;
+        if sum > side && sum > 0.0 {
+            side / sum
+        } else {
+            1.0
+        }
+    };
+    let factor = pair_limit(result[0], result[1], rect.width)
+        .min(pair_limit(result[1], result[2], rect.height))
+        .min(pair_limit(result[2], result[3], rect.width))
+        .min(pair_limit(result[3], result[0], rect.height));
+    let factor = if factor.is_finite() { factor } else { 0.0 };
+    let max_radius = rect.width.min(rect.height) * 0.5;
+    for value in &mut result {
+        *value = (*value * factor).min(max_radius);
+    }
+    result
+}
+
+/// Normalized UV rectangle for an atlas region.
+fn uv_rect(region: AtlasRegion, atlas_size: u32) -> [f32; 4] {
+    let size = atlas_size as f32;
+    [
+        region.x as f32 / size,
+        region.y as f32 / size,
+        (region.x + region.width) as f32 / size,
+        (region.y + region.height) as f32 / size,
+    ]
+}
+
+/// Creates one render pipeline with the shared primitive/blend state.
+#[allow(clippy::too_many_arguments)]
+fn create_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    vertex_entry: &str,
+    fragment_entry: &str,
+    stride: u64,
+    attributes: &[wgpu::VertexAttribute],
+    format: wgpu::TextureFormat,
+    premultiplied: wgpu::BlendComponent,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(vertex_entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: stride,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes,
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment_entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState {
+                    color: premultiplied,
+                    alpha: premultiplied,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Grows `buffer` to a power-of-two instance capacity when needed.
+fn ensure_buffer(
+    device: &wgpu::Device,
+    buffer: &mut Option<wgpu::Buffer>,
+    capacity: &mut usize,
+    needed: usize,
+    stride: u64,
+    label: &str,
+) -> Result<(), PaintError> {
+    if needed == 0 || *capacity >= needed {
+        return Ok(());
+    }
+    let rounded = needed
+        .checked_next_power_of_two()
+        .ok_or_else(|| PaintError::Resource(format!("{label} capacity overflow")))?;
+    let byte_size = u64::try_from(rounded)
+        .ok()
+        .and_then(|instances| instances.checked_mul(stride))
+        .ok_or_else(|| PaintError::Resource(format!("{label} byte size overflow")))?;
+    *buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: byte_size,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }));
+    *capacity = rounded;
+    Ok(())
+}
+
+/// `wgpu` renderer presenting to a surface.
+pub struct GpuRenderer {
+    surface: wgpu::Surface<'static>,
+    _instance: wgpu::Instance,
+    _device: wgpu::Device,
+    _queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    rect_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
+    border_pipeline: wgpu::RenderPipeline,
+    texture_pipeline: wgpu::RenderPipeline,
+    globals_buffer: wgpu::Buffer,
+    globals_bind_group: wgpu::BindGroup,
+    quads_buffer: Option<wgpu::Buffer>,
+    quads_capacity: usize,
+    borders_buffer: Option<wgpu::Buffer>,
+    borders_capacity: usize,
+    textures_buffer: Option<wgpu::Buffer>,
+    textures_capacity: usize,
+    glyph_atlas: Atlas,
+    image_atlas: Atlas,
+    images: BTreeMap<ResourceId, ImageHandle>,
+    #[cfg(feature = "backend-cpu")]
+    font: Option<fontdue::Font>,
+    #[cfg(feature = "backend-cpu")]
+    glyph_cache: BTreeMap<(u32, u32), CachedGlyph>,
+    width: u32,
+    height: u32,
+}
+
 impl GpuRenderer {
     /// Creates a renderer for `surface` at `width` x `height`.
     ///
@@ -158,7 +749,7 @@ impl GpuRenderer {
     /// `config.transparent_surface` selects the preferred composite
     /// alpha chain: premultiplied modes first when true, `Auto` first
     /// when false. `config.high_perf` selects the adapter power
-    /// preference.
+    /// preference (`LowPower` stays the default).
     ///
     /// # Errors
     ///
@@ -249,7 +840,7 @@ impl GpuRenderer {
         surface.configure(&device, &surface_config);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("browser-paint rounded-rect shader"),
+            label: Some("browser-paint shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
 
@@ -261,62 +852,122 @@ impl GpuRenderer {
             operation: wgpu::BlendOperation::Add,
         };
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("browser-paint rounded-rect pipeline"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 48,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 16,
-                            shader_location: 1,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 32,
-                            shader_location: 2,
-                        },
-                    ],
-                })],
+        let quad_attributes = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
             },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
             },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState {
-                        color: premultiplied,
-                        alpha: premultiplied,
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+        ];
+        let border_attributes = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 3,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 64,
+                shader_location: 4,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 80,
+                shader_location: 5,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 96,
+                shader_location: 6,
+            },
+        ];
+        let texture_attributes = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+        ];
+
+        let rect_pipeline = create_pipeline(
+            &device,
+            &shader,
+            "browser-paint rounded-rect pipeline",
+            "vs_main",
+            "fs_main",
+            QUAD_STRIDE,
+            &quad_attributes,
+            surface_format,
+            premultiplied,
+        );
+        let shadow_pipeline = create_pipeline(
+            &device,
+            &shader,
+            "browser-paint box-shadow pipeline",
+            "vs_shadow",
+            "fs_shadow",
+            QUAD_STRIDE,
+            &quad_attributes,
+            surface_format,
+            premultiplied,
+        );
+        let border_pipeline = create_pipeline(
+            &device,
+            &shader,
+            "browser-paint border pipeline",
+            "vs_border",
+            "fs_border",
+            BORDER_STRIDE,
+            &border_attributes,
+            surface_format,
+            premultiplied,
+        );
+        let texture_pipeline = create_pipeline(
+            &device,
+            &shader,
+            "browser-paint atlas pipeline",
+            "vs_texture",
+            "fs_texture",
+            TEXTURE_STRIDE,
+            &texture_attributes,
+            surface_format,
+            premultiplied,
+        );
 
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("browser-paint globals"),
@@ -325,7 +976,7 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
 
-        let globals_layout = pipeline.get_bind_group_layout(0);
+        let globals_layout = rect_pipeline.get_bind_group_layout(0);
         let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("browser-paint globals bind group"),
             layout: &globals_layout,
@@ -339,17 +990,65 @@ impl GpuRenderer {
             }],
         });
 
+        if GLYPH_ATLAS_BYTES.saturating_add(IMAGE_ATLAS_BYTES) > ATLAS_BUDGET_BYTES {
+            return Err(PaintError::Resource(format!(
+                "atlas budget {} exceeds configured {ATLAS_BUDGET_BYTES}",
+                GLYPH_ATLAS_BYTES.saturating_add(IMAGE_ATLAS_BYTES)
+            )));
+        }
+
+        // Nearest sampling keeps glyph coverage and image texels exact
+        // (matching the CPU backend's nearest-neighbor image path).
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("browser-paint atlas sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let atlas_layout = texture_pipeline.get_bind_group_layout(1);
+        let glyph_atlas = Atlas::new(
+            &device,
+            &atlas_layout,
+            &sampler,
+            GLYPH_ATLAS_SIZE,
+            "browser-paint glyph atlas",
+        );
+        let image_atlas = Atlas::new(
+            &device,
+            &atlas_layout,
+            &sampler,
+            IMAGE_ATLAS_SIZE,
+            "browser-paint image atlas",
+        );
+
         Ok(Self {
             _instance: instance.clone(),
             surface,
             _device: device,
             _queue: queue,
             config: surface_config,
-            pipeline,
+            rect_pipeline,
+            shadow_pipeline,
+            border_pipeline,
+            texture_pipeline,
             globals_buffer,
             globals_bind_group,
             quads_buffer: None,
             quads_capacity: 0,
+            borders_buffer: None,
+            borders_capacity: 0,
+            textures_buffer: None,
+            textures_capacity: 0,
+            glyph_atlas,
+            image_atlas,
+            images: BTreeMap::new(),
+            #[cfg(feature = "backend-cpu")]
+            font: None,
+            #[cfg(feature = "backend-cpu")]
+            glyph_cache: BTreeMap::new(),
             width,
             height,
         })
@@ -384,19 +1083,173 @@ impl GpuRenderer {
         FrameStatus::Reconfigured
     }
 
+    /// Uploads an image into the image atlas and binds it to `resource`
+    /// for later `Image` commands.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PaintError::Resource`] when the image is invalid or
+    /// does not fit the fixed atlas budget.
+    pub fn register_image(
+        &mut self,
+        resource: ResourceId,
+        image: DecodedImage,
+    ) -> Result<(), PaintError> {
+        let handle = self.upload_image(&image)?;
+        self.images.insert(resource, handle);
+        Ok(())
+    }
+
+    /// Releases the atlas texture bound to `resource`, if any.
+    pub fn unregister_image(&mut self, resource: ResourceId) {
+        if let Some(handle) = self.images.remove(&resource) {
+            self.release_image(handle);
+        }
+    }
+
+    /// Number of image resources bound for drawing.
+    #[must_use]
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// Installs the font used for GPU text staging.
+    #[cfg(feature = "backend-cpu")]
+    pub fn set_font(&mut self, font: fontdue::Font) {
+        self.font = Some(font);
+    }
+
+    /// Loads the first readable system font from the shared candidate
+    /// list. Returns false and keeps any existing font when none works.
+    #[cfg(feature = "backend-cpu")]
+    #[must_use]
+    pub fn load_system_font(&mut self) -> bool {
+        for path in crate::cpu::FONT_CANDIDATES {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            if let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+                self.font = Some(font);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rasterizes one text run into glyph atlas quads.
+    #[cfg(feature = "backend-cpu")]
+    #[allow(clippy::too_many_arguments)]
+    fn stage_text_run(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        color: &browser_core::Color,
+        font_size: f32,
+        clip: Option<Rect>,
+        textures: &mut Vec<TextureInstance>,
+        segments: &mut Vec<Segment>,
+        pending: &mut Option<Segment>,
+    ) {
+        if !x.is_finite() || !y.is_finite() || !font_size.is_finite() || font_size <= 0.0 {
+            return;
+        }
+        let font_size = font_size.min(MAX_GPU_FONT_SIZE);
+        let color = color_float(color);
+        let Self {
+            font,
+            glyph_atlas,
+            glyph_cache,
+            _queue,
+            ..
+        } = self;
+        let Some(font) = font.as_ref() else {
+            return;
+        };
+        let mut cursor_x = x;
+        let mut baseline_y = y;
+        for character in text.chars() {
+            if character == '\n' {
+                cursor_x = x;
+                baseline_y += font_size * 1.25;
+                continue;
+            }
+            if character == '\r' {
+                continue;
+            }
+            let key = (character as u32, font_size.to_bits());
+            let cached = if let Some(entry) = glyph_cache.get(&key) {
+                Some(*entry)
+            } else {
+                let (metrics, coverage) = font.rasterize(character, font_size);
+                let width = u32::try_from(metrics.width).unwrap_or(0);
+                let height = u32::try_from(metrics.height).unwrap_or(0);
+                let handle = if width == 0 || height == 0 {
+                    None
+                } else {
+                    let mut rgba = Vec::with_capacity(coverage.len().saturating_mul(4));
+                    for value in &coverage {
+                        rgba.extend_from_slice(&[255, 255, 255, *value]);
+                    }
+                    let bitmap = GlyphBitmap {
+                        width,
+                        height,
+                        rgba,
+                    };
+                    match glyph_atlas.upload(&*_queue, width, height, &bitmap.rgba) {
+                        Ok(handle) => Some(GlyphHandle::new(handle)),
+                        Err(_) => None,
+                    }
+                };
+                let entry = CachedGlyph {
+                    handle,
+                    xmin: metrics.xmin,
+                    ymin: metrics.ymin,
+                    width,
+                    height,
+                    advance_width: metrics.advance_width,
+                };
+                if glyph_cache.len() < MAX_GLYPH_CACHE_ENTRIES {
+                    glyph_cache.insert(key, entry);
+                }
+                Some(entry)
+            };
+            let Some(entry) = cached else {
+                continue;
+            };
+            if let Some(handle) = entry.handle {
+                if let Some(region) = glyph_atlas.region(handle.get()) {
+                    let left = (cursor_x + entry.xmin as f32).round();
+                    let top = (baseline_y - entry.ymin as f32 - entry.height as f32).round();
+                    let start = textures.len();
+                    textures.push(TextureInstance {
+                        rect: [left, top, entry.width as f32, entry.height as f32],
+                        uv: uv_rect(region, GLYPH_ATLAS_SIZE),
+                        color,
+                    });
+                    push_segment_instance(segments, pending, SegmentKind::Glyph, clip, start);
+                }
+            }
+            if entry.advance_width.is_finite() {
+                cursor_x += entry.advance_width;
+            }
+        }
+    }
+
     /// Renders `list` to the surface.
     ///
     /// # Errors
     ///
     /// Returns [`PaintError::Rendering`] when the surface reports a
-    /// validation error. Transient surface states are reported through
-    /// [`FrameStatus`] instead: timeout/occluded frames are
-    /// [`FrameStatus::Skipped`], and lost/outdated surfaces are
+    /// validation error, and [`PaintError::Resource`] when instance data
+    /// exceeds the fixed GPU budget. Transient surface states are
+    /// reported through [`FrameStatus`] instead: timeout/occluded frames
+    /// are [`FrameStatus::Skipped`], and lost/outdated surfaces are
     /// reconfigured and reported as [`FrameStatus::Reconfigured`]
     /// without drawing that frame.
     // Wildcard arm kept deliberately: `DisplayCommand` is
     // `#[non_exhaustive]`, so future variants land in `_`.
-    #[allow(unreachable_patterns, clippy::single_match)]
+    #[allow(unreachable_patterns)]
     pub fn render(&mut self, list: &DisplayList) -> Result<FrameStatus, PaintError> {
         if self.width == 0 || self.height == 0 {
             return Ok(FrameStatus::Skipped);
@@ -425,84 +1278,194 @@ impl GpuRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Build clip segments and one flat instance list FIRST, so a
-        // single buffer upload at offset 0 and per-segment vertex
-        // buffer slices stay consistent within the one submit below.
-        struct Segment {
-            clip: Option<browser_core::Rect>,
-            start: usize,
-            count: usize,
-        }
+        // Build all instance lists and clip segments first, so one buffer
+        // upload per list and per-segment slices stay consistent within
+        // the single submit below.
+        let mut quads: Vec<QuadInstance> = Vec::new();
+        let mut borders: Vec<BorderInstance> = Vec::new();
+        let mut textures: Vec<TextureInstance> = Vec::new();
         let mut segments: Vec<Segment> = Vec::new();
-        let mut instances: Vec<QuadInstance> = Vec::new();
-        let mut clip_stack: Vec<browser_core::Rect> = Vec::new();
-        let mut segment_start: usize = 0;
+        let mut pending: Option<Segment> = None;
+        let mut clip_stack: Vec<Rect> = Vec::new();
+
         for command in list.commands() {
+            let clip = current_clip(&clip_stack);
             match command {
                 DisplayCommand::RoundedRect {
                     rect,
                     radius,
                     color,
                 } => {
-                    if rect.is_empty()
-                        || !rect.x.is_finite()
-                        || !rect.y.is_finite()
-                        || !rect.width.is_finite()
-                        || !rect.height.is_finite()
-                        || !radius.is_finite()
+                    if !valid_rect(rect) || !radius.is_finite() {
+                        continue;
+                    }
+                    let start = quads.len();
+                    quads.push(QuadInstance {
+                        rect: [rect.x, rect.y, rect.width, rect.height],
+                        radii: normalize_radii(rect, [*radius; 4]),
+                        color: color_float(color),
+                    });
+                    push_segment_instance(
+                        &mut segments,
+                        &mut pending,
+                        SegmentKind::Rect,
+                        clip,
+                        start,
+                    );
+                }
+                DisplayCommand::RoundedRectRadii { rect, radii, color } => {
+                    if !valid_rect(rect) {
+                        continue;
+                    }
+                    let start = quads.len();
+                    quads.push(QuadInstance {
+                        rect: [rect.x, rect.y, rect.width, rect.height],
+                        radii: normalize_radii(rect, *radii),
+                        color: color_float(color),
+                    });
+                    push_segment_instance(
+                        &mut segments,
+                        &mut pending,
+                        SegmentKind::Rect,
+                        clip,
+                        start,
+                    );
+                }
+                DisplayCommand::BorderSides {
+                    rect,
+                    widths,
+                    colors,
+                    radii,
+                } => {
+                    if !valid_rect(rect)
+                        || widths.iter().any(|w| !w.is_finite() || *w < 0.0)
+                        || radii.iter().any(|r| !r.is_finite())
+                        || widths.iter().all(|w| *w <= 0.0)
                     {
                         continue;
                     }
-                    instances.push(QuadInstance {
+                    let start = borders.len();
+                    borders.push(BorderInstance {
                         rect: [rect.x, rect.y, rect.width, rect.height],
-                        radii: [*radius; 4],
-                        color: [
-                            f32::from(color.r) / 255.0,
-                            f32::from(color.g) / 255.0,
-                            f32::from(color.b) / 255.0,
-                            f32::from(color.a) / 255.0,
-                        ],
+                        widths: *widths,
+                        radii: normalize_radii(rect, *radii),
+                        colors: (*colors).map(|color| color_float(&color)),
                     });
+                    push_segment_instance(
+                        &mut segments,
+                        &mut pending,
+                        SegmentKind::Border,
+                        clip,
+                        start,
+                    );
+                }
+                DisplayCommand::BoxShadow {
+                    rect,
+                    radius,
+                    blur,
+                    color,
+                } => {
+                    if !valid_rect(rect) || !radius.is_finite() || !blur.is_finite() || *blur < 0.0
+                    {
+                        continue;
+                    }
+                    let start = quads.len();
+                    quads.push(QuadInstance {
+                        rect: [rect.x, rect.y, rect.width, rect.height],
+                        radii: [*radius, (*blur).min(512.0), 0.0, 0.0],
+                        color: color_float(color),
+                    });
+                    push_segment_instance(
+                        &mut segments,
+                        &mut pending,
+                        SegmentKind::Shadow,
+                        clip,
+                        start,
+                    );
+                }
+                DisplayCommand::TextRun {
+                    x,
+                    y,
+                    text,
+                    color,
+                    font_size,
+                } => {
+                    #[cfg(feature = "backend-cpu")]
+                    self.stage_text_run(
+                        *x,
+                        *y,
+                        text,
+                        color,
+                        *font_size,
+                        clip,
+                        &mut textures,
+                        &mut segments,
+                        &mut pending,
+                    );
+                    #[cfg(not(feature = "backend-cpu"))]
+                    {
+                        let _ = (x, y, text, color, font_size, clip);
+                    }
+                }
+                DisplayCommand::Image {
+                    dest,
+                    resource,
+                    opacity,
+                } => {
+                    if !valid_rect(dest) || !opacity.is_finite() {
+                        continue;
+                    }
+                    let opacity = (*opacity).clamp(0.0, 1.0);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let Some(handle) = self.images.get(resource).copied() else {
+                        continue;
+                    };
+                    let Some(region) = self.image_atlas.region(handle.get()) else {
+                        continue;
+                    };
+                    let start = textures.len();
+                    textures.push(TextureInstance {
+                        rect: [dest.x, dest.y, dest.width, dest.height],
+                        uv: uv_rect(region, IMAGE_ATLAS_SIZE),
+                        color: [1.0, 1.0, 1.0, opacity],
+                    });
+                    push_segment_instance(
+                        &mut segments,
+                        &mut pending,
+                        SegmentKind::Image,
+                        clip,
+                        start,
+                    );
                 }
                 DisplayCommand::PushClip { rect } => {
-                    if instances.len() > segment_start {
-                        segments.push(Segment {
-                            clip: current_clip(&clip_stack),
-                            start: segment_start,
-                            count: instances.len() - segment_start,
-                        });
-                        segment_start = instances.len();
-                    }
+                    flush_segment(&mut pending, &mut segments);
                     clip_stack.push(*rect);
                 }
                 DisplayCommand::PopClip => {
-                    if instances.len() > segment_start {
-                        segments.push(Segment {
-                            clip: current_clip(&clip_stack),
-                            start: segment_start,
-                            count: instances.len() - segment_start,
-                        });
-                        segment_start = instances.len();
-                    }
+                    flush_segment(&mut pending, &mut segments);
                     clip_stack.pop();
                 }
-                // Staged follow-up: a glyph atlas/texture pipeline
-                // is not part of this pipeline yet, so text runs
-                // are ignored safely instead of drawn incorrectly.
-                DisplayCommand::TextRun { .. } => {}
-                // Staged follow-up: image textures are not part of
-                // this pipeline yet, so image commands are ignored
-                // safely instead of drawn incorrectly.
-                DisplayCommand::Image { .. } => {}
                 _ => {}
             }
         }
-        if instances.len() > segment_start {
-            segments.push(Segment {
-                clip: current_clip(&clip_stack),
-                start: segment_start,
-                count: instances.len() - segment_start,
-            });
+        flush_segment(&mut pending, &mut segments);
+
+        let vertex_bytes = instance_bytes(quads.len(), QUAD_STRIDE)
+            .and_then(|total| {
+                instance_bytes(borders.len(), BORDER_STRIDE)
+                    .and_then(|border| total.checked_add(border))
+            })
+            .and_then(|total| {
+                instance_bytes(textures.len(), TEXTURE_STRIDE)
+                    .and_then(|texture| total.checked_add(texture))
+            })
+            .ok_or_else(|| PaintError::Resource("instance byte size overflow".to_string()))?;
+        if vertex_bytes > MAX_INSTANCE_BYTES {
+            return Err(PaintError::Resource(format!(
+                "instance budget exceeded: {vertex_bytes} > {MAX_INSTANCE_BYTES}"
+            )));
         }
 
         let mut encoder = self
@@ -518,22 +1481,46 @@ impl GpuRenderer {
         self._queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::cast_slice(&[globals]));
 
-        if !instances.is_empty() {
-            let needed = instances.len().max(1).next_power_of_two();
-            if self.quads_capacity < needed {
-                let byte_size = (needed as u64).saturating_mul(48);
-                let buffer = self._device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("browser-paint quad instances"),
-                    size: byte_size,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.quads_buffer = Some(buffer);
-                self.quads_capacity = needed;
-            }
-            if let Some(buffer) = &self.quads_buffer {
+        ensure_buffer(
+            &self._device,
+            &mut self.quads_buffer,
+            &mut self.quads_capacity,
+            quads.len(),
+            QUAD_STRIDE,
+            "browser-paint quad instances",
+        )?;
+        ensure_buffer(
+            &self._device,
+            &mut self.borders_buffer,
+            &mut self.borders_capacity,
+            borders.len(),
+            BORDER_STRIDE,
+            "browser-paint border instances",
+        )?;
+        ensure_buffer(
+            &self._device,
+            &mut self.textures_buffer,
+            &mut self.textures_capacity,
+            textures.len(),
+            TEXTURE_STRIDE,
+            "browser-paint texture instances",
+        )?;
+        if let Some(buffer) = &self.quads_buffer {
+            if !quads.is_empty() {
                 self._queue
-                    .write_buffer(buffer, 0, bytemuck::cast_slice(&instances));
+                    .write_buffer(buffer, 0, bytemuck::cast_slice(&quads));
+            }
+        }
+        if let Some(buffer) = &self.borders_buffer {
+            if !borders.is_empty() {
+                self._queue
+                    .write_buffer(buffer, 0, bytemuck::cast_slice(&borders));
+            }
+        }
+        if let Some(buffer) = &self.textures_buffer {
+            if !textures.is_empty() {
+                self._queue
+                    .write_buffer(buffer, 0, bytemuck::cast_slice(&textures));
             }
         }
 
@@ -558,20 +1545,63 @@ impl GpuRenderer {
                 ..Default::default()
             });
 
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            let mut bound_kind: Option<SegmentKind> = None;
             for segment in &segments {
                 apply_scissor(&mut pass, segment.clip, self.width, self.height);
-                if let Some(buffer) = &self.quads_buffer {
-                    let start_byte = (segment.start as u64).saturating_mul(48);
-                    let end_byte = ((segment.start + segment.count) as u64).saturating_mul(48);
-                    pass.set_vertex_buffer(0, buffer.slice(start_byte..end_byte));
-                    pass.draw(0..4, 0..segment.count as u32);
+                if bound_kind != Some(segment.kind) {
+                    match segment.kind {
+                        SegmentKind::Rect => pass.set_pipeline(&self.rect_pipeline),
+                        SegmentKind::Shadow => pass.set_pipeline(&self.shadow_pipeline),
+                        SegmentKind::Border => pass.set_pipeline(&self.border_pipeline),
+                        SegmentKind::Glyph => {
+                            pass.set_pipeline(&self.texture_pipeline);
+                            pass.set_bind_group(1, &self.glyph_atlas.bind_group, &[]);
+                        }
+                        SegmentKind::Image => {
+                            pass.set_pipeline(&self.texture_pipeline);
+                            pass.set_bind_group(1, &self.image_atlas.bind_group, &[]);
+                        }
+                    }
+                    bound_kind = Some(segment.kind);
+                }
+                let Ok(count) = u32::try_from(segment.count) else {
+                    continue;
+                };
+                match segment.kind {
+                    SegmentKind::Rect | SegmentKind::Shadow => {
+                        if let Some(buffer) = &self.quads_buffer {
+                            let start = (segment.start as u64).saturating_mul(QUAD_STRIDE);
+                            let end = ((segment.start + segment.count) as u64)
+                                .saturating_mul(QUAD_STRIDE);
+                            pass.set_vertex_buffer(0, buffer.slice(start..end));
+                            pass.draw(0..4, 0..count);
+                        }
+                    }
+                    SegmentKind::Border => {
+                        if let Some(buffer) = &self.borders_buffer {
+                            let start = (segment.start as u64).saturating_mul(BORDER_STRIDE);
+                            let end = ((segment.start + segment.count) as u64)
+                                .saturating_mul(BORDER_STRIDE);
+                            pass.set_vertex_buffer(0, buffer.slice(start..end));
+                            pass.draw(0..4, 0..count);
+                        }
+                    }
+                    SegmentKind::Glyph | SegmentKind::Image => {
+                        if let Some(buffer) = &self.textures_buffer {
+                            let start = (segment.start as u64).saturating_mul(TEXTURE_STRIDE);
+                            let end = ((segment.start + segment.count) as u64)
+                                .saturating_mul(TEXTURE_STRIDE);
+                            pass.set_vertex_buffer(0, buffer.slice(start..end));
+                            pass.draw(0..4, 0..count);
+                        }
+                    }
                 }
             }
         }
 
         self._queue.submit(std::iter::once(encoder.finish()));
+        self._queue.present(frame);
         Ok(FrameStatus::Presented)
     }
 
@@ -606,6 +1636,67 @@ impl GpuRenderer {
     }
 }
 
+/// Byte size of `count` instances with `stride`, or None on overflow.
+fn instance_bytes(count: usize, stride: u64) -> Option<usize> {
+    usize::try_from(stride).ok()?.checked_mul(count)
+}
+
+impl TextureRegistry for GpuRenderer {
+    fn upload_image(&mut self, image: &DecodedImage) -> Result<ImageHandle, PaintError> {
+        if image.width == 0 || image.height == 0 {
+            return Err(PaintError::Resource(
+                "image has a zero dimension".to_string(),
+            ));
+        }
+        let wanted = (image.width as usize)
+            .checked_mul(image.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| PaintError::Resource("image size overflow".to_string()))?;
+        if wanted != image.rgba.len() {
+            return Err(PaintError::Resource(format!(
+                "image buffer is {} bytes, expected {wanted}",
+                image.rgba.len()
+            )));
+        }
+        let queue = &self._queue;
+        let handle = self
+            .image_atlas
+            .upload(queue, image.width, image.height, &image.rgba)?;
+        Ok(ImageHandle::new(handle))
+    }
+
+    fn release_image(&mut self, handle: ImageHandle) {
+        self.image_atlas.release(handle.get());
+    }
+
+    fn upload_glyph(&mut self, glyph: &GlyphBitmap) -> Result<GlyphHandle, PaintError> {
+        if glyph.width == 0 || glyph.height == 0 {
+            return Err(PaintError::Resource(
+                "glyph has a zero dimension".to_string(),
+            ));
+        }
+        let wanted = (glyph.width as usize)
+            .checked_mul(glyph.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| PaintError::Resource("glyph size overflow".to_string()))?;
+        if wanted != glyph.rgba.len() {
+            return Err(PaintError::Resource(format!(
+                "glyph buffer is {} bytes, expected {wanted}",
+                glyph.rgba.len()
+            )));
+        }
+        let queue = &self._queue;
+        let handle = self
+            .glyph_atlas
+            .upload(queue, glyph.width, glyph.height, &glyph.rgba)?;
+        Ok(GlyphHandle::new(handle))
+    }
+
+    fn release_glyph(&mut self, handle: GlyphHandle) {
+        self.glyph_atlas.release(handle.get());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +1705,60 @@ mod tests {
     fn uniform_and_instance_sizes() {
         assert_eq!(core::mem::size_of::<Globals>(), 16);
         assert_eq!(core::mem::size_of::<QuadInstance>(), 48);
+        assert_eq!(core::mem::size_of::<BorderInstance>(), 112);
+        assert_eq!(core::mem::size_of::<TextureInstance>(), 48);
+    }
+
+    #[test]
+    fn atlas_allocator_is_bounded_and_reuses_regions() {
+        let mut allocator = ShelfAllocator::new(16, 16);
+        let first = allocator.allocate(8, 8);
+        assert!(first.is_some());
+        assert!(allocator.allocate(8, 8).is_some());
+        assert!(allocator.allocate(8, 8).is_some());
+        assert!(allocator.allocate(8, 8).is_some());
+        assert!(allocator.allocate(1, 1).is_none());
+        assert_eq!(allocator.used_bytes(), 4 * 8 * 8 * 4);
+        assert!(allocator.allocate(17, 1).is_none());
+        assert!(allocator.allocate(0, 1).is_none());
+        if let Some(region) = first {
+            allocator.release(region);
+            assert_eq!(allocator.used_bytes(), 3 * 8 * 8 * 4);
+            assert!(allocator.allocate(8, 8).is_some());
+        }
+    }
+
+    #[test]
+    fn normalize_radii_scales_overlapping_corners() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let scaled = normalize_radii(&rect, [8.0; 4]);
+        assert!(scaled.iter().all(|value| (*value - 5.0).abs() < 0.001));
+        let single = normalize_radii(&rect, [4.0, 0.0, 0.0, 0.0]);
+        assert_eq!(single, [4.0, 0.0, 0.0, 0.0]);
+        let invalid = normalize_radii(&rect, [f32::NAN, -2.0, 1.0, 1.0]);
+        assert_eq!(invalid[0], 0.0);
+        assert_eq!(invalid[1], 0.0);
+    }
+
+    #[test]
+    fn atlas_budget_covers_fixed_textures() {
+        const _: () = assert!(GLYPH_ATLAS_BYTES + IMAGE_ATLAS_BYTES <= ATLAS_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn shader_declares_all_entry_points() {
+        let source = include_str!("shader.wgsl");
+        for entry in [
+            "vs_main",
+            "fs_main",
+            "vs_shadow",
+            "fs_shadow",
+            "vs_border",
+            "fs_border",
+            "vs_texture",
+            "fs_texture",
+        ] {
+            assert!(source.contains(entry), "missing shader entry {entry}");
+        }
     }
 }

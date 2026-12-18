@@ -1,7 +1,9 @@
 //! Selector list splitting, specificity, and matching.
 //!
-//! Fase 2 limitation: pseudo-classes and pseudo-elements never match.
-//! Invalid selector syntax never matches (and never panics).
+//! Supported pseudo-classes: `:hover`, `:focus`, `:active` (from
+//! [`ElementSignature::pseudo`]), `:first-child`, `:last-child`, and
+//! `:nth-child(...)`. Other pseudo-classes and all pseudo-elements never
+//! match. Invalid selector syntax never matches (and never panics).
 
 use crate::{CssError, ElementSignature, Specificity};
 
@@ -108,7 +110,7 @@ fn skip_ident(chars: &[char], pos: &mut usize) -> Option<String> {
     }
 }
 
-fn skip_balanced_parens(chars: &[char], pos: &mut usize) {
+fn skip_balanced_parens(chars: &[char], pos: &mut usize) -> bool {
     // Caller guarantees chars[*pos] == '('.
     let mut depth: usize = 0;
     let mut quote: Option<char> = None;
@@ -131,12 +133,28 @@ fn skip_balanced_parens(chars: &[char], pos: &mut usize) {
             ')' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    break;
+                    return true;
                 }
             }
             _ => {}
         }
     }
+    false
+}
+
+/// Consumes a balanced parenthesized group and returns its contents.
+/// Returns `None` when the group is not closed.
+fn take_balanced_parens(chars: &[char], pos: &mut usize) -> Option<String> {
+    // Caller guarantees chars[*pos] == '('.
+    let start = pos.checked_add(1)?;
+    if !skip_balanced_parens(chars, pos) {
+        return None;
+    }
+    let end = pos.checked_sub(1)?;
+    if end <= start {
+        return Some(String::new());
+    }
+    chars.get(start..end).map(|slice| slice.iter().collect())
 }
 
 fn specificity_one(selector: &str) -> Specificity {
@@ -192,7 +210,7 @@ fn specificity_one(selector: &str) -> Specificity {
                 }
                 let _ = skip_ident(&chars, &mut pos);
                 if matches!(chars.get(pos), Some('(')) {
-                    skip_balanced_parens(&chars, &mut pos);
+                    let _ = skip_balanced_parens(&chars, &mut pos);
                 }
             }
             '*' => {
@@ -243,6 +261,16 @@ struct AttrCondition {
     case_insensitive: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum PseudoClass {
+    Hover,
+    Focus,
+    Active,
+    FirstChild,
+    LastChild,
+    NthChild { a: i32, b: i32 },
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Compound {
     tag: Option<String>,
@@ -250,6 +278,7 @@ struct Compound {
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<AttrCondition>,
+    pseudos: Vec<PseudoClass>,
     never: bool,
     has_any: bool,
 }
@@ -402,6 +431,36 @@ fn parse_attr_condition(chars: &[char], pos: &mut usize) -> Option<AttrCondition
     }
 }
 
+/// Parses the argument of `:nth-child(...)` into the `(a, b)` pair of
+/// `an+b`. Accepts `odd`, `even`, integers, `n`, `2n`, `2n+1`, `-n+3`.
+fn parse_nth(argument: &str) -> Option<(i32, i32)> {
+    let compact: String = argument
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match compact.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    if let Some((a_text, b_text)) = compact.split_once('n') {
+        let a = match a_text {
+            "" | "+" => 1,
+            "-" => -1,
+            other => other.parse::<i32>().ok()?,
+        };
+        let b = if b_text.is_empty() {
+            0
+        } else {
+            b_text.parse::<i32>().ok()?
+        };
+        Some((a, b))
+    } else {
+        Some((0, compact.parse::<i32>().ok()?))
+    }
+}
+
 fn parse_compound(chars: &[char], pos: &mut usize) -> Option<Compound> {
     let mut compound = Compound::default();
     let mut saw_any = false;
@@ -434,16 +493,40 @@ fn parse_compound(chars: &[char], pos: &mut usize) -> Option<Compound> {
                 saw_any = true;
             }
             ':' => {
-                // Pseudo-class / pseudo-element: parsed, but never matches.
                 *pos += 1;
-                if matches!(chars.get(*pos), Some(':')) {
+                let is_element = matches!(chars.get(*pos), Some(':'));
+                if is_element {
                     *pos += 1;
                 }
-                let _ = skip_ident(chars, pos);
-                if matches!(chars.get(*pos), Some('(')) {
-                    skip_balanced_parens(chars, pos);
+                let ident = skip_ident(chars, pos);
+                let lowered = ident
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let has_argument = matches!(chars.get(*pos), Some('('));
+                let argument = if has_argument {
+                    take_balanced_parens(chars, pos)
+                } else {
+                    Some(String::new())
+                };
+                if is_element || argument.is_none() {
+                    // Pseudo-elements and malformed functional
+                    // pseudo-classes are parsed but never match.
+                    compound.never = true;
+                } else {
+                    match lowered.as_str() {
+                        "hover" => compound.pseudos.push(PseudoClass::Hover),
+                        "focus" => compound.pseudos.push(PseudoClass::Focus),
+                        "active" => compound.pseudos.push(PseudoClass::Active),
+                        "first-child" => compound.pseudos.push(PseudoClass::FirstChild),
+                        "last-child" => compound.pseudos.push(PseudoClass::LastChild),
+                        "nth-child" => match argument.as_deref().and_then(parse_nth) {
+                            Some((a, b)) => compound.pseudos.push(PseudoClass::NthChild { a, b }),
+                            None => compound.never = true,
+                        },
+                        _ => compound.never = true,
+                    }
                 }
-                compound.never = true;
                 compound.has_any = true;
                 saw_any = true;
             }
@@ -505,6 +588,40 @@ pub(crate) fn parse_complex(selector: &str) -> Option<ComplexSelector> {
     })
 }
 
+fn nth_matches(a: i32, b: i32, position: usize) -> bool {
+    let Ok(position) = i64::try_from(position) else {
+        return false;
+    };
+    let a = i64::from(a);
+    let b = i64::from(b);
+    if a == 0 {
+        return position == b;
+    }
+    let Some(diff) = position.checked_sub(b) else {
+        return false;
+    };
+    diff % a == 0 && diff / a >= 0
+}
+
+fn pseudo_matches(pseudo: &PseudoClass, element: &ElementSignature) -> bool {
+    match pseudo {
+        PseudoClass::Hover => element.pseudo.hovered,
+        PseudoClass::Focus => element.pseudo.focused,
+        PseudoClass::Active => element.pseudo.active,
+        PseudoClass::FirstChild => element.sibling_index == 0,
+        PseudoClass::LastChild => {
+            // A zero sibling count means the element is isolated: treat
+            // it as the only child.
+            let count = element.sibling_count.max(1);
+            element.sibling_index.saturating_add(1) == count
+        }
+        PseudoClass::NthChild { a, b } => {
+            let position = element.sibling_index.saturating_add(1);
+            nth_matches(*a, *b, position)
+        }
+    }
+}
+
 fn compound_matches(compound: &Compound, element: &ElementSignature) -> bool {
     if compound.never || !compound.has_any {
         return false;
@@ -546,6 +663,11 @@ fn compound_matches(compound: &Compound, element: &ElementSignature) -> bool {
                     return false;
                 }
             }
+        }
+    }
+    for pseudo in &compound.pseudos {
+        if !pseudo_matches(pseudo, element) {
+            return false;
         }
     }
     true
@@ -625,9 +747,11 @@ pub(crate) fn matches_complex(
 /// (root..parent order).
 ///
 /// Supported: `*`, tag (case-insensitive), `#id`, `.class`, attribute
-/// presence/value, compounds, descendant and child (`>`) combinators.
-/// A comma-separated list matches when any part matches. Pseudo-classes
-/// and pseudo-elements never match. Invalid syntax never matches.
+/// presence/value, compounds, descendant and child (`>`) combinators,
+/// and the pseudo-classes `:hover`, `:focus`, `:active`, `:first-child`,
+/// `:last-child`, `:nth-child(...)`. A comma-separated list matches when
+/// any part matches. Other pseudo-classes and pseudo-elements never
+/// match. Invalid syntax never matches.
 pub fn matches_selector(
     selector: &str,
     element: &ElementSignature,
@@ -659,6 +783,7 @@ mod tests {
             classes: classes.iter().map(|c| (*c).to_owned()).collect(),
             attributes: BTreeMap::new(),
             inline_declarations: Vec::new(),
+            ..ElementSignature::default()
         }
     }
 
@@ -747,13 +872,69 @@ mod tests {
     }
 
     #[test]
-    fn pseudo_selectors_never_match() {
+    fn unsupported_pseudo_selectors_never_match() {
         let el = element("a", None, &["btn"]);
-        assert!(!matches_selector("a:hover", &el, &[]));
         assert!(!matches_selector("a::before", &el, &[]));
-        assert!(!matches_selector(".btn:first-child", &el, &[]));
+        assert!(!matches_selector("a:visited", &el, &[]));
+        assert!(!matches_selector("a:nth-child(banana)", &el, &[]));
         let div = element("div", None, &[]);
-        assert!(!matches_selector("div a:hover", &el, &[div]));
+        assert!(!matches_selector("div a::after", &el, &[div]));
+    }
+
+    #[test]
+    fn interactive_pseudo_classes_use_state() {
+        let mut el = element("a", None, &["btn"]);
+        assert!(!matches_selector("a:hover", &el, &[]));
+        assert!(!matches_selector("a:focus", &el, &[]));
+        assert!(!matches_selector("a:active", &el, &[]));
+        el.pseudo.hovered = true;
+        assert!(matches_selector("a:hover", &el, &[]));
+        assert!(matches_selector(".btn:hover", &el, &[]));
+        assert!(!matches_selector("a:focus", &el, &[]));
+        el.pseudo.focused = true;
+        el.pseudo.active = true;
+        assert!(matches_selector("a:hover:focus:active", &el, &[]));
+    }
+
+    #[test]
+    fn structural_pseudo_classes_use_siblings() {
+        let mut el = element("li", None, &[]);
+        el.sibling_index = 0;
+        el.sibling_count = 3;
+        assert!(matches_selector("li:first-child", &el, &[]));
+        assert!(!matches_selector("li:last-child", &el, &[]));
+        assert!(matches_selector("li:nth-child(1)", &el, &[]));
+        assert!(matches_selector("li:nth-child(odd)", &el, &[]));
+        assert!(!matches_selector("li:nth-child(even)", &el, &[]));
+
+        el.sibling_index = 1;
+        assert!(matches_selector("li:nth-child(2)", &el, &[]));
+        assert!(matches_selector("li:nth-child(2n)", &el, &[]));
+        assert!(matches_selector("li:nth-child(n)", &el, &[]));
+        assert!(matches_selector("li:nth-child(-n+3)", &el, &[]));
+        assert!(!matches_selector("li:nth-child(n+3)", &el, &[]));
+
+        el.sibling_index = 2;
+        assert!(matches_selector("li:last-child", &el, &[]));
+        assert!(!matches_selector("li:first-child", &el, &[]));
+
+        // sibling_count == 0 means isolated: treat as one sibling.
+        let single = element("p", None, &[]);
+        assert!(matches_selector("p:first-child", &single, &[]));
+        assert!(matches_selector("p:last-child", &single, &[]));
+        assert!(matches_selector("p:nth-child(1)", &single, &[]));
+    }
+
+    #[test]
+    fn nth_syntax_variants() {
+        assert_eq!(parse_nth("odd"), Some((2, 1)));
+        assert_eq!(parse_nth("EVEN"), Some((2, 0)));
+        assert_eq!(parse_nth(" 2n + 1 "), Some((2, 1)));
+        assert_eq!(parse_nth("-n+3"), Some((-1, 3)));
+        assert_eq!(parse_nth("n"), Some((1, 0)));
+        assert_eq!(parse_nth("4"), Some((0, 4)));
+        assert_eq!(parse_nth("banana"), None);
+        assert_eq!(parse_nth("2n+"), None);
     }
 
     #[test]

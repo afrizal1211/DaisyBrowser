@@ -143,6 +143,17 @@ pub struct JsFetchResult {
     pub result: Result<JsFetchResponse, String>,
 }
 
+/// Snapshot of one form control at the sandbox boundary.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlSnapshot {
+    /// Current text/value.
+    pub input_value: String,
+    /// Checkbox/radio state.
+    pub checked: bool,
+    /// Selected option index for a `select`.
+    pub selected_index: Option<usize>,
+}
+
 /// Safe bridge between the sandbox and the browser host.
 ///
 /// The engine only calls this while no JavaScript is executing. Every DOM
@@ -167,6 +178,15 @@ pub trait JsHost: Send {
     fn node_text(&self, node: NodeId) -> Option<String>;
     /// All attributes of one node.
     fn node_attributes(&self, node: NodeId) -> Vec<(String, String)>;
+
+    /// Form-control snapshot, when `node` is a control.
+    fn control(&self, node: NodeId) -> Option<ControlSnapshot>;
+    /// Updates one form control.
+    fn set_control(&mut self, node: NodeId, state: ControlSnapshot) -> Result<(), JsError>;
+    /// Currently focused form control.
+    fn focused_node(&self) -> Option<NodeId>;
+    /// Changes focus; `None` clears it.
+    fn set_focused_node(&mut self, node: Option<NodeId>) -> Result<(), JsError>;
 
     /// Creates a detached element.
     fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError>;

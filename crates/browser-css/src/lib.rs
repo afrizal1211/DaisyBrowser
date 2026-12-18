@@ -249,6 +249,8 @@ keyword_enum! {
         InlineBlock => "inline-block",
         /// `flex`.
         Flex => "flex",
+        /// `grid`.
+        Grid => "grid",
         /// `none` (generates no box).
         None => "none",
     }
@@ -269,6 +271,130 @@ keyword_enum! {
         /// `sticky`.
         Sticky => "sticky",
     }
+}
+
+keyword_enum! {
+    /// CSS `overflow` value.
+    pub enum Overflow {
+        #[default]
+        /// `visible`.
+        Visible => "visible",
+        /// `hidden`.
+        Hidden => "hidden",
+        /// `scroll`.
+        Scroll => "scroll",
+        /// `auto`.
+        Auto => "auto",
+    }
+}
+
+keyword_enum! {
+    /// CSS `text-decoration` value.
+    pub enum TextDecoration {
+        #[default]
+        /// `none`.
+        None => "none",
+        /// `underline`.
+        Underline => "underline",
+        /// `line-through`.
+        LineThrough => "line-through",
+        /// `overline`.
+        Overline => "overline",
+    }
+}
+
+keyword_enum! {
+    /// CSS `cursor` value.
+    pub enum Cursor {
+        #[default]
+        /// `auto`.
+        Auto => "auto",
+        /// `default`.
+        Default => "default",
+        /// `pointer`.
+        Pointer => "pointer",
+        /// `text`.
+        Text => "text",
+        /// `move`.
+        Move => "move",
+        /// `not-allowed`.
+        NotAllowed => "not-allowed",
+        /// `crosshair`.
+        Crosshair => "crosshair",
+        /// `wait`.
+        Wait => "wait",
+        /// `help`.
+        Help => "help",
+    }
+}
+
+keyword_enum! {
+    /// CSS `white-space` value.
+    pub enum WhiteSpace {
+        #[default]
+        /// `normal`.
+        Normal => "normal",
+        /// `nowrap`.
+        Nowrap => "nowrap",
+        /// `pre`.
+        Pre => "pre",
+        /// `pre-wrap`.
+        PreWrap => "pre-wrap",
+        /// `pre-line`.
+        PreLine => "pre-line",
+    }
+}
+
+/// One `grid-template-*` track (Fase 8 basic grid).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GridTrack {
+    /// Fixed or percentage length track.
+    Length(LengthValue),
+    /// Fractional (`fr`) track.
+    Fr(f32),
+    /// Automatic track.
+    Auto,
+}
+
+/// Lightweight `box-shadow` value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxShadow {
+    /// Horizontal offset.
+    pub offset_x: LengthValue,
+    /// Vertical offset.
+    pub offset_y: LengthValue,
+    /// Blur radius.
+    pub blur: LengthValue,
+    /// Spread radius.
+    pub spread: LengthValue,
+    /// Shadow colour.
+    pub color: Color,
+    /// Inner shadow flag.
+    pub inset: bool,
+}
+
+impl Default for BoxShadow {
+    fn default() -> Self {
+        Self {
+            offset_x: LengthValue::ZERO,
+            offset_y: LengthValue::ZERO,
+            blur: LengthValue::ZERO,
+            spread: LengthValue::ZERO,
+            color: Color::TRANSPARENT,
+            inset: false,
+        }
+    }
+}
+
+/// Interactive pseudo-class state for one element.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PseudoClassState {
+    /// `:hover`.
+    pub hovered: bool,
+    /// `:focus`.
+    pub focused: bool,
+    /// `:active`.
+    pub active: bool,
 }
 
 keyword_enum! {
@@ -581,9 +707,43 @@ pub struct ComputedStyle {
     pub min_height: LengthValue,
     /// `max-height` (Fase 3; `Auto` means none).
     pub max_height: LengthValue,
-    /// `overflow: hidden` on either axis (Fase 3).
+    /// `overflow: hidden` on either axis (Fase 3; retained for layout
+    /// compatibility, prefer [`ComputedStyle::overflow`]).
     pub overflow_hidden: bool,
+    /// `overflow` (Fase 8).
+    pub overflow: Overflow,
+    /// `z-index` (Fase 8).
+    pub z_index: i32,
+    /// Per-side `border-width` as [top, right, bottom, left] (Fase 8).
+    pub border_width_sides: [LengthValue; 4],
+    /// Per-side `border-color` as [top, right, bottom, left] (Fase 8).
+    pub border_color_sides: [Color; 4],
+    /// Per-corner `border-radius` as [top-left, top-right, bottom-right,
+    /// bottom-left] (Fase 8).
+    pub border_radius: [LengthValue; 4],
+    /// Lightweight `box-shadow` (Fase 8).
+    pub box_shadow: Option<BoxShadow>,
+    /// `text-decoration` (Fase 8).
+    pub text_decoration: TextDecoration,
+    /// `cursor` (Fase 8).
+    pub cursor: Cursor,
+    /// `white-space` (Fase 8).
+    pub white_space: WhiteSpace,
+    /// `grid-template-columns` tracks (Fase 8; first
+    /// `grid_template_column_count` entries are valid).
+    pub grid_template_columns: [GridTrack; MAX_GRID_TRACKS],
+    /// Number of valid `grid_template_columns` entries.
+    pub grid_template_column_count: u8,
+    /// `grid-template-rows` tracks (Fase 8; first
+    /// `grid_template_row_count` entries are valid).
+    pub grid_template_rows: [GridTrack; MAX_GRID_TRACKS],
+    /// Number of valid `grid_template_rows` entries.
+    pub grid_template_row_count: u8,
 }
+
+/// Maximum number of `grid-template-*` tracks kept per axis (Fase 8).
+/// Keeps `ComputedStyle: Copy` intact; longer track lists truncate.
+pub const MAX_GRID_TRACKS: usize = 16;
 
 impl Default for ComputedStyle {
     fn default() -> Self {
@@ -618,6 +778,19 @@ impl Default for ComputedStyle {
             min_height: LengthValue::Auto,
             max_height: LengthValue::Auto,
             overflow_hidden: false,
+            overflow: Overflow::Visible,
+            z_index: 0,
+            border_width_sides: [LengthValue::ZERO; 4],
+            border_color_sides: [Color::BLACK; 4],
+            border_radius: [LengthValue::ZERO; 4],
+            box_shadow: None,
+            text_decoration: TextDecoration::None,
+            cursor: Cursor::Auto,
+            white_space: WhiteSpace::Normal,
+            grid_template_columns: [GridTrack::Auto; MAX_GRID_TRACKS],
+            grid_template_column_count: 0,
+            grid_template_rows: [GridTrack::Auto; MAX_GRID_TRACKS],
+            grid_template_row_count: 0,
         }
     }
 }
@@ -668,6 +841,12 @@ pub struct ElementSignature {
     pub attributes: BTreeMap<String, String>,
     /// Parsed inline `style` declarations.
     pub inline_declarations: Vec<Declaration>,
+    /// Interactive pseudo-class state (Fase 8).
+    pub pseudo: PseudoClassState,
+    /// Zero-based index among element siblings (Fase 8).
+    pub sibling_index: usize,
+    /// Number of element siblings including this element (Fase 8).
+    pub sibling_count: usize,
 }
 
 /// Object-safe CSS parser contract. Implementations must enforce

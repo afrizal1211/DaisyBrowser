@@ -1,7 +1,9 @@
 # Morning Report
 
 Tanggal: 2026-12-18 (sesi lanjutan). Branch terakhir:
-`phase-7/rquickjs-sandbox`, HEAD `fb698a4`, Draft PR #2.
+`phase-8/web-compat-forms-gpu` (stacked di atas `phase-7/rquickjs-sandbox`
+@ `cae416d`, Draft PR #2). Fase 8 selesai di gate lokal; menunggu PR Fase 8
++ CI. Merge dan tag `v0.3.0` menunggu konfirmasi eksplisit.
 
 ## 1. Status Queue
 
@@ -11,7 +13,7 @@ Tanggal: 2026-12-18 (sesi lanjutan). Branch terakhir:
 | Q2 full audit baseline | **DONE** | `docs/AUDIT_REPORT.md` berisi matriks fitur, Blocker yang sudah diperbaiki, Major tersisa, dan status invarian. |
 | Q3 Fase 6 hardening | **DONE** | Sudah di-merge ke `main` (`43ed261`); delta re-audit GO. |
 | Q4 Fase 7 rquickjs sandbox | **DONE (gate GO)** | Implementasi dan gate lokal lulus. Tiga ronde audit menutup 1 Blocker dan 4 Major; verifikasi final **GO (0 Blocker, 0 Major)**. CI hijau untuk HEAD kode `f6990ad`. |
-| Q5 Fase 8 | **SKIPPED** | Syarat masuk Q5 belum terpenuhi: audit Q4 belum GO dan CI HEAD belum hijau. |
+| Q5 Fase 8 | **DONE (gate lokal)** | Branch `phase-8/web-compat-forms-gpu`: CSS pseudo/`var()`/`calc()`/grid-template, layout grid+stacking+overflow+tabel dasar, paint CPU/GPU parity + atlas berbudget, form interaktif + mask password. SVG ditunda. Gate: clippy semua mode 0, test workspace 224 + window 9 + GPU paint 19 lulus. |
 | Q6 fallback | **SEBAGIAN** | `js_eval` fuzz target, `SECURITY.md`, `CHANGELOG.md` draft, dan PR template ditambahkan. |
 
 ## 2. Branch, Commit, dan URL
