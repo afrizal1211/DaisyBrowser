@@ -1,0 +1,4 @@
+https://example.com/
+Set-Cookie: expired=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT
+Set-Cookie: noequals
+X-Api-Key: secret

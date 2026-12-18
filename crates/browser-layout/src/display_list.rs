@@ -64,6 +64,70 @@ fn shifted(rect: Rect, scroll_y: f32) -> Rect {
     }
 }
 
+/// Bounded overscan margin (CSS px) kept around the viewport so boxes
+/// that are only slightly offscreen still paint (scroll inertia, shadows).
+pub(crate) const VIEWPORT_OVERSCAN: f32 = 256.0;
+
+/// Document-space region worth painting for `viewport` at `scroll_y`.
+///
+/// Returns `None` for an empty or non-finite viewport: with nothing
+/// visible, even the overscan margin has no anchor and nothing paints.
+pub(crate) fn cull_bounds(viewport: Size, scroll_y: f32) -> Option<Rect> {
+    if !viewport.width.is_finite()
+        || !viewport.height.is_finite()
+        || viewport.width <= 0.0
+        || viewport.height <= 0.0
+    {
+        return None;
+    }
+    let scroll = if scroll_y.is_finite() && scroll_y > 0.0 {
+        scroll_y
+    } else {
+        0.0
+    };
+    Some(Rect::new(
+        -VIEWPORT_OVERSCAN,
+        scroll - VIEWPORT_OVERSCAN,
+        viewport.width + 2.0 * VIEWPORT_OVERSCAN,
+        viewport.height + 2.0 * VIEWPORT_OVERSCAN,
+    ))
+}
+
+/// Returns true when both rectangles are finite, non-empty, and overlap.
+fn intersects(a: Rect, b: Rect) -> bool {
+    let finite = |rect: Rect| {
+        rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite()
+    };
+    finite(a)
+        && finite(b)
+        && !a.is_empty()
+        && !b.is_empty()
+        && a.x < b.right()
+        && b.x < a.right()
+        && a.y < b.bottom()
+        && b.y < a.bottom()
+}
+
+/// Returns true when `rect` (document coordinates) is inside the paint region.
+fn visible(bounds: Option<Rect>, rect: Rect) -> bool {
+    bounds.is_some_and(|bounds| intersects(rect, bounds))
+}
+
+/// Vertical span check for one text line: the run has no measured width
+/// here, so only its line box is tested against the paint region.
+fn line_visible(bounds: Option<Rect>, top: f32, height: f32) -> bool {
+    bounds.is_some_and(|bounds| {
+        top.is_finite()
+            && height.is_finite()
+            && height > 0.0
+            && top < bounds.bottom()
+            && bounds.y < top + height
+    })
+}
+
 /// Resolves a length to pixels preserving negative values (shadow and
 /// inset offsets). Percentages resolve to 0.
 fn resolve_signed_px(value: LengthValue, font_px: f32, viewport: Size) -> f32 {
@@ -176,6 +240,7 @@ pub(crate) fn build_display_list(
     shaper: &TextShaper,
 ) -> DisplayList {
     let mut out = DisplayList::new();
+    let bounds = cull_bounds(input.viewport, input.scroll_y);
     emit(
         input.root,
         None,
@@ -185,6 +250,7 @@ pub(crate) fn build_display_list(
         tree,
         img_resource,
         shaper,
+        bounds,
         &mut out,
     );
     out
@@ -200,6 +266,7 @@ fn emit(
     tree: &LayoutTree,
     img_resource: Option<&(dyn Fn(NodeId) -> Option<ResourceId> + Send + Sync)>,
     shaper: &TextShaper,
+    bounds: Option<Rect>,
     out: &mut DisplayList,
 ) {
     match dom.node_kind(node) {
@@ -218,6 +285,7 @@ fn emit(
                     tree,
                     img_resource,
                     shaper,
+                    bounds,
                     out,
                 );
             }
@@ -230,9 +298,11 @@ fn emit(
                 return;
             };
             let font_px = resolve_font_px(style, parent_font_px, input.viewport);
+            let doc_rect = layout_box.rect;
             let rect = shifted(layout_box.rect, input.scroll_y);
             let content = shifted(layout_box.content_rect, input.scroll_y);
             let radii = resolved_radii(style, font_px, input.viewport, rect);
+            let box_visible = visible(bounds, doc_rect);
 
             if let Some(shadow) = style.box_shadow {
                 if !shadow.inset && !shadow.color.is_transparent() {
@@ -240,15 +310,15 @@ fn emit(
                     let offset_y = resolve_signed_px(shadow.offset_y, font_px, input.viewport);
                     let spread = resolve_signed_px(shadow.spread, font_px, input.viewport);
                     let blur = resolve_fixed_px(shadow.blur, font_px, input.viewport);
-                    let shadow_rect = Rect::new(
-                        rect.x + offset_x - spread,
-                        rect.y + offset_y - spread,
-                        (rect.width + 2.0 * spread).max(0.0),
-                        (rect.height + 2.0 * spread).max(0.0),
+                    let shadow_doc = Rect::new(
+                        doc_rect.x + offset_x - spread,
+                        doc_rect.y + offset_y - spread,
+                        (doc_rect.width + 2.0 * spread).max(0.0),
+                        (doc_rect.height + 2.0 * spread).max(0.0),
                     );
-                    if !shadow_rect.is_empty() {
+                    if !shadow_doc.is_empty() && visible(bounds, shadow_doc) {
                         out.push(DisplayCommand::BoxShadow {
-                            rect: shadow_rect,
+                            rect: shifted(shadow_doc, input.scroll_y),
                             radius: radii.iter().copied().fold(0.0, f32::max),
                             blur,
                             color: shadow.color,
@@ -257,7 +327,7 @@ fn emit(
                 }
             }
 
-            if !style.background_color.is_transparent() {
+            if box_visible && !style.background_color.is_transparent() {
                 if radii.iter().any(|radius| *radius > 0.0) {
                     out.push(DisplayCommand::RoundedRectRadii {
                         rect,
@@ -274,7 +344,8 @@ fn emit(
             }
 
             let (border_widths, border_colors) = effective_border(style, font_px, input.viewport);
-            if border_widths.iter().any(|width| *width > 0.0)
+            if box_visible
+                && border_widths.iter().any(|width| *width > 0.0)
                 && border_colors.iter().any(|color| !color.is_transparent())
             {
                 out.push(DisplayCommand::BorderSides {
@@ -286,29 +357,40 @@ fn emit(
             }
 
             let clips = style.overflow_hidden || !matches!(style.overflow, Overflow::Visible);
+            let content_visible = visible(bounds, layout_box.content_rect);
             if clips {
+                // Nothing paints with an empty viewport; skip the pair
+                // and the subtree together.
+                if bounds.is_none() {
+                    return;
+                }
+                // Clip state is emitted even when the clipped content is
+                // offscreen: positioned descendants can still paint, and
+                // the pair must stay balanced.
                 out.push(DisplayCommand::PushClip { rect: content });
             }
 
-            if let Some(callback) = img_resource {
-                if let Some(resource) = callback(node) {
-                    let opacity = if style.opacity.is_finite() {
-                        style.opacity.clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    out.push(DisplayCommand::Image {
-                        dest: content,
-                        resource,
-                        opacity,
-                    });
+            if content_visible {
+                if let Some(callback) = img_resource {
+                    if let Some(resource) = callback(node) {
+                        let opacity = if style.opacity.is_finite() {
+                            style.opacity.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        out.push(DisplayCommand::Image {
+                            dest: content,
+                            resource,
+                            opacity,
+                        });
+                    }
                 }
             }
 
             // Fase 8: draw the current value of text controls inside
             // their box (password masked). Single-line inputs take the
             // first shaped line; textareas may take several.
-            if content.width > 0.0 && content.height > 0.0 {
+            if content_visible && content.width > 0.0 && content.height > 0.0 {
                 if let Some(tag) = dom.element_tag_name(node) {
                     if tag.eq_ignore_ascii_case("input") || tag.eq_ignore_ascii_case("textarea") {
                         let type_attr = dom.element_attribute(node, "type");
@@ -342,13 +424,18 @@ fn emit(
                                 if y > content.y + content.height {
                                     break 'lines;
                                 }
-                                out.push(DisplayCommand::TextRun {
-                                    x: content.x,
-                                    y,
-                                    text: line.text.clone(),
-                                    color: style.color,
-                                    font_size: font_px,
-                                });
+                                let line_top_doc = layout_box.content_rect.y
+                                    + line_index as f32 * font_px * LINE_HEIGHT_FACTOR;
+                                if line_visible(bounds, line_top_doc, font_px * LINE_HEIGHT_FACTOR)
+                                {
+                                    out.push(DisplayCommand::TextRun {
+                                        x: content.x,
+                                        y,
+                                        text: line.text.clone(),
+                                        color: style.color,
+                                        font_size: font_px,
+                                    });
+                                }
                                 line_index += 1;
                                 if single_line {
                                     break 'lines;
@@ -379,6 +466,7 @@ fn emit(
                     tree,
                     img_resource,
                     shaper,
+                    bounds,
                     out,
                 );
             }
@@ -401,7 +489,7 @@ fn emit(
             // inherited declaration again would double-apply em/rem.
             let font_px = parent_font_px;
             let content = shifted(layout_box.content_rect, input.scroll_y);
-            if content.width <= 0.0 {
+            if content.width <= 0.0 || !visible(bounds, layout_box.content_rect) {
                 return;
             }
             let raw_text = dom.text_content(node).unwrap_or_default();
@@ -411,6 +499,11 @@ fn emit(
             }
             let lines = shaper.shape(&collapsed, font_px, content.width);
             for (index, line) in lines.iter().enumerate() {
+                let line_top =
+                    layout_box.content_rect.y + index as f32 * font_px * LINE_HEIGHT_FACTOR;
+                if !line_visible(bounds, line_top, font_px * LINE_HEIGHT_FACTOR) {
+                    continue;
+                }
                 out.push(DisplayCommand::TextRun {
                     x: content.x,
                     y: content.y + index as f32 * font_px * LINE_HEIGHT_FACTOR + font_px,
@@ -470,5 +563,58 @@ mod control_text_tests {
             control_text_lines("textarea", None, Some("typed"), None, Some("initial")),
             vec!["typed"]
         );
+    }
+}
+
+#[cfg(test)]
+mod culling_tests {
+    use browser_core::{Rect, Size};
+
+    use super::{cull_bounds, intersects, line_visible, VIEWPORT_OVERSCAN};
+
+    #[test]
+    fn cull_bounds_tracks_scroll_and_rejects_empty_viewports() {
+        let bounds = cull_bounds(Size::new(800.0, 600.0), 0.0).expect("non-empty viewport");
+        assert_eq!(
+            bounds,
+            Rect::new(
+                -VIEWPORT_OVERSCAN,
+                -VIEWPORT_OVERSCAN,
+                800.0 + 2.0 * VIEWPORT_OVERSCAN,
+                600.0 + 2.0 * VIEWPORT_OVERSCAN,
+            )
+        );
+        let scrolled = cull_bounds(Size::new(800.0, 600.0), 100.0).expect("non-empty viewport");
+        assert_eq!(scrolled.y, 100.0 - VIEWPORT_OVERSCAN);
+        assert_eq!(scrolled.height, bounds.height);
+
+        assert!(cull_bounds(Size::new(0.0, 600.0), 0.0).is_none());
+        assert!(cull_bounds(Size::new(800.0, 0.0), 0.0).is_none());
+        assert!(cull_bounds(Size::new(800.0, f32::NAN), 0.0).is_none());
+        // Negative scroll is clamped to the top rather than shifting up.
+        assert_eq!(cull_bounds(Size::new(800.0, 600.0), -50.0), Some(bounds));
+    }
+
+    #[test]
+    fn intersects_is_strict_on_edges_and_ignores_invalid_rects() {
+        let view = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert!(intersects(Rect::new(50.0, 50.0, 100.0, 100.0), view));
+        assert!(intersects(Rect::new(-50.0, -50.0, 60.0, 60.0), view));
+        // Touching exactly at the edge is not an overlap.
+        assert!(!intersects(Rect::new(100.0, 0.0, 10.0, 10.0), view));
+        assert!(!intersects(Rect::new(0.0, -10.0, 10.0, 10.0), view));
+        assert!(!intersects(Rect::new(0.0, 0.0, 0.0, 10.0), view));
+        assert!(!intersects(Rect::new(f32::NAN, 0.0, 10.0, 10.0), view));
+    }
+
+    #[test]
+    fn line_visibility_uses_vertical_span() {
+        let bounds = cull_bounds(Size::new(800.0, 600.0), 0.0);
+        let bottom = bounds.expect("non-empty viewport").bottom();
+        assert!(line_visible(bounds, 0.0, 20.0));
+        assert!(line_visible(bounds, bottom - 1.0, 20.0));
+        assert!(!line_visible(bounds, bottom, 20.0));
+        assert!(!line_visible(None, 0.0, 20.0));
+        assert!(!line_visible(bounds, 0.0, 0.0));
     }
 }

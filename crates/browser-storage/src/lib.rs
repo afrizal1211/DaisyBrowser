@@ -115,9 +115,12 @@ impl StorageConfig {
             prefs.default_font_family = defaults.default_font_family;
         }
         let template = prefs.search_engine_template.trim();
+        let parsed_template = Url::parse(&template.replace("{query}", "test")).ok();
         let template_ok = template.len() <= 2048
             && template.contains("{query}")
-            && Url::parse(&template.replace("{query}", "test")).is_ok();
+            && parsed_template
+                .as_ref()
+                .is_some_and(|url| matches!(url.scheme(), "http" | "https"));
         if !template_ok {
             prefs.search_engine_template = defaults.search_engine_template;
         }

@@ -1,0 +1,4 @@
+http://127.0.0.1:8080/
+Set-Cookie: a=b; Domain=0.1
+Authorization: Bearer token
+Content-Type: text/html; charset=utf-8

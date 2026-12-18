@@ -28,8 +28,8 @@ use winit::window::{Window, WindowId};
 
 use crate::chrome::{build_chrome_display_list, hit_test_chrome, ChromeHit};
 use crate::input::{
-    ctrl_digit_tab_action, cycle_tab, daily_shortcut, find_key_action, omnibox_target,
-    shortcut_action, AddressBarEditor, AddressBarKeyOutcome, DailyShortcut,
+    ctrl_digit_tab_action, cycle_tab, daily_shortcut, devtools_shortcut, find_key_action,
+    omnibox_target, shortcut_action, AddressBarEditor, AddressBarKeyOutcome, DailyShortcut,
 };
 use crate::{
     ChromeFocus, FramePresenter, NavTransport, PageSurfaceData, ScrollState, UiAction, UiError,
@@ -173,6 +173,14 @@ impl WindowDelegate for BasicDelegate {
             UiAction::FindNext => state.daily_mut().find.next(),
             UiAction::FindPrevious => state.daily_mut().find.previous(),
             UiAction::FindClose => state.daily_mut().find.close(),
+            UiAction::ToggleDevTools => {
+                let daily = state.daily_mut();
+                daily.devtools_open = !daily.devtools_open;
+            }
+            UiAction::DevToolsTab { tab } => state.daily_mut().devtools_tab = *tab,
+            UiAction::DevToolsSelectNode { node } => {
+                state.daily_mut().devtools_node = Some(*node);
+            }
             _ => {}
         }
     }
@@ -192,6 +200,7 @@ fn logical_key_to_str(key: &Key) -> String {
         Key::Named(NamedKey::Enter) => "Enter".to_owned(),
         Key::Named(NamedKey::Tab) => "Tab".to_owned(),
         Key::Named(NamedKey::F5) => "F5".to_owned(),
+        Key::Named(NamedKey::F12) => "F12".to_owned(),
         Key::Named(NamedKey::Escape) => "Escape".to_owned(),
         _ => String::new(),
     }
@@ -240,6 +249,9 @@ fn chrome_control_action(hit: ChromeHit, permission: Option<PermissionKind>) -> 
         ChromeHit::FindClose => Some(UiAction::FindClose),
         ChromeHit::BookmarkClose => Some(UiAction::ToggleBookmarks),
         ChromeHit::HistoryClose => Some(UiAction::ToggleHistory),
+        ChromeHit::DevToolsClose => Some(UiAction::ToggleDevTools),
+        ChromeHit::DevToolsTab(tab) => Some(UiAction::DevToolsTab { tab }),
+        ChromeHit::DevToolsNode(node) => Some(UiAction::DevToolsSelectNode { node }),
         ChromeHit::TabBarEmpty
         | ChromeHit::AddressBar
         | ChromeHit::SecurityStatus
@@ -251,7 +263,8 @@ fn chrome_control_action(hit: ChromeHit, permission: Option<PermissionKind>) -> 
         | ChromeHit::TlsPopover
         | ChromeHit::FindBar
         | ChromeHit::BookmarkBar
-        | ChromeHit::HistoryDrawer => None,
+        | ChromeHit::HistoryDrawer
+        | ChromeHit::DevToolsDrawer => None,
     }
 }
 
@@ -426,6 +439,22 @@ impl<P> WindowHandler<P> {
         }
     }
 
+    /// Dispatches the bare DevTools key (F12) when unmodified.
+    ///
+    /// Returns true when the key was consumed.
+    fn handle_devtools_key(&mut self, key: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+        if ctrl || alt || shift {
+            return false;
+        }
+        match devtools_shortcut(key) {
+            Some(action) => {
+                self.apply_action(action);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Edits the find query or dispatches find navigation keys.
     ///
     /// Returns true when the key was consumed.
@@ -532,6 +561,10 @@ impl<P> WindowHandler<P> {
         let alt = self.modifiers.alt_key();
         let shift = self.modifiers.shift_key();
 
+        if self.handle_devtools_key(&key_str, ctrl, alt, shift) {
+            self.request_redraw();
+            return;
+        }
         if let Some(shortcut) = daily_shortcut(ctrl, alt, shift, &key_str) {
             self.handle_daily_shortcut(shortcut);
             self.request_redraw();
@@ -856,6 +889,10 @@ mod tests {
             "F5".to_owned()
         );
         assert_eq!(
+            logical_key_to_str(&Key::Named(NamedKey::F12)),
+            "F12".to_owned()
+        );
+        assert_eq!(
             logical_key_to_str(&Key::Named(NamedKey::ArrowLeft)),
             "ArrowLeft".to_owned()
         );
@@ -1149,5 +1186,74 @@ mod tests {
         let (mut handler, transport) = test_handler(state, 800, 600);
         handler.apply_action(UiAction::ExportScreenshot);
         assert_eq!(transport.actions(), vec![UiAction::ExportScreenshot]);
+    }
+
+    #[test]
+    fn basic_delegate_applies_devtools_actions() {
+        let mut state = UiState::new();
+        let mut delegate = BasicDelegate;
+        delegate.action(&mut state, &UiAction::ToggleDevTools);
+        assert!(state.daily().devtools_open);
+        delegate.action(
+            &mut state,
+            &UiAction::DevToolsTab {
+                tab: crate::DevToolsTab::Console,
+            },
+        );
+        assert_eq!(state.daily().devtools_tab, crate::DevToolsTab::Console);
+        delegate.action(
+            &mut state,
+            &UiAction::DevToolsSelectNode {
+                node: browser_core::NodeId::new(3),
+            },
+        );
+        assert_eq!(
+            state.daily().devtools_node,
+            Some(browser_core::NodeId::new(3))
+        );
+        delegate.action(&mut state, &UiAction::ToggleDevTools);
+        assert!(!state.daily().devtools_open);
+    }
+
+    #[test]
+    fn chrome_control_hits_map_to_devtools_actions() {
+        assert_eq!(
+            chrome_control_action(ChromeHit::DevToolsClose, None),
+            Some(UiAction::ToggleDevTools)
+        );
+        for tab in [
+            crate::DevToolsTab::Elements,
+            crate::DevToolsTab::Console,
+            crate::DevToolsTab::Network,
+        ] {
+            assert_eq!(
+                chrome_control_action(ChromeHit::DevToolsTab(tab), None),
+                Some(UiAction::DevToolsTab { tab })
+            );
+        }
+        let node = browser_core::NodeId::new(7);
+        assert_eq!(
+            chrome_control_action(ChromeHit::DevToolsNode(node), None),
+            Some(UiAction::DevToolsSelectNode { node })
+        );
+        assert_eq!(chrome_control_action(ChromeHit::DevToolsDrawer, None), None);
+    }
+
+    #[test]
+    fn f12_opens_and_closes_the_devtools_drawer() {
+        let mut state = UiState::new();
+        state.open_tab(None);
+        let (mut handler, transport) = test_handler(state, 800, 600);
+
+        assert!(handler.handle_devtools_key("F12", false, false, false));
+        assert!(handler.state.daily().devtools_open);
+        assert_eq!(transport.actions(), vec![UiAction::ToggleDevTools]);
+
+        assert!(handler.handle_devtools_key("F12", false, false, false));
+        assert!(!handler.state.daily().devtools_open);
+
+        // Modified F12 is not a DevTools toggle.
+        assert!(!handler.handle_devtools_key("F12", true, false, false));
+        assert!(!handler.state.daily().devtools_open);
     }
 }

@@ -5,10 +5,10 @@
 //! dimensions become zero, and bar heights are clamped to the viewport
 //! so every produced rectangle stays finite.
 
-use browser_core::{Color, PermissionKind, Rect, Size, TabId};
+use browser_core::{Color, NodeId, PermissionKind, Rect, Size, TabId};
 use browser_paint::{DisplayCommand, DisplayList};
 
-use crate::{ChromeFocus, UiState};
+use crate::{ChromeFocus, DevToolsTab, UiState};
 
 /// Height of the status bar strip at the viewport bottom.
 pub const STATUS_BAR_HEIGHT: f32 = 20.0;
@@ -21,6 +21,16 @@ const FIND_BAR_HEIGHT: f32 = 32.0;
 const SUGGESTION_ROW_HEIGHT: f32 = 26.0;
 /// Maximum suggestion rows drawn at once.
 const MAX_SUGGESTION_ROWS: usize = 6;
+/// Maximum height of the Mini DevTools drawer.
+const DEVTOOLS_MAX_HEIGHT: f32 = 260.0;
+/// Header strip (tabs + close control) inside the DevTools drawer.
+const DEVTOOLS_HEADER_HEIGHT: f32 = 30.0;
+/// One DevTools content row.
+const DEVTOOLS_LINE_HEIGHT: f32 = 14.0;
+/// Width of one DevTools panel tab.
+const DEVTOOLS_TAB_WIDTH: f32 = 72.0;
+/// Gap between DevTools panel tabs.
+const DEVTOOLS_TAB_GAP: f32 = 4.0;
 
 /// Concrete chrome rectangles for one viewport size.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +87,16 @@ pub struct ChromeGeometry {
     pub omnibox_suggestions: Rect,
     /// TLS details popover (empty without info).
     pub tls_popover: Rect,
+    /// Mini DevTools drawer (empty when closed).
+    pub devtools_drawer: Rect,
+    /// Close control inside the DevTools drawer.
+    pub devtools_close: Rect,
+    /// Elements panel tab.
+    pub devtools_elements_tab: Rect,
+    /// Console panel tab.
+    pub devtools_console_tab: Rect,
+    /// Network panel tab.
+    pub devtools_network_tab: Rect,
 }
 
 /// Returns `value` when it is finite and positive, else zero.
@@ -299,6 +319,50 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
         Rect::default()
     };
 
+    // Mini DevTools: a bottom drawer inside the page area. Tabs and the
+    // close control collapse to empty rects when the drawer is too small.
+    let devtools_drawer = if daily.devtools_open && page_height > 0.0 {
+        let height = (page_height * 0.4).min(DEVTOOLS_MAX_HEIGHT);
+        if height >= 24.0 {
+            Rect::new(0.0, page_bottom - height, vw, height)
+        } else {
+            Rect::default()
+        }
+    } else {
+        Rect::default()
+    };
+    let devtools_close = if devtools_drawer.width >= 32.0 && devtools_drawer.height >= 24.0 {
+        Rect::new(
+            devtools_drawer.right() - 24.0,
+            devtools_drawer.y + 4.0,
+            20.0,
+            20.0,
+        )
+    } else {
+        Rect::default()
+    };
+    let devtools_tab_height = (devtools_drawer.height - 8.0).clamp(0.0, 20.0);
+    let devtools_tab_limit = if devtools_close.width > 0.0 {
+        devtools_close.x - 4.0
+    } else {
+        devtools_drawer.right() - 4.0
+    };
+    let devtools_tab = |index: usize| -> Rect {
+        if devtools_drawer.width <= 0.0 || devtools_tab_height <= 0.0 {
+            return Rect::default();
+        }
+        let x = devtools_drawer.x + 8.0 + index as f32 * (DEVTOOLS_TAB_WIDTH + DEVTOOLS_TAB_GAP);
+        let width = DEVTOOLS_TAB_WIDTH.min((devtools_tab_limit - x).max(0.0));
+        if width < 20.0 {
+            Rect::default()
+        } else {
+            Rect::new(x, devtools_drawer.y + 4.0, width, devtools_tab_height)
+        }
+    };
+    let devtools_elements_tab = devtools_tab(0);
+    let devtools_console_tab = devtools_tab(1);
+    let devtools_network_tab = devtools_tab(2);
+
     let (permission_panel, permission_allow, permission_deny) = if security.permission.is_some() {
         let panel_w = (vw - 2.0 * pad).clamp(0.0, 320.0);
         let panel_h = page_height.min(112.0);
@@ -366,6 +430,11 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
         reader_toggle,
         omnibox_suggestions,
         tls_popover,
+        devtools_drawer,
+        devtools_close,
+        devtools_elements_tab,
+        devtools_console_tab,
+        devtools_network_tab,
     }
 }
 
@@ -448,11 +517,73 @@ pub enum ChromeHit {
     HistoryClose,
     /// Reader-mode toggle.
     ReaderToggle,
+    /// Mini DevTools drawer body.
+    DevToolsDrawer,
+    /// Close the Mini DevTools drawer.
+    DevToolsClose,
+    /// Switch the Mini DevTools panel.
+    DevToolsTab(DevToolsTab),
+    /// Select a DOM node row in the Elements panel.
+    DevToolsNode(NodeId),
 }
 
 /// Returns true for a rectangle usable for hit testing.
 fn hittable(rect: Rect) -> bool {
     rect.width > 0.0 && rect.height > 0.0
+}
+
+/// Node id encoded at the start of a DevTools DOM line (`"12 div"`,
+/// `"#12 div"`, `"[12] div"`). Lines without a leading numeric token are
+/// decorative.
+fn devtools_node_id(line: &str) -> Option<NodeId> {
+    let token = line.split_whitespace().next()?;
+    let digits = token.trim_matches(|ch: char| matches!(ch, '#' | ':' | '[' | ']'));
+    if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().map(NodeId::new)
+}
+
+/// Returns true for headers whose values must never be rendered.
+///
+/// Any hyphenated prefix counts (`Set-Cookie`, `Proxy-Authorization`).
+fn is_sensitive_header(name: &str) -> bool {
+    name.trim()
+        .to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|part| matches!(part, "authorization" | "cookie"))
+}
+
+/// Redacts Authorization/Cookie/Set-Cookie values from one network line.
+///
+/// Returns the display text and whether redaction happened (callers
+/// mark redacted rows). Header names stay readable; values never do.
+fn sanitize_network_line(line: &str) -> (String, bool) {
+    if let Some((name, _value)) = line.split_once(':') {
+        if is_sensitive_header(name) {
+            return (format!("{}: [redacted]", name.trim_end()), true);
+        }
+    }
+    let lowered = line.to_ascii_lowercase();
+    // Assignment form (`?authorization=...`) anywhere in the line.
+    for header in ["set-cookie=", "authorization=", "cookie="] {
+        if let Some(index) = lowered.find(header) {
+            let keep = line.get(..index + header.len()).unwrap_or(header);
+            return (format!("{keep}[redacted]"), true);
+        }
+    }
+    // Header without a colon: only a leading name is treated as one,
+    // so URLs that merely contain "cookie" stay readable.
+    let trimmed = line.trim_start();
+    let lowered_trimmed = trimmed.to_ascii_lowercase();
+    for header in ["set-cookie", "authorization", "cookie"] {
+        if lowered_trimmed.starts_with(header) {
+            let prefix = line.len() - trimmed.len();
+            let keep = line.get(..prefix + header.len()).unwrap_or(header);
+            return (format!("{keep} [redacted]"), true);
+        }
+    }
+    (line.to_owned(), false)
 }
 
 /// Hit-tests a viewport point against the chrome.
@@ -489,6 +620,37 @@ pub fn hit_test_chrome(state: &UiState, viewport: Size, x: f32, y: f32) -> Optio
     }
     if hittable(geometry.crash_reload) && geometry.crash_reload.contains(x, y) {
         return Some(ChromeHit::CrashReload);
+    }
+
+    // DevTools paints above the other daily overlays, so it hits first.
+    if hittable(geometry.devtools_close) && geometry.devtools_close.contains(x, y) {
+        return Some(ChromeHit::DevToolsClose);
+    }
+    for (rect, tab) in [
+        (geometry.devtools_elements_tab, DevToolsTab::Elements),
+        (geometry.devtools_console_tab, DevToolsTab::Console),
+        (geometry.devtools_network_tab, DevToolsTab::Network),
+    ] {
+        if hittable(rect) && rect.contains(x, y) {
+            return Some(ChromeHit::DevToolsTab(tab));
+        }
+    }
+    if hittable(geometry.devtools_drawer) && geometry.devtools_drawer.contains(x, y) {
+        if state.daily().devtools_tab == DevToolsTab::Elements {
+            let content_top = geometry.devtools_drawer.y + DEVTOOLS_HEADER_HEIGHT;
+            if y >= content_top {
+                let row = ((y - content_top) / DEVTOOLS_LINE_HEIGHT).floor() as usize;
+                if let Some(node) = state
+                    .daily()
+                    .devtools_dom
+                    .get(row)
+                    .and_then(|line| devtools_node_id(line))
+                {
+                    return Some(ChromeHit::DevToolsNode(node));
+                }
+            }
+        }
+        return Some(ChromeHit::DevToolsDrawer);
     }
 
     // Daily overlays sit above the page but below the permission and
@@ -1115,6 +1277,157 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             color,
             12.0,
         );
+    }
+
+    // Mini DevTools drawer: hairline glass, tab row, then the active
+    // panel's bounded lines. Network rows are sanitized before they
+    // reach the display list.
+    let devtools = geometry.devtools_drawer;
+    if devtools.width > 0.0 && devtools.height > 0.0 {
+        push_rect(&mut list, devtools, 0.0, overlay_fill);
+        push_outline(&mut list, devtools, hairline);
+        let tab_colors = |tab: DevToolsTab| {
+            if daily.devtools_tab == tab {
+                (accent_fill, accent_text)
+            } else {
+                (control_fill, text_color)
+            }
+        };
+        for (rect, tab, label) in [
+            (
+                geometry.devtools_elements_tab,
+                DevToolsTab::Elements,
+                "Elements",
+            ),
+            (
+                geometry.devtools_console_tab,
+                DevToolsTab::Console,
+                "Console",
+            ),
+            (
+                geometry.devtools_network_tab,
+                DevToolsTab::Network,
+                "Network",
+            ),
+        ] {
+            if rect.width > 0.0 && rect.height > 0.0 {
+                let (fill, color) = tab_colors(tab);
+                push_rect(&mut list, rect, 4.0, fill);
+                push_text(
+                    &mut list,
+                    rect.x + 6.0,
+                    rect.y + rect.height / 2.0 + 4.0,
+                    truncate_chars(label, char_budget(rect.width, 12.0)),
+                    color,
+                    11.0,
+                );
+            }
+        }
+        let close = geometry.devtools_close;
+        if close.width > 0.0 && close.height > 0.0 {
+            push_rect(&mut list, close, close.height / 2.0, control_fill);
+            push_text(
+                &mut list,
+                close.x + 7.0,
+                close.y + close.height / 2.0 + 4.0,
+                "x".to_owned(),
+                text_color,
+                11.0,
+            );
+        }
+
+        let content_top = devtools.y + DEVTOOLS_HEADER_HEIGHT;
+        let capacity =
+            (((devtools.bottom() - content_top - 4.0).max(0.0)) / DEVTOOLS_LINE_HEIGHT) as usize;
+        let text_x = devtools.x + 10.0;
+        let budget = char_budget(devtools.width, 20.0);
+        let mut row = 0usize;
+        match daily.devtools_tab {
+            DevToolsTab::Elements => {
+                let reserve = if daily.devtools_node.is_some() { 1 } else { 0 }
+                    + if daily.devtools_style.is_some() { 1 } else { 0 };
+                let rows = capacity.saturating_sub(reserve);
+                for line in daily.devtools_dom.iter().take(rows) {
+                    let selected = daily
+                        .devtools_node
+                        .is_some_and(|node| devtools_node_id(line) == Some(node));
+                    if selected {
+                        push_rect(
+                            &mut list,
+                            Rect::new(
+                                devtools.x + 4.0,
+                                content_top + row as f32 * DEVTOOLS_LINE_HEIGHT,
+                                (devtools.width - 8.0).max(0.0),
+                                DEVTOOLS_LINE_HEIGHT,
+                            ),
+                            2.0,
+                            accent_fill,
+                        );
+                    }
+                    push_text(
+                        &mut list,
+                        text_x,
+                        content_top + row as f32 * DEVTOOLS_LINE_HEIGHT + 10.0,
+                        truncate_chars(line, budget),
+                        if selected { accent_text } else { muted },
+                        10.0,
+                    );
+                    row += 1;
+                }
+                if let Some(node) = daily.devtools_node {
+                    if row < capacity {
+                        push_text(
+                            &mut list,
+                            text_x,
+                            content_top + row as f32 * DEVTOOLS_LINE_HEIGHT + 10.0,
+                            truncate_chars(&format!("selected node #{}", node.get()), budget),
+                            text_color,
+                            10.0,
+                        );
+                        row += 1;
+                    }
+                }
+                if let Some(style) = &daily.devtools_style {
+                    if row < capacity {
+                        push_text(
+                            &mut list,
+                            text_x,
+                            content_top + row as f32 * DEVTOOLS_LINE_HEIGHT + 10.0,
+                            truncate_chars(style, budget),
+                            muted,
+                            10.0,
+                        );
+                    }
+                }
+            }
+            DevToolsTab::Console => {
+                for line in daily.devtools_console.iter().take(capacity) {
+                    push_text(
+                        &mut list,
+                        text_x,
+                        content_top + row as f32 * DEVTOOLS_LINE_HEIGHT + 10.0,
+                        truncate_chars(line, budget),
+                        text_color,
+                        10.0,
+                    );
+                    row += 1;
+                }
+            }
+            DevToolsTab::Network => {
+                for line in daily.devtools_network.iter().take(capacity) {
+                    let (display, redacted) = sanitize_network_line(line);
+                    push_text(
+                        &mut list,
+                        text_x,
+                        content_top + row as f32 * DEVTOOLS_LINE_HEIGHT + 10.0,
+                        truncate_chars(&display, budget),
+                        if redacted { insecure_text_color } else { muted },
+                        10.0,
+                    );
+                    row += 1;
+                }
+            }
+        }
     }
 
     // Tab-crashed fallback: message plus a reload control.
@@ -1839,5 +2152,200 @@ mod tests {
             .iter()
             .any(|command| matches!(command, DisplayCommand::BoxShadow { .. }));
         assert!(!has_blur);
+    }
+
+    fn all_text(list: &DisplayList) -> Vec<String> {
+        list.commands()
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::TextRun { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn devtools_drawer_renders_glass_and_panel_tabs() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        let viewport = Size::new(800.0, 600.0);
+        let closed = build_chrome_display_list(&state, viewport);
+        assert!(!has_text(&closed, "Elements"));
+        assert!(chrome_geometry(&state, viewport).devtools_drawer.is_empty());
+
+        {
+            let daily = state.daily_mut();
+            daily.devtools_open = true;
+            daily.devtools_dom = vec!["1 html".to_owned(), "2 body".to_owned()];
+            daily.devtools_console = vec!["log: hi".to_owned()];
+            daily.devtools_network = vec!["GET / 200".to_owned()];
+        }
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.devtools_drawer.width > 0.0);
+        assert!(geometry.devtools_drawer.height > 0.0);
+        let list = build_chrome_display_list(&state, viewport);
+        for label in ["Elements", "Console", "Network"] {
+            assert!(has_text(&list, label), "{label}");
+        }
+        // Transparent glass: the drawer fill is never opaque.
+        let fill = rect_color(&list, geometry.devtools_drawer).expect("drawer fill");
+        assert!(fill.a < 255);
+    }
+
+    #[test]
+    fn devtools_panels_switch_and_show_selection_style() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        {
+            let daily = state.daily_mut();
+            daily.devtools_open = true;
+            daily.devtools_dom = vec!["1 html".to_owned(), "2 body".to_owned()];
+            daily.devtools_console = vec!["console line".to_owned()];
+            daily.devtools_network = vec!["GET / 200".to_owned()];
+            daily.devtools_node = Some(NodeId::new(2));
+            daily.devtools_style = Some("display: block".to_owned());
+        }
+        let viewport = Size::new(800.0, 600.0);
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "1 html"));
+        assert!(has_text(&list, "selected node #2"));
+        assert!(has_text(&list, "display: block"));
+        assert!(!has_text(&list, "console line"));
+
+        state.daily_mut().devtools_tab = DevToolsTab::Console;
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "console line"));
+        assert!(!has_text(&list, "1 html"));
+
+        state.daily_mut().devtools_tab = DevToolsTab::Network;
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "GET / 200"));
+    }
+
+    #[test]
+    fn devtools_tabs_close_and_dom_rows_hit() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        {
+            let daily = state.daily_mut();
+            daily.devtools_open = true;
+            daily.devtools_dom = vec!["7 div".to_owned()];
+        }
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        for (rect, expected) in [
+            (
+                geometry.devtools_elements_tab,
+                ChromeHit::DevToolsTab(DevToolsTab::Elements),
+            ),
+            (
+                geometry.devtools_console_tab,
+                ChromeHit::DevToolsTab(DevToolsTab::Console),
+            ),
+            (
+                geometry.devtools_network_tab,
+                ChromeHit::DevToolsTab(DevToolsTab::Network),
+            ),
+            (geometry.devtools_close, ChromeHit::DevToolsClose),
+        ] {
+            let (x, y) = rect_center(rect);
+            assert_eq!(hit_test_chrome(&state, viewport, x, y), Some(expected));
+        }
+
+        // First DOM row maps to the node id at the start of its line.
+        let x = geometry.devtools_drawer.x + 20.0;
+        let y = geometry.devtools_drawer.y + DEVTOOLS_HEADER_HEIGHT + 4.0;
+        assert_eq!(
+            hit_test_chrome(&state, viewport, x, y),
+            Some(ChromeHit::DevToolsNode(NodeId::new(7)))
+        );
+
+        // Below the content rows is plain drawer body.
+        let y = geometry.devtools_drawer.bottom() - 2.0;
+        assert_eq!(
+            hit_test_chrome(&state, viewport, x, y),
+            Some(ChromeHit::DevToolsDrawer)
+        );
+    }
+
+    #[test]
+    fn devtools_dom_lines_parse_node_ids() {
+        assert_eq!(devtools_node_id("12 div"), Some(NodeId::new(12)));
+        assert_eq!(devtools_node_id("#3 span"), Some(NodeId::new(3)));
+        assert_eq!(devtools_node_id("[4] p"), Some(NodeId::new(4)));
+        assert_eq!(devtools_node_id("7: body"), Some(NodeId::new(7)));
+        assert_eq!(devtools_node_id("div 12"), None);
+        assert_eq!(devtools_node_id("plain text"), None);
+        assert_eq!(devtools_node_id(""), None);
+    }
+
+    #[test]
+    fn devtools_network_never_renders_sensitive_header_values() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        {
+            let daily = state.daily_mut();
+            daily.devtools_open = true;
+            daily.devtools_tab = DevToolsTab::Network;
+            daily.devtools_network = vec![
+                "Authorization: Bearer super-secret".to_owned(),
+                "Cookie: session=abc123".to_owned(),
+                "Set-Cookie: id=xyz789; HttpOnly".to_owned(),
+                "GET /api 200".to_owned(),
+            ];
+        }
+        let list = build_chrome_display_list(&state, Size::new(800.0, 600.0));
+        let texts = all_text(&list);
+        for secret in ["super-secret", "abc123", "xyz789", "Bearer"] {
+            assert!(
+                !texts.iter().any(|text| text.contains(secret)),
+                "{secret} leaked: {texts:?}"
+            );
+        }
+        assert!(
+            texts
+                .iter()
+                .filter(|text| text.contains("[redacted]"))
+                .count()
+                >= 3
+        );
+        assert!(texts.iter().any(|text| text == "GET /api 200"));
+    }
+
+    #[test]
+    fn network_sanitizer_marks_only_sensitive_headers() {
+        for (line, expected) in [
+            (
+                "Authorization: Bearer x",
+                ("Authorization: [redacted]".to_owned(), true),
+            ),
+            ("Cookie: a=b", ("Cookie: [redacted]".to_owned(), true)),
+            (
+                "Set-Cookie: id=1; Secure",
+                ("Set-Cookie: [redacted]".to_owned(), true),
+            ),
+            (
+                "Proxy-Authorization: Basic zzz",
+                ("Proxy-Authorization: [redacted]".to_owned(), true),
+            ),
+            (
+                "Content-Type: text/html",
+                ("Content-Type: text/html".to_owned(), false),
+            ),
+            ("GET / 200", ("GET / 200".to_owned(), false)),
+        ] {
+            assert_eq!(sanitize_network_line(line), expected, "{line}");
+        }
+        // Header without a colon still redacts everything after the name.
+        let (text, redacted) = sanitize_network_line("Cookie abc123");
+        assert!(redacted);
+        assert!(!text.contains("abc123"));
+
+        // Assignment form is redacted even inside a URL.
+        let (text, redacted) = sanitize_network_line("GET https://x/?authorization=Bearer%20tok");
+        assert!(redacted);
+        assert!(!text.contains("Bearer"));
+        assert!(!text.contains("tok"));
+
+        // A host that merely contains the word stays readable.
+        let line = "GET https://cookie.example/ 200";
+        assert_eq!(sanitize_network_line(line), (line.to_owned(), false));
     }
 }

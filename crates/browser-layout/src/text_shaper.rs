@@ -7,9 +7,15 @@
 //! types never leak into the public layout API: this module is
 //! crate-private.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Wrap};
+
+/// Bounded number of shaped runs kept for reuse across layout passes.
+const SHAPE_CACHE_LIMIT: usize = 512;
+/// Longest text (bytes) worth memoizing; longer runs are shaped directly.
+const SHAPE_CACHE_MAX_TEXT: usize = 4096;
 
 /// One shaped visual line of text.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,10 +29,18 @@ pub(crate) struct ShapedLine {
 /// Line-height multiplier used for both shaping metrics and estimates.
 pub(crate) const LINE_HEIGHT_FACTOR: f32 = 1.25;
 
+/// Key: source text plus exact font size and wrap width bits.
+type ShapeKey = (String, u32, u32);
+
 /// Font-system-backed text shaper (interior mutability for `&self` use
 /// from the layout engine trait object).
+///
+/// Shaped runs are memoized in a bounded cache, so repeated layout
+/// passes with unchanged text skip shaping work. The cache is cleared
+/// wholesale once full: eviction never changes output, only speed.
 pub(crate) struct TextShaper {
     system: Mutex<FontSystem>,
+    shapes: Mutex<HashMap<ShapeKey, Vec<ShapedLine>>>,
 }
 
 impl TextShaper {
@@ -34,6 +48,7 @@ impl TextShaper {
     pub(crate) fn new() -> Self {
         Self {
             system: Mutex::new(FontSystem::new()),
+            shapes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -51,20 +66,49 @@ impl TextShaper {
         if text.is_empty() {
             return Vec::new();
         }
+        let key = if text.len() <= SHAPE_CACHE_MAX_TEXT {
+            Some((text.to_owned(), font_size_px.to_bits(), max_width.to_bits()))
+        } else {
+            None
+        };
+        if let Some(key) = &key {
+            if let Some(cached) = self.cached_shape(key) {
+                return cached;
+            }
+        }
         let width_cap = sanitize_width(max_width);
-        if !font_size_px.is_finite()
+        let lines = if !font_size_px.is_finite()
             || font_size_px <= 0.0
             || !max_width.is_finite()
             || max_width <= 0.0
             || !self.has_fonts()
         {
-            return fallback_wrap(text, font_size_px, width_cap);
+            fallback_wrap(text, font_size_px, width_cap)
+        } else {
+            let font_size_px = font_size_px.min(1024.0);
+            match self.shape_with_cosmic(text, font_size_px, width_cap) {
+                Some(lines) if !lines.is_empty() => lines,
+                _ => fallback_wrap(text, font_size_px, width_cap),
+            }
+        };
+        if let Some(key) = key {
+            self.remember_shape(key, &lines);
         }
-        let font_size_px = font_size_px.min(1024.0);
-        match self.shape_with_cosmic(text, font_size_px, width_cap) {
-            Some(lines) if !lines.is_empty() => lines,
-            _ => fallback_wrap(text, font_size_px, width_cap),
+        lines
+    }
+
+    fn cached_shape(&self, key: &ShapeKey) -> Option<Vec<ShapedLine>> {
+        self.shapes.lock().ok()?.get(key).cloned()
+    }
+
+    fn remember_shape(&self, key: ShapeKey, lines: &[ShapedLine]) {
+        let Ok(mut cache) = self.shapes.lock() else {
+            return;
+        };
+        if cache.len() >= SHAPE_CACHE_LIMIT && !cache.contains_key(&key) {
+            cache.clear();
         }
+        cache.insert(key, lines.to_vec());
     }
 
     /// Measures `text`: returns (width, height) in pixels. With
@@ -240,5 +284,30 @@ mod tests {
             assert!(line.width <= 40.0 + 80.0);
             assert!(!line.text.is_empty());
         }
+    }
+
+    #[test]
+    fn shape_cache_reuses_identical_requests_and_stays_bounded() {
+        let shaper = TextShaper::new();
+        let first = shaper.shape("cache me", 16.0, 200.0);
+        let second = shaper.shape("cache me", 16.0, 200.0);
+        assert_eq!(first, second);
+        assert_eq!(shaper.shapes.lock().expect("cache").len(), 1);
+        // Different width is a different key.
+        let _ = shaper.shape("cache me", 16.0, 100.0);
+        assert_eq!(shaper.shapes.lock().expect("cache").len(), 2);
+
+        for index in 0..SHAPE_CACHE_LIMIT + 8 {
+            let _ = shaper.shape(&format!("line {index}"), 16.0, 120.0);
+        }
+        let len = shaper.shapes.lock().expect("cache").len();
+        assert!(len <= SHAPE_CACHE_LIMIT);
+        // Empty text never enters the cache.
+        let _ = shaper.shape("", 16.0, 120.0);
+        assert_eq!(shaper.shapes.lock().expect("cache").len(), len);
+        // Oversized text is shaped without being memoized.
+        let long = "x".repeat(SHAPE_CACHE_MAX_TEXT + 1);
+        let _ = shaper.shape(&long, 16.0, 120.0);
+        assert_eq!(shaper.shapes.lock().expect("cache").len(), len);
     }
 }

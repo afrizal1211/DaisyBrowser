@@ -1,7 +1,7 @@
 # Overnight Progress — checkpoint persisten
 
-Terakhir diperbarui: 2026-12-18 14:15 WIB (sesi lanjutan)
-Branch aktif (Fase 10): `phase-10/desktop-ux-daily` (stacked di atas `phase-9/isolation-privacy-security`; PR #2, #3, #4 masih Draft, belum merge ke `main`)
+Terakhir diperbarui: 2026-12-18 15:00 WIB (sesi lanjutan)
+Branch aktif (Fase 11): `phase-11/perf-devtools-hardening` (stacked di atas `phase-10/desktop-ux-daily`; PR #2–#5 masih Draft, belum merge ke `main`)
 
 ## Status Queue
 
@@ -14,6 +14,25 @@ Branch aktif (Fase 10): `phase-10/desktop-ux-daily` (stacked di atas `phase-9/is
 | Q5 Fase 8 layout/CSS/GPU | **DONE (gate lokal lulus, menunggu PR + CI)** | Branch `phase-8/web-compat-forms-gpu`. CSS: pseudo `:hover/:focus/:active/:first-child/:last-child/:nth-child`, custom properties `var()` (anti-cycle + depth/output caps), `calc()` dasar berbatas, per-side border, per-corner radius, `box-shadow`, `text-decoration`, `cursor`, `white-space`, grid-template dasar. Layout: taffy grid dari `grid-template-*`, positioning, stacking/`z-index`, overflow clip, tabel dasar via UA defaults, nilai kontrol form dirender (password dimask `•`, tidak pernah teks jelas di display list). Paint: CPU `RoundedRectRadii`/`BorderSides`/`BoxShadow` SDF + registry glyph/image berbudget; GPU atlas glyph 1024² + image 2048² (total ≤32 MiB, upload gagal lewat budget) dan instance ≤64 MiB. Form interaktif di window app: fokus Tab/Shift+Tab, edit teks, checkbox/radio, events `input`/`change`/`submit` ke JS, clipboard (copy/cut keluar dari field password diblokir). SVG **ditunda** (belum ada renderer; risiko XML/entity-expansion tidak diambil di fase ini). Gate lokal: fmt 0, clippy workspace + `--features window` + `--features backend-gpu` 0, `cargo test --workspace` 224 lulus, window 9 lulus, GPU paint 19 lulus; smoke headless membuktikan grid 2 kolom, mask password, `nth-child`, shadow/border commands. |
 | Q6 Fallback independen | **SEBAGIAN** | Target fuzz `js_eval` ditambahkan dan divalidasi CI Fuzz 50148552357 (success, 5 target). `SECURITY.md`, `CHANGELOG.md`, PR template sudah ditambahkan. Sisa: `deny.toml`/`security.yml`. |
 | Q7 Fase 9 isolasi/privacy | **DONE (gate GO, CI pending)** | Kontrak `Origin`/`TabMode`/`CspPolicy`/`PermissionKind`/`SecurityState`. `browser-net`: CORS (preflight/credentials/wildcard rules), CSP parser+checker (connect-src di client, script-src gate di app; directive lain parse+API checker, enforcement load-point menyusul), HSTS in-memory 1000 entri, blocker trie domain embedded (per-tab/global, sebelum DNS), private cookie jar+cache RAM per tab dan cookie dibersihkan saat mode tab berganti. `browser-storage`: `OriginStorage` per-origin (label sanitasi + SHA-256, atomic write, quota 5 MiB/origin + 64 MiB global), sessionStorage RAM per tab+origin, private no-disk, site-data clear. `browser-ui`: badge private, toggle blocker, status TLS, permission prompt glass, fallback Tab crashed. Audit keamanan read-only ronde 1-3: **4 Major ditutup** (`file://` dari konten web, private mode tidak bisa dimasuki, cookie `Domain` public suffix, badge private basi). Verifikasi final: **GO (0 Blocker, 0 Major)**; sisa Minor tidak memblokir. Draft PR #4: https://github.com/afrizal1211/browser/pull/4 (branch `phase-9/isolation-privacy-security`, HEAD kode `42d1cb7`). Gate lokal: fmt/clippy semua mode 0, workspace test hijau, window 10, GPU paint 19; CI PR #4 pending. |
+
+## Release v1.0.0 (tertunda)
+
+- Prasyarat belum terpenuhi: `main` masih `43ed261` (Fase 6), tag yang ada hanya `v0.1.0` dan `v0.4.0`; tidak ada `v0.5.0`, `v0.6.0`, atau `v0.9.0-rc`.
+- `release/v1.0.0` **tidak** dibuat dari `main`, karena itu akan membuang Fase 7–11. Versi workspace **tidak** dinaikkan ke `1.0.0` sebelum RC nyata ada.
+- Yang sudah disiapkan: soak test 200 tab + churn JS, snapshot deterministik lintas fixture (`headless_fixtures`), baseline benchmark, dan daftar audit final yang menunggu Fase 11 stabil.
+
+## Fase 11 checkpoint (branch `phase-11/perf-devtools-hardening`)
+
+- Baseline benchmark `criterion` ditambahkan (`apps/browser/benches/pipeline.rs`) dan dicatat di `docs/PERFORMANCE.md`: HTML 5k ~13,28 ms; CSS 2k rules ~5,11 ms; cascade 500 node ~226 ms; layout 1000 node ~1,25 ms; estimasi display-list ~0,36 ns.
+- Kontrak DevTools ditambahkan ke `DailyState` (`devtools_*`) + `UiAction` DevTools.
+- Dua Major audit Fase 10 mulai ditutup: private-tab session bookkeeping (set `private_tabs` per tab UI + mode worker) dan IPv6 transition SSRF classification (6to4/NAT64/Teredo/IPv4-compatible).
+- Paint selesai: `FrameScratch` reuse, bounded power-of-two growth, upload suppression via digest, scroll uniform tanpa upload instance, draw-state/scissor batching, CPU clip-mask reuse, shader SDF branchless. `browser-paint` CPU 17 test lulus; GPU clippy bersih.
+- Fuzz/security CI selesai: target `http_headers_cookies`, `image_decode`, `url_resolve` (+ `js_eval`), seed corpus, `security.yml` terjadwal, dan `deny.toml`.
+- Layout/UI selesai: viewport culling + overscan 256 px, shaping memo berbatas, dan Mini DevTools glass (Elements/Console/Network, header sensitif diredaksi). 19 test ditambahkan.
+- Gate lokal Fase 11: fmt 0; clippy workspace + window + `browser-paint backend-gpu` 0; test workspace hijau; window app 13 test; paint CPU 17 test.
+- Benchmark sesudah optimasi tercatat di `docs/PERFORMANCE.md` (cascade -8,9%, layout -3,2%, CSS parse -3,6%; noise quick-run).
+- Audit Fase 10 yang masih terbuka: private-tab session bookkeeping sudah diperbaiki; klasifikasi SSRF IPv6 transition diperbaiki; DNS pinning TOCTOU tetap residual terdokumentasi.
+- Menunggu audit keamanan Fase 11 dan CI PR.
 
 ## Fase 10 checkpoint (branch `phase-10/desktop-ux-daily`)
 

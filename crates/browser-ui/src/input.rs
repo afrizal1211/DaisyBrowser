@@ -504,13 +504,26 @@ pub enum DailyShortcut {
     Action(UiAction),
 }
 
+/// Maps bare (unmodified) keys to DevTools actions.
+///
+/// F12 toggles the Mini DevTools drawer; modifier combinations are
+/// handled by [`daily_shortcut`] or the shortcut table instead.
+#[must_use]
+pub fn devtools_shortcut(key: &str) -> Option<UiAction> {
+    (key == "F12").then_some(UiAction::ToggleDevTools)
+}
+
 /// Maps daily-driver shortcuts (zoom, find, panels, reader, screenshot).
 ///
-/// `ctrl` folds Cmd on macOS, matching [`UiShortcut::from_key`].
+/// `ctrl` folds Cmd on macOS, matching [`UiShortcut::from_key`]. The
+/// bare DevTools key (F12) is delegated to [`devtools_shortcut`].
 #[must_use]
 pub fn daily_shortcut(ctrl: bool, alt: bool, shift: bool, key: &str) -> Option<DailyShortcut> {
     if !ctrl {
-        return None;
+        if alt || shift {
+            return None;
+        }
+        return devtools_shortcut(key).map(DailyShortcut::Action);
     }
     let lowered = key.to_ascii_lowercase();
     match (alt, shift, lowered.as_str()) {
@@ -824,5 +837,19 @@ mod tests {
             Some(UiAction::ActivateTab { tab: third })
         );
         assert_eq!(ctrl_digit_tab_action(&state, '0'), None);
+    }
+
+    #[test]
+    fn f12_toggles_devtools_and_other_keys_do_not() {
+        assert_eq!(devtools_shortcut("F12"), Some(UiAction::ToggleDevTools));
+        assert_eq!(
+            daily_shortcut(false, false, false, "F12"),
+            Some(DailyShortcut::Action(UiAction::ToggleDevTools))
+        );
+        assert_eq!(daily_shortcut(false, false, true, "F12"), None);
+        assert_eq!(daily_shortcut(false, true, false, "F12"), None);
+        for key in ["F5", "F11", "Escape", "f12", ""] {
+            assert_eq!(devtools_shortcut(key), None, "{key}");
+        }
     }
 }

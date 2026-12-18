@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Media query fixture</title>
+  <link rel="stylesheet" href="media_query.css">
+  <style>
+    @media (min-width: 600px) {
+      .narrow { display: none; }
+    }
+    @media (max-width: 599px) {
+      .wide { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <p class="wide">wide viewport</p>
+  <p class="narrow">narrow viewport</p>
+</body>
+</html>

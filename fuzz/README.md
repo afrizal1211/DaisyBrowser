@@ -49,6 +49,10 @@ tests in the library crates).
 | `html` | `browser_dom::Html5Parser::parse_str`, bounded tree walk via `child_ids`, `text_content` | 64 KiB input; DOM 2000 nodes / depth 64; walk visits ≤ 2000 nodes |
 | `css` | `browser_css::StandardCssParser::parse` + `parse_declarations`, rule/specificity iteration, `CascadeResolver::resolve` on one synthetic element (`div.a`, 800x600 media) | 64 KiB input; CSS 2000 rules / nesting depth 16 |
 | `display_list` | Deterministic bytes→`DisplayList` construction, `browser_paint::cpu::CpuRenderer::render` and `render_to_owned_pixmap` on a 64x64 pixmap, one pre-registered 1x1 red image | 64 KiB input, ≥ 8 bytes; ≤ 100 commands of 24 bytes; floats sanitized (non-finite → 0, position clamp ±1000, size clamp 0..800) |
+| `js_eval` | QuickJS classic-script eval in a sandbox with a one-node DOM and no network; host callbacks (storage, console, fetch, timers) exercised with bounded responses | 1 MiB heap, 128 KiB stack, 10 ms execution timeout, 8 timers, 2 pending fetches, 1 KiB console, 16 DOM mutations per tick |
+| `url_resolve` | `Url::parse`, `Url::join` and `Url::options().base_url` against fixed https/http/file bases, `browser_net::validate_http_url` | 64 KiB input cap |
+| `http_headers_cookies` | `CookieJar::set_from_header`/`header_for`/`clear_expired`, `RawHttpResponse::header`, `FetchRequest::header`, `is_sensitive_header`; first line is the request URL when it parses, otherwise a fixed https origin | 64 KiB input; ≤ 64 header lines |
+| `image_decode` | `browser_net::ImageCrateDecoder::decode` (png/jpeg/webp/gif) through the header-dimension guard | 64 KiB input; 1M decoded pixels (4 MiB RGBA) |
 
 The `display_list` input layout (little-endian) is documented in
 the target's module doc comment: `u16` count header, then
@@ -99,6 +103,17 @@ Keep the reproducing input as a regression seed (see below).
   and a `TextRun "hi"`; extreme floats NaN/∞/out-of-range;
   empty list), each under 256 bytes. Generate variants with the
   24-byte chunk layout from the target doc comment.
+- `corpus/url_resolve/` — `seed-001`..`seed-006`: relative
+  references taken from `fixtures/` links (`cascade_override.css`,
+  `placeholder.png`), an absolute URL, a fragment, a
+  network-path reference and `javascript:`.
+- `corpus/http_headers_cookies/` — `seed-001`..`seed-004`:
+  `Set-Cookie` variants (host-only, `Domain`, `Max-Age`,
+  `Expires`, malformed) plus `Authorization`, `Content-Type` and
+  `X-Api-Key` lines against https and loopback origins.
+- `corpus/image_decode/` — `seed-001.png`, `seed-002.gif`,
+  `seed-003.jpg`, `seed-004-truncated.png`: tiny valid PNG/GIF/JPEG
+  images plus a truncated PNG header for the error path.
 
 To add seeds: copy new fixture-derived inputs into the matching
 `corpus/<target>/` directory, and after a local run minimize
@@ -108,7 +123,7 @@ mutations back into seeds with:
 
 ## CI
 
-`.github/workflows/fuzz.yml` runs all four targets weekly
+`.github/workflows/fuzz.yml` runs all targets weekly
 (Mondays 03:00 UTC) and on manual dispatch, 120 s per target
 matrix leg with `-max_len=65536 -timeout=10 -rss_limit_mb=1024`.
 Crash artifacts are uploaded only on failure.

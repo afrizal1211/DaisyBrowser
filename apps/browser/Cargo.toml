@@ -36,3 +36,8 @@ winit = { version = "0.30.13", optional = true }
 [dev-dependencies]
 browser-css = { path = "../../crates/browser-css" }
 browser-dom = { path = "../../crates/browser-dom" }
+criterion = "0.8.2"
+
+[[bench]]
+name = "pipeline"
+harness = false

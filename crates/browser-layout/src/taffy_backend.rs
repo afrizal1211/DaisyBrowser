@@ -2051,4 +2051,196 @@ mod tests {
             }
         }
     }
+
+    /// Root with twelve stacked 200x100 bands (document height 1200).
+    fn tall_page() -> (MockDom, StyleMap) {
+        let mut specs: Vec<(u64, Option<u64>, NodeKind, &str)> =
+            vec![(1, None, NodeKind::Element, "")];
+        for id in 2..=13u64 {
+            specs.push((id, Some(1), NodeKind::Element, ""));
+        }
+        let dom = mock_dom(&specs);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(
+            nid(1),
+            ComputedStyle {
+                display: CssDisplay::Block,
+                width: LengthValue::Px(200.0),
+                ..ComputedStyle::default()
+            },
+        );
+        for id in 2..=13u64 {
+            styles.insert(
+                nid(id),
+                ComputedStyle {
+                    background_color: browser_core::Color::from_rgba(10, 20, 30, 255),
+                    ..style_block(Some(200.0), Some(100.0))
+                },
+            );
+        }
+        (dom, styles)
+    }
+
+    /// Document-space y of each painted 200x100 band background.
+    fn painted_band_ys(frame: &LayoutFrame) -> Vec<f32> {
+        frame
+            .display_list
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                browser_paint::DisplayCommand::RoundedRect { rect, color, .. }
+                    if *color == browser_core::Color::from_rgba(10, 20, 30, 255) =>
+                {
+                    Some(rect.y + frame.scroll_y)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_ys(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len(), "actual {actual:?}");
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!(approx(*actual, *expected), "{actual} vs {expected}");
+        }
+    }
+
+    fn clip_counts(frame: &LayoutFrame) -> (usize, usize) {
+        let mut push = 0;
+        let mut pop = 0;
+        for command in frame.display_list.commands() {
+            match command {
+                browser_paint::DisplayCommand::PushClip { .. } => push += 1,
+                browser_paint::DisplayCommand::PopClip => pop += 1,
+                _ => {}
+            }
+        }
+        (push, pop)
+    }
+
+    #[test]
+    fn viewport_culling_follows_top_middle_and_bottom_scroll() {
+        let (dom, styles) = tall_page();
+        let engine = TaffyLayoutEngine::new();
+        let mut input = LayoutInput::new(nid(1), Size::new(200.0, 100.0), styles);
+
+        // Top: document window [-256, 356] keeps bands 0..=300.
+        let frame = engine.layout(&dom, &input).expect("top layout");
+        assert_ys(&painted_band_ys(&frame), &[0.0, 100.0, 200.0, 300.0]);
+
+        // Middle: scroll 350 shifts the window to [94, 706].
+        input.scroll_y = 350.0;
+        let frame = engine.layout(&dom, &input).expect("middle layout");
+        assert_ys(
+            &painted_band_ys(&frame),
+            &[0.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0],
+        );
+
+        // Bottom: scroll 1100 shifts the window to [844, 1456].
+        input.scroll_y = 1100.0;
+        let frame = engine.layout(&dom, &input).expect("bottom layout");
+        assert_ys(&painted_band_ys(&frame), &[800.0, 900.0, 1000.0, 1100.0]);
+    }
+
+    #[test]
+    fn overscan_margin_is_bounded() {
+        let (dom, styles) = tall_page();
+        let engine = TaffyLayoutEngine::new();
+        let mut input = LayoutInput::new(nid(1), Size::new(200.0, 100.0), styles);
+
+        // Band 3 (300..400) overlaps the 256px margin below the
+        // 100px viewport; band 4 (400..500) is beyond it.
+        let frame = engine.layout(&dom, &input).expect("top layout");
+        let ys = painted_band_ys(&frame);
+        assert!(ys.iter().any(|y| approx(*y, 300.0)));
+        assert!(!ys.iter().any(|y| approx(*y, 400.0)));
+
+        // Scrolling brings band 4 into the window, band 6 stays out.
+        input.scroll_y = 200.0;
+        let frame = engine.layout(&dom, &input).expect("scrolled layout");
+        let ys = painted_band_ys(&frame);
+        assert!(ys.iter().any(|y| approx(*y, 400.0)));
+        assert!(ys.iter().any(|y| approx(*y, 500.0)));
+        assert!(!ys.iter().any(|y| approx(*y, 600.0)));
+    }
+
+    #[test]
+    fn zero_viewport_emits_no_display_commands() {
+        let (dom, mut styles) = tall_page();
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(0.0, 0.0), styles.clone());
+        let frame = engine.layout(&dom, &input).expect("zero viewport layout");
+        assert!(frame.display_list.commands().is_empty());
+
+        // A clipping root must not leave an empty clip pair behind.
+        if let Some(root) = styles.get_mut(&nid(1)) {
+            root.overflow_hidden = true;
+        }
+        let input = LayoutInput::new(nid(1), Size::new(0.0, 0.0), styles);
+        let frame = engine.layout(&dom, &input).expect("clipped zero viewport");
+        assert!(frame.display_list.commands().is_empty());
+    }
+
+    #[test]
+    fn fully_visible_frame_matches_across_larger_viewports() {
+        // Everything fits at 200x100, so a bigger viewport must not
+        // change a single command: culling is a pure filter.
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+            (3, Some(2), NodeKind::Text, "hello"),
+        ]);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(nid(1), style_block(Some(200.0), Some(100.0)));
+        styles.insert(
+            nid(2),
+            ComputedStyle {
+                background_color: browser_core::Color::from_rgba(10, 20, 30, 255),
+                ..style_block(Some(100.0), Some(50.0))
+            },
+        );
+        let engine = TaffyLayoutEngine::new();
+        let small = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles.clone());
+        let large = LayoutInput::new(nid(1), Size::new(1600.0, 1200.0), styles);
+        let small = engine.layout(&dom, &small).expect("small viewport");
+        let large = engine.layout(&dom, &large).expect("large viewport");
+        assert_eq!(small.display_list.commands(), large.display_list.commands());
+        assert!(!small.display_list.commands().is_empty());
+    }
+
+    #[test]
+    fn clipped_subtree_keeps_clip_commands_balanced_at_all_scrolls() {
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+        ]);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(
+            nid(1),
+            ComputedStyle {
+                display: CssDisplay::Block,
+                width: LengthValue::Px(200.0),
+                height: LengthValue::Px(100.0),
+                overflow_hidden: true,
+                ..ComputedStyle::default()
+            },
+        );
+        styles.insert(nid(2), style_block(Some(200.0), Some(800.0)));
+        let engine = TaffyLayoutEngine::new();
+        let mut input = LayoutInput::new(nid(1), Size::new(200.0, 100.0), styles);
+
+        for scroll in [0.0_f32, 50.0, 900.0] {
+            input.scroll_y = scroll;
+            let frame = engine.layout(&dom, &input).expect("clip layout");
+            let (push, pop) = clip_counts(&frame);
+            assert_eq!(push, 1, "scroll {scroll}");
+            assert_eq!(pop, 1, "scroll {scroll}");
+        }
+
+        // With the clipped content fully offscreen the pair is still
+        // balanced: never a dangling PopClip.
+        input.scroll_y = 900.0;
+        let frame = engine.layout(&dom, &input).expect("offscreen clip");
+        assert_eq!(clip_counts(&frame), (1, 1));
+    }
 }

@@ -139,9 +139,41 @@ pub(crate) fn ip_is_blocked(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => ipv4_is_blocked(v4),
         IpAddr::V6(v6) => {
             let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
-            if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0xffff {
-                let embedded = Ipv4Addr::new((s6 >> 8) as u8, s6 as u8, (s7 >> 8) as u8, s7 as u8);
-                return ipv4_is_blocked(embedded);
+            let embedded = |hi: u16, lo: u16| {
+                Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+            };
+            // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96).
+            if s0 == 0
+                && s1 == 0
+                && s2 == 0
+                && s3 == 0
+                && s4 == 0
+                && (s5 == 0 || s5 == 0xffff)
+                && ipv4_is_blocked(embedded(s6, s7))
+            {
+                return true;
+            }
+            // 6to4: 2002:<ipv4>::/16.
+            if s0 == 0x2002 && ipv4_is_blocked(embedded(s1, s2)) {
+                return true;
+            }
+            // NAT64: 64:ff9b::/96.
+            if s0 == 0x0064
+                && s1 == 0xff9b
+                && s2 == 0
+                && s3 == 0
+                && s4 == 0
+                && s5 == 0
+                && ipv4_is_blocked(embedded(s6, s7))
+            {
+                return true;
+            }
+            // Teredo: 2001:0::/32, client IPv4 is the last 32 bits XOR 0xffffffff.
+            if s0 == 0x2001 && s1 == 0 {
+                let client = (!((u32::from(s6) << 16) | u32::from(s7))).to_be_bytes();
+                if ipv4_is_blocked(Ipv4Addr::new(client[0], client[1], client[2], client[3])) {
+                    return true;
+                }
             }
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -1704,6 +1736,20 @@ mod tests {
             .await;
         assert!(matches!(result, Err(NetError::CrossOriginBlocked { .. })));
         assert_eq!(transport.recorded().len(), 1);
+    }
+
+    #[test]
+    fn ipv6_transition_addresses_to_private_v4_are_blocked() {
+        for text in [
+            "2002:7f00:1::",
+            "64:ff9b::7f00:1",
+            "::127.0.0.1",
+            "2001:0:0:0:0:0:80ff:fffe",
+        ] {
+            if let Ok(ip) = text.parse::<IpAddr>() {
+                assert!(ip_is_blocked(ip), "{text} should be blocked");
+            }
+        }
     }
 
     #[tokio::test]

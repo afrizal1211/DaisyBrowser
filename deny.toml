@@ -1,0 +1,53 @@
+# cargo-deny configuration, checked by .github/workflows/security.yml.
+# Keep this minimal: every entry below should be defensible from the
+# workspace's own dependency graph.
+
+[graph]
+# This project ships and tests Linux x86_64 and Windows x86_64
+# (docs/ROADMAP.md, docs/CONFIGURATION.md). Filtering the graph to
+# those targets avoids judging Apple/Android/Redox-only transitive
+# dependencies that are never built here.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+# Vulnerabilities are denied by default. Yanked crates and
+# unmaintained advisories stay warnings: they are reported without
+# masking a real vulnerability behind an unrelated failure.
+yanked = "warn"
+ignore = []
+
+[licenses]
+# Only permissive licenses used by the current dependency graph.
+# Expression alternatives (for example "MIT OR Apache-2.0") are
+# satisfied by any allowed branch.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+# Duplicate transitive versions are normal and only warned about.
+multiple-versions = "warn"
+# No wildcard version requirements. Workspace-internal path
+# dependencies have no version requirement, so allow those paths
+# while still denying wildcards from registries.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only: no unknown registries and no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
