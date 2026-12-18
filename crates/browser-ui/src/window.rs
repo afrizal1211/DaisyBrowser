@@ -111,6 +111,14 @@ pub trait WindowDelegate: Send {
         false
     }
 
+    /// Reads the host system clipboard, when the app provides one.
+    fn clipboard_get(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Writes the host system clipboard, when the app provides one.
+    fn clipboard_set(&mut self, _text: &str) {}
+
     /// True when another frame is needed for an animation or pending work.
     fn wants_redraw(&self) -> bool {
         false
@@ -321,6 +329,7 @@ where
         last_cursor: None,
         drag_tab: None,
         window_title: "Daisy".to_owned(),
+        last_presented: None,
     };
     let event_loop = match EventLoop::<()>::new() {
         Ok(event_loop) => event_loop,
@@ -370,6 +379,8 @@ struct WindowHandler<P> {
     last_cursor: Option<(f64, f64)>,
     /// Last OS window title pushed (avoids resetting it every frame).
     window_title: String,
+    /// Last presented display list; identical frames skip repaint.
+    last_presented: Option<browser_paint::DisplayList>,
     /// Tab where the current left-button drag started.
     drag_tab: Option<TabId>,
 }
@@ -655,6 +666,28 @@ impl<P> WindowHandler<P> {
                     let text = self.editor.text().to_owned();
                     self.state.set_address_bar_text(text);
                 }
+                AddressBarKeyOutcome::Copy => {
+                    if let Some(text) = self.editor.selected_text() {
+                        self.delegate.clipboard_set(&text);
+                    }
+                }
+                AddressBarKeyOutcome::Cut => {
+                    if let Some(text) = self.editor.selected_text() {
+                        self.delegate.clipboard_set(&text);
+                        if self.editor.cut_selection() {
+                            let text = self.editor.text().to_owned();
+                            self.state.set_address_bar_text(text);
+                        }
+                    }
+                }
+                AddressBarKeyOutcome::PasteRequest => {
+                    if let Some(text) = self.delegate.clipboard_get() {
+                        if self.editor.insert_pasted(&text) {
+                            let text = self.editor.text().to_owned();
+                            self.state.set_address_bar_text(text);
+                        }
+                    }
+                }
                 AddressBarKeyOutcome::Submit(text) => {
                     self.state.set_focus(ChromeFocus::Page);
                     self.navigate_omnibox(&text);
@@ -842,10 +875,16 @@ where
                 }
                 let viewport = self.viewport_size();
                 let frame = self.delegate.build_frame(&self.state, viewport);
-                if let Some(presenter) = &self.presenter {
-                    if let Err(err) = presenter.present(&frame) {
-                        self.error = Some(err);
-                        event_loop.exit();
+                let unchanged = self.last_presented.as_ref() == Some(&frame.display_list);
+                if !unchanged {
+                    self.last_presented = Some(frame.display_list.clone());
+                }
+                if !unchanged {
+                    if let Some(presenter) = &self.presenter {
+                        if let Err(err) = presenter.present(&frame) {
+                            self.error = Some(err);
+                            event_loop.exit();
+                        }
                     }
                 }
             }
@@ -957,6 +996,7 @@ mod tests {
             last_cursor: None,
             drag_tab: None,
             window_title: "Daisy".to_owned(),
+            last_presented: None,
         };
         (handler, transport)
     }
