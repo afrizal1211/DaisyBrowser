@@ -650,6 +650,7 @@ fn uv_rect(region: AtlasRegion, atlas_size: u32) -> [f32; 4] {
 fn create_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
     label: &str,
     vertex_entry: &str,
     fragment_entry: &str,
@@ -660,7 +661,7 @@ fn create_pipeline(
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
-        layout: None,
+        layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some(vertex_entry),
@@ -1078,9 +1079,58 @@ impl GpuRenderer {
             },
         ];
 
+        // Explicit shared layouts: pipelines created with
+        // `layout: None` each get a private auto layout, and a bind
+        // group built for one is rejected by the others at draw time.
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("browser-paint globals layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("browser-paint atlas layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("browser-paint quad layout"),
+            immediate_size: 0,
+            bind_group_layouts: &[Some(&globals_layout)],
+        });
+        let texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("browser-paint texture layout"),
+            immediate_size: 0,
+            bind_group_layouts: &[Some(&globals_layout), Some(&atlas_layout)],
+        });
+
         let rect_pipeline = create_pipeline(
             &device,
             &shader,
+            &quad_layout,
             "browser-paint rounded-rect pipeline",
             "vs_main",
             "fs_main",
@@ -1092,6 +1142,7 @@ impl GpuRenderer {
         let shadow_pipeline = create_pipeline(
             &device,
             &shader,
+            &quad_layout,
             "browser-paint box-shadow pipeline",
             "vs_shadow",
             "fs_shadow",
@@ -1103,6 +1154,7 @@ impl GpuRenderer {
         let border_pipeline = create_pipeline(
             &device,
             &shader,
+            &quad_layout,
             "browser-paint border pipeline",
             "vs_border",
             "fs_border",
@@ -1114,6 +1166,7 @@ impl GpuRenderer {
         let texture_pipeline = create_pipeline(
             &device,
             &shader,
+            &texture_layout,
             "browser-paint atlas pipeline",
             "vs_texture",
             "fs_texture",
@@ -1137,7 +1190,6 @@ impl GpuRenderer {
         };
         queue.write_buffer(&globals_buffer, 0, bytemuck::cast_slice(&[globals]));
 
-        let globals_layout = rect_pipeline.get_bind_group_layout(0);
         let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("browser-paint globals bind group"),
             layout: &globals_layout,
@@ -1169,7 +1221,6 @@ impl GpuRenderer {
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
-        let atlas_layout = texture_pipeline.get_bind_group_layout(1);
         let glyph_atlas = Atlas::new(
             &device,
             &atlas_layout,

@@ -411,6 +411,12 @@ impl JsHost for AppJsHost {
         }
     }
 
+    fn create_text_node(&mut self, text: &str) -> Result<NodeId, JsError> {
+        self.lock_doc()?
+            .create_text_node(text)
+            .map_err(|err| JsError::Host(err.to_string()))
+    }
+
     fn storage_get(
         &mut self,
         kind: StorageKind,
@@ -3340,7 +3346,7 @@ impl GpuPresenter {
             .enable_time()
             .build()
             .map_err(|err| UiError::Present(format!("tokio runtime: {err}")))?;
-        let renderer = runtime
+        let mut renderer = runtime
             .block_on(browser_paint::gpu::GpuRenderer::new_with_config(
                 &instance,
                 surface,
@@ -3352,6 +3358,10 @@ impl GpuPresenter {
                 },
             ))
             .map_err(|err| UiError::Present(err.to_string()))?;
+        // GPU text staging needs a font (backend-cpu feature); without
+        // it TextRun commands are ignored and all text disappears.
+        #[cfg(feature = "backend-cpu")]
+        let _ = renderer.load_system_font();
         Ok(Self {
             _window: window,
             _instance: instance,

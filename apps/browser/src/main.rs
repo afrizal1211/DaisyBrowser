@@ -466,6 +466,143 @@ fn decode_data_uri_bytes(src: &str, cap: usize) -> Option<Vec<u8>> {
 
 /// Decodes image bytes through the shared image-crate decoder,
 /// enforcing the response-size and pixel caps first.
+/// Rasterizes SVG bytes to RGBA pixels (bounded size/pixels).
+fn render_svg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
+    use std::sync::OnceLock;
+    static FONTDB: OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    let fontdb = FONTDB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        std::sync::Arc::new(db)
+    });
+    let options = resvg::usvg::Options {
+        fontdb: std::sync::Arc::clone(fontdb),
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(bytes, &options).ok()?;
+    let size = tree.size();
+    let (sw, sh) = (size.width(), size.height());
+    if !(sw > 0.0 && sh > 0.0) {
+        return None;
+    }
+    let mut scale = (1024.0 / sw).min(1024.0 / sh).min(2.0);
+    let pixel_cap_scale = (4_194_304.0 / (sw * sh)).sqrt();
+    if scale > pixel_cap_scale {
+        scale = pixel_cap_scale;
+    }
+    if !(scale > 0.0 && scale.is_finite()) {
+        return None;
+    }
+    let width = (sw * scale).ceil().max(1.0) as u32;
+    let height = (sh * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    Some(DecodedImage {
+        width,
+        height,
+        rgba: pixmap.data().to_vec(),
+    })
+}
+
+/// Restores camelCase for the SVG attributes whose names the HTML
+/// parser lowercased (usvg matches attribute names case-sensitively).
+fn svg_attr_name(name: &str) -> &str {
+    match name {
+        "viewbox" => "viewBox",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "gradientunits" => "gradientUnits",
+        "gradienttransform" => "gradientTransform",
+        "patternunits" => "patternUnits",
+        "patterntransform" => "patternTransform",
+        "clippathunits" => "clipPathUnits",
+        "maskunits" => "maskUnits",
+        "maskcontentunits" => "maskContentUnits",
+        other => other,
+    }
+}
+
+fn escape_svg_text_into(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn escape_svg_attr_into(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Serializes an inline `<svg>` subtree back to SVG markup for
+/// rasterization. Bounded in nodes and total length.
+fn serialize_svg_subtree(doc: &Document, root: NodeId) -> Option<String> {
+    fn write_node(
+        doc: &Document,
+        id: NodeId,
+        out: &mut String,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if depth > 256 || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let Some(node) = doc.node(id) else {
+            return false;
+        };
+        match &node.payload {
+            NodePayload::Element(data) => {
+                out.push('<');
+                out.push_str(&data.tag);
+                for (name, value) in &data.attributes {
+                    out.push(' ');
+                    out.push_str(svg_attr_name(name));
+                    out.push_str("=\"");
+                    escape_svg_attr_into(out, value);
+                    out.push('"');
+                }
+                out.push('>');
+                for child in doc.child_ids(id) {
+                    if !write_node(doc, child, out, depth + 1, budget) {
+                        return false;
+                    }
+                }
+                out.push_str("</");
+                out.push_str(&data.tag);
+                out.push('>');
+                out.len() <= 1_048_576
+            }
+            NodePayload::Text(text) => {
+                escape_svg_text_into(out, text);
+                out.len() <= 1_048_576
+            }
+            _ => true,
+        }
+    }
+    let mut out = String::new();
+    let mut budget: usize = 4096;
+    if write_node(doc, root, &mut out, 0, &mut budget) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 fn decode_image_bytes(bytes: &[u8], limits: &ResourceLimits, label: &str) -> Option<DecodedImage> {
     if bytes.len() > limits.max_response_bytes {
         eprintln!(
@@ -473,6 +610,21 @@ fn decode_image_bytes(bytes: &[u8], limits: &ResourceLimits, label: &str) -> Opt
             limits.max_response_bytes
         );
         return None;
+    }
+    // SVG (file or data URI): rasterize with resvg.
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let head_end = bytes.len().min(start.saturating_add(1024));
+    if String::from_utf8_lossy(&bytes[start..head_end]).contains("<svg") {
+        return match render_svg_bytes(bytes) {
+            Some(image) => Some(image),
+            None => {
+                eprintln!("browser: failed to render svg image {label}");
+                None
+            }
+        };
     }
     match ImageCrateDecoder::new().decode(bytes, limits) {
         Ok(image) => Some(image),
@@ -538,6 +690,31 @@ fn collect_img_resources_with(
                                     if let Some(image) = decode_image_bytes(&bytes, limits, src) {
                                         decoded.insert(resource, image);
                                     }
+                                }
+                            }
+                        }
+                    }
+                } else if data.tag.eq_ignore_ascii_case("svg") {
+                    let resource = generator.next_id();
+                    resources.insert(id, resource);
+                    if fetcher.is_some() {
+                        if fetched >= MAX_FETCHED_IMAGES {
+                            if !cap_logged {
+                                cap_logged = true;
+                                eprintln!(
+                                    "browser: image fetch cap ({MAX_FETCHED_IMAGES}) reached; skipping remaining images"
+                                );
+                            }
+                        } else {
+                            fetched += 1;
+                            match serialize_svg_subtree(doc, id)
+                                .and_then(|svg| render_svg_bytes(svg.as_bytes()))
+                            {
+                                Some(image) => {
+                                    decoded.insert(resource, image);
+                                }
+                                None => {
+                                    eprintln!("browser: failed to render inline svg");
                                 }
                             }
                         }
@@ -895,6 +1072,37 @@ mod tests {
         assert!(parse_args(&argv(&["--backend", "quantum"])).is_err());
         // A non-URL value is treated as a local file path (Fase 3).
         assert!(parse_args(&argv(&["--url", "not a url"])).is_ok());
+    }
+
+    #[test]
+    fn svg_bytes_rasterize_to_pixels() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+        let Some(image) = render_svg_bytes(svg) else {
+            panic!("svg should rasterize");
+        };
+        assert_eq!((image.width, image.height), (20, 20));
+        assert_eq!(&image.rgba[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn inline_svg_collects_decoded_entry() {
+        let html = "<html><body><svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"#00ff00\"/></svg></body></html>";
+        let Ok(base) = Url::parse("https://example.com/") else {
+            return;
+        };
+        let Ok(doc) =
+            browser_dom::Html5Parser::new().parse(html, Some(base), &ResourceLimits::default())
+        else {
+            return;
+        };
+        let fetch = |_url: &Url| -> Option<Vec<u8>> { Some(Vec::new()) };
+        let collected = collect_img_resources_with(&doc, &ResourceLimits::default(), Some(&fetch));
+        assert_eq!(collected.resources.len(), 1);
+        assert_eq!(collected.decoded.len(), 1);
+        let Some(image) = collected.decoded.values().next() else {
+            return;
+        };
+        assert_eq!(&image.rgba[..4], &[0, 255, 0, 255]);
     }
 
     #[test]
