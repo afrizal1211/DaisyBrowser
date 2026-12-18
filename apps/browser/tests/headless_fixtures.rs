@@ -300,6 +300,36 @@ fn google_components_fixture_layout_invariants() {
         second.x >= first.right() - 0.5,
         "anchors do not flow side by side: {first:?} -> {second:?}"
     );
+    // (f) The whole language line is one line: the leading text,
+    // both anchors, and their text leaves share one y inside a
+    // single-height inline-block row (no internal wrap).
+    let langlines = find_by_class(&doc, "langline");
+    assert_eq!(langlines.len(), 1);
+    let langline_rect = rect_of(&frame, langlines[0]).expect("langline box");
+    assert!(
+        langline_rect.height <= 20.0,
+        "language line wrapped internally: {langline_rect:?}"
+    );
+    let leading_text = doc
+        .child_ids(langlines[0])
+        .into_iter()
+        .find(|child| matches!(doc.node_kind(*child), Some(browser_core::NodeKind::Text)))
+        .expect("leading text node");
+    let leading_rect = rect_of(&frame, leading_text).expect("leading text box");
+    assert!(
+        (leading_rect.y - first.y).abs() <= 2.0,
+        "leading text and first anchor on different lines: {leading_rect:?} vs {first:?}"
+    );
+    let second_text = doc
+        .child_ids(anchors[1])
+        .first()
+        .copied()
+        .expect("second anchor text node");
+    let second_text_rect = rect_of(&frame, second_text).expect("second anchor text box");
+    assert!(
+        (second_text_rect.y - second.y).abs() <= 2.0,
+        "second anchor text wrapped off its line: {second_text_rect:?} vs {second:?}"
+    );
 }
 
 #[test]
@@ -366,6 +396,53 @@ fn google_components_paint_and_flow_invariants() {
         english.x,
         langs_rect
     );
+    // The painted language line is a single TextRun per leaf on one
+    // baseline: re-shaping at the (integer-rounded) box width must
+    // not wrap "bahasa:" or "Bali" onto a second line.
+    let lang_runs: Vec<(f32, String)> = commands
+        .iter()
+        .filter_map(|command| match command {
+            browser_paint::DisplayCommand::TextRun { y, text, .. } => Some((*y, text.clone())),
+            _ => None,
+        })
+        .filter(|(_, text)| {
+            text.contains("tersedia")
+                || text.contains("English")
+                || text.contains("Basa")
+                || text.contains("Bali")
+        })
+        .collect();
+    let tersedia: Vec<&(f32, String)> = lang_runs
+        .iter()
+        .filter(|(_, text)| text.contains("tersedia"))
+        .collect();
+    assert_eq!(
+        tersedia.len(),
+        1,
+        "leading text painted split: {lang_runs:?}"
+    );
+    assert!(
+        tersedia[0].1.contains("bahasa:"),
+        "leading text run lost 'bahasa:': {:?}",
+        tersedia[0].1
+    );
+    let basa: Vec<&(f32, String)> = lang_runs
+        .iter()
+        .filter(|(_, text)| text == "Basa Bali")
+        .collect();
+    assert_eq!(basa.len(), 1, "'Basa Bali' painted split: {lang_runs:?}");
+    let english_run = lang_runs
+        .iter()
+        .find(|(_, text)| text == "English")
+        .expect("English run");
+    for (label, run) in [("leading", tersedia[0]), ("basa", basa[0])] {
+        assert!(
+            (run.0 - english_run.0).abs() <= 0.5,
+            "{label} run baseline {} differs from English {}: {lang_runs:?}",
+            run.0,
+            english_run.0
+        );
+    }
     let dokumen = rect_of(&frame, anchors[2]).expect("dokumen box");
     let punct_texts: Vec<NodeId> = {
         let mut found = Vec::new();

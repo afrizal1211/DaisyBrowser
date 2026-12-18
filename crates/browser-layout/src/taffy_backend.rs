@@ -1105,7 +1105,9 @@ impl LayoutEngine for TaffyLayoutEngine {
                                     && known.width.is_none()
                                     && matches!(available.width, AvailableSpace::MinContent)
                                 {
-                                    shaper.measure_min_content(text.as_str(), *font_size_px)
+                                    let (w, h) =
+                                        shaper.measure_min_content(text.as_str(), *font_size_px);
+                                    (w.ceil(), h)
                                 } else {
                                     let available_width = if *nowrap {
                                         None
@@ -1129,7 +1131,18 @@ impl LayoutEngine for TaffyLayoutEngine {
                                     } else {
                                         0.0
                                     };
-                                    (w + extra, h)
+                                    // Round the intrinsic width up: taffy
+                                    // rounds final boxes to integer pixels
+                                    // (cumulative rounding can shave just
+                                    // under 1px), and the display list
+                                    // re-shapes text at the rounded box
+                                    // width. A shrunk box would re-wrap a
+                                    // line layout fit on one line (e.g.
+                                    // the last word of a language link
+                                    // dropping to its own line). An
+                                    // integer measure survives rounding
+                                    // unchanged.
+                                    ((w + extra).ceil(), h)
                                 }
                             }
                             _ => (0.0, 0.0),
