@@ -10,6 +10,7 @@
 //! because `ComputedStyle` carries no custom-property map.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use browser_core::{Color, DomTree, NodeId, NodeKind};
 
@@ -21,7 +22,9 @@ use crate::{
 
 const MAX_CACHED_SELECTORS: usize = 4096;
 /// Rough selector-matching work allowed for one `resolve_tree` call.
-const MATCH_WORK_BUDGET: usize = 500_000_000;
+const MATCH_WORK_BUDGET: usize = 2_000_000_000;
+/// Wall-clock ceiling for one `resolve_tree` cascade, a hard backstop.
+const MATCH_TIME_BUDGET: Duration = Duration::from_millis(1000);
 
 /// Cascade rank for one declaration; higher wins.
 ///
@@ -584,8 +587,14 @@ impl CascadeResolver {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut sequence: u32 = 0;
         let mut counter: u32 = 0;
+        let started = Instant::now();
+        let mut evaluations = 0usize;
         for sheet in stylesheets {
             for rule in sheet.rules() {
+                evaluations = evaluations.saturating_add(1);
+                if evaluations.is_multiple_of(4096) && started.elapsed() >= MATCH_TIME_BUDGET {
+                    return;
+                }
                 if budget.get() == 0 {
                     break;
                 }
@@ -599,17 +608,20 @@ impl CascadeResolver {
                 } else {
                     self.cached_complex(&rule.selector)
                 };
-                let compounds = match &complex {
-                    Some(complex) => complex.compound_count(),
-                    None => rule
-                        .selector
-                        .split(',')
-                        .map(|part| part.split_whitespace().count().max(1))
-                        .sum::<usize>()
-                        .max(1),
+                let simple_count = match &complex {
+                    Some(complex) => complex.simple_count(),
+                    None => (rule.selector.len() / 2).clamp(1, 512),
                 };
-                let match_cost = compounds
+                let signature_size = element
+                    .classes
+                    .len()
+                    .min(256)
+                    .saturating_add(element.attributes.len())
+                    .saturating_add(1);
+                let match_cost = simple_count
+                    .max(1)
                     .saturating_mul(ancestors.len().saturating_add(1))
+                    .saturating_mul(signature_size)
                     .max(1);
                 if budget.get() < match_cost {
                     break;
@@ -623,9 +635,14 @@ impl CascadeResolver {
                     continue;
                 }
                 let declaration_cost = rule.declarations.iter().fold(0usize, |total, decl| {
+                    let value_cost = if decl.value.contains("var(") {
+                        64 * 1024
+                    } else {
+                        decl.value.len()
+                    };
                     total
                         .saturating_add(decl.property.len())
-                        .saturating_add(decl.value.len())
+                        .saturating_add(value_cost)
                         .saturating_add(8)
                 });
                 if budget.get() < declaration_cost {

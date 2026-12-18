@@ -300,6 +300,22 @@ impl ComplexSelector {
     pub(crate) fn compound_count(&self) -> usize {
         self.compounds.len()
     }
+
+    /// Upper bound on simple selectors inside all compounds.
+    pub(crate) fn simple_count(&self) -> usize {
+        self.compounds
+            .iter()
+            .map(|compound| {
+                compound
+                    .classes
+                    .len()
+                    .saturating_add(compound.attrs.len())
+                    .saturating_add(compound.pseudos.len())
+                    .saturating_add(usize::from(compound.tag.is_some()))
+                    .saturating_add(usize::from(compound.id.is_some()))
+            })
+            .sum()
+    }
 }
 
 /// Returns true when the selector can never match any element.
@@ -558,7 +574,14 @@ fn parse_compound(chars: &[char], pos: &mut usize) -> Option<Compound> {
             _ => break,
         }
     }
-    if saw_any {
+    if saw_any
+        && compound
+            .classes
+            .len()
+            .saturating_add(compound.attrs.len())
+            .saturating_add(compound.pseudos.len())
+            <= MAX_COMPOUND_SIMPLES
+    {
         Some(compound)
     } else {
         None
@@ -643,6 +666,9 @@ fn pseudo_matches(pseudo: &PseudoClass, element: &ElementSignature) -> bool {
     }
 }
 
+const MAX_ELEMENT_CLASSES: usize = 256;
+const MAX_COMPOUND_SIMPLES: usize = 32;
+
 fn compound_matches(compound: &Compound, element: &ElementSignature) -> bool {
     if compound.never || !compound.has_any {
         return false;
@@ -659,7 +685,12 @@ fn compound_matches(compound: &Compound, element: &ElementSignature) -> bool {
         }
     }
     for class in &compound.classes {
-        if !element.classes.iter().any(|c| c == class) {
+        if !element
+            .classes
+            .iter()
+            .take(MAX_ELEMENT_CLASSES)
+            .any(|c| c == class)
+        {
             return false;
         }
     }
