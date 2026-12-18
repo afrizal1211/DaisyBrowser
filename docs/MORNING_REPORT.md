@@ -2,8 +2,8 @@
 
 Tanggal: 2026-12-18 (sesi lanjutan). Branch terakhir:
 `phase-9/isolation-privacy-security`. Fase 7+8 sudah merged ke `main`
-(`1132cb7`); tag `v0.3.0` belum dibuat. Fase 9 selesai di gate lokal;
-menunggu PR Fase 9 + CI. Merge dan tag `v0.4.0` menunggu konfirmasi eksplisit.
+(`1132cb7`); tag `v0.3.0` belum dibuat. Fase 9: audit final **GO** dan CI
+PR #4 hijau. Merge dan tag `v0.4.0` menunggu konfirmasi eksplisit.
 
 ## 1. Status Queue
 
@@ -15,9 +15,16 @@ menunggu PR Fase 9 + CI. Merge dan tag `v0.4.0` menunggu konfirmasi eksplisit.
 | Q4 Fase 7 rquickjs sandbox | **DONE (gate GO)** | Implementasi dan gate lokal lulus. Tiga ronde audit menutup 1 Blocker dan 4 Major; verifikasi final **GO (0 Blocker, 0 Major)**. CI hijau untuk HEAD kode `f6990ad`. |
 | Q5 Fase 8 | **DONE (merged)** | PR #3 merged ke `main` (`1132cb7`), CI hijau. |
 | Q6 fallback | **SEBAGIAN** | `js_eval` fuzz target, `SECURITY.md`, `CHANGELOG.md` draft, dan PR template ditambahkan. |
-| Q7 Fase 9 | **DONE (gate lokal)** | Isolasi tab, CORS/CSP/HSTS/blocker, web storage per-origin, private mode RAM. Audit manual coordinator (sub-agent auditor kehabisan kuota); 303 test workspace hijau. |
+| Q7 Fase 9 | **DONE (gate GO)** | Isolasi tab, CORS/CSP/HSTS/blocker, web storage per-origin, private mode RAM. Audit read-only ronde 1-3 menutup 4 Major; verifikasi final **GO (0 Blocker, 0 Major)**. Draft PR #4, CI 50208676724 hijau. |
 
 ## 2. Branch, Commit, dan URL
+
+- Fase 9: branch `phase-9/isolation-privacy-security`, HEAD kode `42d1cb7`
+- Draft PR #4: https://github.com/afrizal1211/browser/pull/4
+- CI PR #4 **hijau**: https://github.com/afrizal1211/browser/actions/runs/50208676724 (`check-linux` + `check-windows`)
+- Audit Fase 9 final: **GO (0 Blocker, 0 Major)**
+
+Riwayat Fase 7:
 
 - Branch: `phase-7/rquickjs-sandbox`
 - HEAD kode: `f6990ad`; dokumen checkpoint: commit terakhir di branch
@@ -85,17 +92,19 @@ Masih terbuka:
 
 ## 5. Perintah Pagi
 
+PR #2 dan #3 sudah merged ke `main`; Fase 9 tinggal ditinjau.
+
 ```sh
-gh pr checks 2
-gh pr view 2 --web
+gh pr checks 4
+gh pr view 4 --web
 # tinjau diff, lalu setelah disetujui:
-gh pr merge 2 --squash --delete-branch
+gh pr merge 4 --squash --delete-branch
 git switch main
 git pull --ff-only
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin v0.2.0
-gh workflow run release.yml --ref v0.2.0
+git tag -a v0.4.0 -m "Release v0.4.0"
+git push origin v0.4.0
+gh workflow run release.yml --ref v0.4.0
 gh run list --workflow release.yml --limit 1
 ```
 
-Q5 baru boleh dimulai setelah `v0.2.0` (atau PR #2) dianggap stabil, sebagai branch stacked dari `phase-7/rquickjs-sandbox`.
+Tag `v0.3.0` belum dibuat; putuskan apakah perlu tag retroaktif untuk Fase 8 atau langsung `v0.4.0`.
