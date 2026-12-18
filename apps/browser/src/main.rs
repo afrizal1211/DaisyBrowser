@@ -710,6 +710,11 @@ pub(crate) struct CollectedImageResources {
     /// presenter when only `backend-gpu` is compiled.
     #[allow(dead_code)]
     pub(crate) decoded: BTreeMap<ResourceId, DecodedImage>,
+    /// Node id -> resource id for CSS background images.
+    /// Read by the windowed presenter paths; retained for
+    /// headless builds that never paint them.
+    #[allow(dead_code)]
+    pub(crate) backgrounds: BTreeMap<NodeId, ResourceId>,
 }
 
 fn collect_img_resources(doc: &Document) -> BTreeMap<NodeId, ResourceId> {
@@ -723,6 +728,7 @@ fn collect_img_resources_with(
     styles: Option<&browser_css::StyleMap>,
 ) -> CollectedImageResources {
     let mut resources: BTreeMap<NodeId, ResourceId> = BTreeMap::new();
+    let mut backgrounds: BTreeMap<NodeId, ResourceId> = BTreeMap::new();
     let mut decoded: BTreeMap<ResourceId, DecodedImage> = BTreeMap::new();
     let generator = ResourceIdGenerator::new();
     let base_url = doc.document_url();
@@ -786,13 +792,51 @@ fn collect_img_resources_with(
                         }
                     }
                 }
+                // CSS background image layer (first layer only):
+                // fetched/decoded like <img> sources but kept in a
+                // separate map so layout img sizing is unaffected.
+                if let Some(style_map) = styles {
+                    if let Some(image) = style_map
+                        .get(&id)
+                        .and_then(|style| style.background_image.as_ref())
+                    {
+                        let url = image.url.clone();
+                        let resource = generator.next_id();
+                        backgrounds.insert(id, resource);
+                        if let Some(fetch) = fetcher {
+                            if fetched >= MAX_FETCHED_IMAGES {
+                                if !cap_logged {
+                                    cap_logged = true;
+                                    eprintln!(
+                                        "browser: image fetch cap ({MAX_FETCHED_IMAGES}) reached; skipping remaining images"
+                                    );
+                                }
+                            } else {
+                                fetched += 1;
+                                if let Some(bytes) =
+                                    fetch_image_bytes(&url, &base_url, limits, fetch)
+                                {
+                                    if let Some(decoded_image) =
+                                        decode_image_bytes(&bytes, limits, &url)
+                                    {
+                                        decoded.insert(resource, decoded_image);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut children = doc.child_ids(id);
         children.reverse();
         stack.extend(children);
     }
-    CollectedImageResources { resources, decoded }
+    CollectedImageResources {
+        resources,
+        decoded,
+        backgrounds,
+    }
 }
 
 /// Resolves one `<img src>` to bounded bytes: base64 data URIs decode
@@ -1190,6 +1234,24 @@ mod tests {
         assert_eq!(collected.decoded.len(), 1);
         let image = collected.decoded.values().next().expect("decoded svg");
         assert_eq!(&image.rgba[..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn svg_stroke_only_icon_keeps_fill_none() {
+        // Outline icon: fill="none" must survive root injection;
+        // interior stays transparent, stroke paints the color.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" color="#00ff00"><path d="M2 2h6v6H2z" fill="none" stroke="currentColor" stroke-width="2"/></svg>"##;
+        let image = render_svg_bytes(svg).expect("svg should rasterize");
+        // Raster is 20x20 (2x of the 10-unit viewBox): (10,10) is
+        // the rect interior, (5,5) sits on the stroke band.
+        let center = ((10 * image.width + 10) * 4) as usize;
+        assert_eq!(&image.rgba[center..center + 4], &[0, 0, 0, 0]);
+        let corner = ((5 * image.width + 5) * 4) as usize;
+        let corner_px = &image.rgba[corner..corner + 4];
+        assert!(
+            corner_px[1] > 200 && corner_px[3] > 200,
+            "stroke pixel should be opaque green, got {corner_px:?}"
+        );
     }
 
     #[test]

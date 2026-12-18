@@ -111,6 +111,28 @@ impl TextShaper {
         cache.insert(key, lines.to_vec());
     }
 
+    /// Min-content measure: width of the longest word, height of
+    /// the text wrapped at that width. This is the intrinsic
+    /// minimum taffy asks for with `AvailableSpace::MinContent`;
+    /// measuring unwrapped here inflates every flex item's
+    /// min size to its full single-line width.
+    pub(crate) fn measure_min_content(&self, text: &str, font_size_px: f32) -> (f32, f32) {
+        if text.is_empty() || !font_size_px.is_finite() || font_size_px <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let mut longest = 0.0f32;
+        for word in text.split_whitespace() {
+            let (w, _) = self.measure(word, font_size_px, None);
+            longest = longest.max(w);
+        }
+        if longest <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let lines = self.shape(text, font_size_px, longest);
+        let height = (lines.len() as f32 * font_size_px * LINE_HEIGHT_FACTOR).max(0.0);
+        (longest, height)
+    }
+
     /// Measures `text`: returns (width, height) in pixels. With
     /// `max_width = None` text is measured unwrapped (single line
     /// unless the text itself contains newlines, which callers
@@ -177,6 +199,16 @@ impl TextShaper {
                     None => continue,
                 };
                 if segment.is_empty() {
+                    // Whitespace-only line (a space separator leaf):
+                    // keep its measured advance so inline items do
+                    // not butt against each other. The line text
+                    // stays empty; only the width contributes.
+                    if layout.w.is_finite() && layout.w > 0.0 {
+                        lines.push(ShapedLine {
+                            text: String::new(),
+                            width: layout.w,
+                        });
+                    }
                     continue;
                 }
                 let width = if layout.w.is_finite() && layout.w > 0.0 {
@@ -247,6 +279,16 @@ fn fallback_wrap(text: &str, font_size_px: f32, max_width: f32) -> Vec<ShapedLin
         current_words.push(word);
     }
     flush(&current_words, current_width, &mut lines);
+    if lines.is_empty() && !text.is_empty() {
+        // Whitespace-only text (a space separator leaf): one empty
+        // line carrying an advance per whitespace char, mirroring
+        // the cosmic path so separators keep their width without
+        // fonts too.
+        lines.push(ShapedLine {
+            text: String::new(),
+            width: advance * text.chars().count() as f32,
+        });
+    }
     lines
 }
 
@@ -263,6 +305,16 @@ mod tests {
         assert_eq!(shaper.measure("hi", 0.0, None).1, 0.0);
         assert_eq!(shaper.measure("hi", f32::NAN, None).1, 0.0);
         assert!(shaper.shape("", 16.0, 100.0).is_empty());
+    }
+
+    #[test]
+    fn space_only_measures_one_advance_and_line() {
+        // Whitespace-only separator leaves (inline-row space nodes,
+        // trailing-space measurement) must keep a real advance.
+        let shaper = TextShaper::new();
+        let (width, height) = shaper.measure(" ", 16.0, None);
+        assert!(width > 0.0, "space measured zero width");
+        assert!((height - 20.0).abs() < 0.5);
     }
 
     #[test]

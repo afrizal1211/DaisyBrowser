@@ -1,0 +1,47 @@
+<!doctype html>
+<html>
+<head>
+<style>
+  body { background: #202124; color: #e8eaf2; font-family: sans-serif; margin: 0; }
+  .pill {
+    position: relative; display: flex; align-items: center;
+    width: 180px; height: 36px; padding: 0 8px; margin: 16px;
+    background: #303134; border-radius: 18px;
+  }
+  .sparkle {
+    position: absolute; inset-inline-start: 12px; top: 8px;
+    width: 20px; height: 20px;
+  }
+  .layer-ai {
+    position: absolute; inset-inline-end: 0; top: 8px;
+    display: flex; align-items: center; gap: 6px;
+    opacity: 0; visibility: hidden;
+  }
+  .layer-lens {
+    position: absolute; inset-inline-end: 8px; top: 8px;
+    display: flex; align-items: center; gap: 6px;
+  }
+  .pill.expanded .layer-ai {
+    opacity: 1; visibility: visible; inset-inline-end: 8px;
+  }
+  .pill.expanded .layer-lens {
+    opacity: 0; visibility: hidden;
+  }
+  .opacity-lens { opacity: 0; }
+  .icon { display: flex; width: 20px; height: 20px; flex-shrink: 0; }
+</style>
+</head>
+<body>
+  <div class="pill" id="pill-base">
+    <span class="sparkle"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 2l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor"/></svg></span>
+    <span class="layer-ai"><span class="icon"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 2l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor"/></svg></span><span class="ai-label">Mode AI</span></span>
+    <span class="layer-lens"><span class="lens-label">Lens</span></span>
+  </div>
+  <div class="pill expanded" id="pill-expanded">
+    <span class="sparkle"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 2l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor"/></svg></span>
+    <span class="layer-ai"><span class="icon"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M12 2l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor"/></svg></span><span class="ai-label">Mode AI</span></span>
+    <span class="layer-lens"><span class="lens-label">Lens</span></span>
+    <span class="opacity-lens"><span>LensOpacity</span></span>
+  </div>
+</body>
+</html>

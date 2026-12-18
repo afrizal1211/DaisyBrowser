@@ -524,3 +524,24 @@ documents process isolation as a separate stretch.
 - All untrusted input (HTML, CSS, images, stored JSON) passes through the
   `ResourceLimits` caps and storage sanitizers described above before it can
   influence allocation or rendering.
+
+## Inline-to-flex shim (temporary)
+
+Taffy has no inline formatting context, so Daisy approximates one:
+when a block/inline-block parent's element children are all
+inline-level (`inline`/`inline-block`/`inline-flex`), it has at
+least two of them (or one pure-`inline` child) plus direct text,
+and the parent is not form/table/list internals, the parent is
+laid out as a wrapping flex row instead. Spaces are preserved by
+measuring trailing whitespace on text leaves and by keeping
+whitespace-only leaves between items — there is intentionally
+no uniform flex `gap`, so punctuation after a link stays glued
+(`<a>dokumen</a>.`). `text-align: center` on the parent maps to
+`justify-content: center` on the shimmed row.
+
+Known approximations: mixed block+inline parents keep block flow
+(inline children stack); `white-space: pre` collapses runs of
+spaces like `normal` (only the no-wrap behavior is honored);
+selection highlighting is node-granular (whole text nodes).
+Remove this shim when layout gains a real inline formatting
+context.

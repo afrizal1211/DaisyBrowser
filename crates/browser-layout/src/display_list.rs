@@ -271,12 +271,12 @@ fn is_control_box_tag(tag: &str, input_type: Option<&str>) -> bool {
 /// transparent (a styled background was already emitted earlier), and
 /// a fallback border only when every effective border width is zero
 /// (a styled border was already emitted earlier).
-/// Bakes element `opacity` into the alpha of every paint color
-/// (display commands carry no alpha-multiplier). Children inherit
-/// the adjusted style once, matching group-opacity closely enough
-/// for the common opacity:0/transition cases.
-fn apply_element_opacity(style: &mut ComputedStyle) {
-    let factor = style.opacity;
+/// Bakes the effective (ancestor-multiplied) `opacity` factor into
+/// the alpha of every paint color (display commands carry no
+/// alpha-multiplier). Group opacity: the factor is propagated to
+/// descendants by [`emit`], so an `opacity: 0` ancestor hides nested
+/// content, not just its direct text children.
+fn apply_element_opacity(style: &mut ComputedStyle, factor: f32) {
     if !factor.is_finite() || factor >= 1.0 {
         return;
     }
@@ -349,6 +349,38 @@ fn control_box_commands(
     commands
 }
 
+/// Fits a background image into its positioning area per
+/// `background-size`/`background-position` (contain/cover both fit
+/// preserving aspect; cover crops in real engines but painters
+/// here stretch, so both use contain semantics — documented).
+fn background_dest(
+    area: Rect,
+    img_w: f32,
+    img_h: f32,
+    image: &browser_css::BackgroundImage,
+) -> Rect {
+    use browser_css::{BackgroundPosition, BackgroundSize};
+    let (w, h) = match image.size {
+        BackgroundSize::Auto => (img_w.min(area.width), img_h.min(area.height)),
+        BackgroundSize::Contain | BackgroundSize::Cover => {
+            let scale = (area.width / img_w).min(area.height / img_h);
+            (img_w * scale, img_h * scale)
+        }
+    };
+    let offset = |area_len: f32, img_len: f32, pos: BackgroundPosition| -> f32 {
+        match pos {
+            BackgroundPosition::Percent(p) => (area_len - img_len) * (p / 100.0).clamp(0.0, 1.0),
+            BackgroundPosition::Length(px) => px,
+        }
+    };
+    Rect::new(
+        area.x + offset(area.width, w, image.pos_x),
+        area.y + offset(area.height, h, image.pos_y),
+        w.max(0.0),
+        h.max(0.0),
+    )
+}
+
 /// Opaque root/body background used as the canvas color, if any:
 /// the root element wins, then its `body` child.
 fn canvas_background(dom: &dyn DomTree, input: &LayoutInput) -> Option<browser_core::Color> {
@@ -363,12 +395,31 @@ fn canvas_background(dom: &dyn DomTree, input: &LayoutInput) -> Option<browser_c
     if let Some(color) = opaque(input.root) {
         return Some(color);
     }
+    // Real documents nest body inside html inside the document
+    // node: document -> html -> body. Test DOMs often root at the
+    // html element itself, so body may also be a direct child.
     for child in dom.child_ids(input.root) {
-        if dom
-            .element_tag_name(child)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case("body"))
-        {
-            return opaque(child);
+        let Some(tag) = dom.element_tag_name(child) else {
+            continue;
+        };
+        if tag.eq_ignore_ascii_case("body") {
+            if let Some(color) = opaque(child) {
+                return Some(color);
+            }
+        } else if tag.eq_ignore_ascii_case("html") {
+            if let Some(color) = opaque(child) {
+                return Some(color);
+            }
+            for grandchild in dom.child_ids(child) {
+                if dom
+                    .element_tag_name(grandchild)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("body"))
+                {
+                    if let Some(color) = opaque(grandchild) {
+                        return Some(color);
+                    }
+                }
+            }
         }
     }
     None
@@ -386,23 +437,30 @@ pub(crate) fn build_display_list(
     // Canvas background propagation: browsers paint the root/body
     // background over the whole viewport, so a short dark page does
     // not leave a white strip below the content.
-    if let Some(color) = canvas_background(dom, input) {
-        out.push(DisplayCommand::RoundedRect {
-            rect: Rect::new(
-                0.0,
-                input.scroll_y,
-                input.viewport.width,
-                input.viewport.height,
-            ),
-            radius: 0.0,
-            color,
-        });
+    let viewport_usable = input.viewport.width.is_finite()
+        && input.viewport.height.is_finite()
+        && input.viewport.width > 0.0
+        && input.viewport.height > 0.0;
+    if viewport_usable {
+        if let Some(color) = canvas_background(dom, input) {
+            out.push(DisplayCommand::RoundedRect {
+                rect: Rect::new(
+                    0.0,
+                    input.scroll_y,
+                    input.viewport.width,
+                    input.viewport.height,
+                ),
+                radius: 0.0,
+                color,
+            });
+        }
     }
     let bounds = cull_bounds(input.viewport, input.scroll_y);
     emit(
         input.root,
         None,
         16.0,
+        1.0,
         dom,
         input,
         tree,
@@ -419,6 +477,7 @@ fn emit(
     node: NodeId,
     inherited: Option<&ComputedStyle>,
     parent_font_px: f32,
+    opacity_factor: f32,
     dom: &dyn DomTree,
     input: &LayoutInput,
     tree: &LayoutTree,
@@ -438,6 +497,7 @@ fn emit(
                     child,
                     None,
                     16.0,
+                    opacity_factor,
                     dom,
                     input,
                     tree,
@@ -455,9 +515,24 @@ fn emit(
             let Some(style_ref) = input.styles.get(&node) else {
                 return;
             };
-            let mut owned_style = *style_ref;
-            apply_element_opacity(&mut owned_style);
+            let mut owned_style = style_ref.clone();
+            let own_opacity = if owned_style.opacity.is_finite() {
+                owned_style.opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let effective_opacity = (opacity_factor * own_opacity).clamp(0.0, 1.0);
+            apply_element_opacity(&mut owned_style, effective_opacity);
             let style = &owned_style;
+            if matches!(
+                style.visibility,
+                browser_css::Visibility::Hidden | browser_css::Visibility::Collapse
+            ) {
+                // Layout keeps the box; painting skips the subtree
+                // (a visibility:visible descendant is not rescued
+                // in v1 — documented simplification).
+                return;
+            }
             let font_px = resolve_font_px(style, parent_font_px, input.viewport);
             let doc_rect = layout_box.rect;
             let rect = shifted(layout_box.rect, input.scroll_y);
@@ -505,6 +580,32 @@ fn emit(
             }
 
             let (border_widths, border_colors) = effective_border(style, font_px, input.viewport);
+            // CSS background image layer (single layer, no repeat):
+            // first declared layer, fitted into the padding box.
+            if box_visible {
+                if let Some(image) = &style.background_image {
+                    if let Some(resource) = input.background_resources.get(&node) {
+                        if let Some(&(iw, ih)) = input.background_dims.get(resource) {
+                            if iw > 0 && ih > 0 {
+                                let area = Rect::new(
+                                    rect.x + border_widths[3],
+                                    rect.y + border_widths[0],
+                                    (rect.width - border_widths[1] - border_widths[3]).max(0.0),
+                                    (rect.height - border_widths[0] - border_widths[2]).max(0.0),
+                                );
+                                let dest = background_dest(area, iw as f32, ih as f32, image);
+                                if !dest.is_empty() {
+                                    out.push(DisplayCommand::Image {
+                                        dest,
+                                        resource: *resource,
+                                        opacity: effective_opacity,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if box_visible
                 && border_widths.iter().any(|width| *width > 0.0)
                 && border_colors.iter().any(|color| !color.is_transparent())
@@ -534,15 +635,10 @@ fn emit(
             if content_visible {
                 if let Some(callback) = img_resource {
                     if let Some(resource) = callback(node) {
-                        let opacity = if style.opacity.is_finite() {
-                            style.opacity.clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
                         out.push(DisplayCommand::Image {
                             dest: content,
                             resource,
-                            opacity,
+                            opacity: effective_opacity,
                         });
                     }
                 }
@@ -665,6 +761,7 @@ fn emit(
                     child,
                     Some(style),
                     font_px,
+                    effective_opacity,
                     dom,
                     input,
                     tree,
@@ -718,6 +815,18 @@ fn emit(
                     TextAlign::End | TextAlign::Right => (content.width - line.width).max(0.0),
                     _ => 0.0,
                 };
+                if input.selection.contains(&node) {
+                    out.push(DisplayCommand::RoundedRect {
+                        rect: Rect::new(
+                            content.x + align_offset,
+                            content.y + index as f32 * font_px * LINE_HEIGHT_FACTOR,
+                            line.width,
+                            font_px * LINE_HEIGHT_FACTOR,
+                        ),
+                        radius: 0.0,
+                        color: browser_core::Color::from_rgba(90, 140, 255, 110),
+                    });
+                }
                 out.push(DisplayCommand::TextRun {
                     x: content.x + align_offset,
                     y: content.y + index as f32 * font_px * LINE_HEIGHT_FACTOR + font_px,

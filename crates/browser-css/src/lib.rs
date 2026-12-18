@@ -367,6 +367,19 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// CSS `visibility` value.
+    pub enum Visibility {
+        #[default]
+        /// `visible`.
+        Visible => "visible",
+        /// `hidden`.
+        Hidden => "hidden",
+        /// `collapse`.
+        Collapse => "collapse",
+    }
+}
+
+keyword_enum! {
     /// CSS `white-space` value.
     pub enum WhiteSpace {
         #[default]
@@ -716,9 +729,44 @@ pub enum SvgPaint {
     None,
 }
 
+/// `background-size` paint sizing for a background image layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackgroundSize {
+    /// Natural size.
+    Auto,
+    /// Fit inside the positioning area (aspect preserved).
+    Contain,
+    /// Fill the positioning area (painters stretch; documented
+    /// approximation of cover).
+    Cover,
+}
+
+/// One `background-position` component.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackgroundPosition {
+    /// Percentage of the free space in the axis.
+    Percent(f32),
+    /// Pixel offset from the start edge.
+    Length(f32),
+}
+
+/// A single-layer background image (first layer only; repeat
+/// tiling is not supported by the painters).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackgroundImage {
+    /// Raw URL from `url(...)` (quoted contents unquoted).
+    pub url: String,
+    /// `background-size` keyword (length sizes map to `Contain`).
+    pub size: BackgroundSize,
+    /// `background-position` x component.
+    pub pos_x: BackgroundPosition,
+    /// `background-position` y component.
+    pub pos_y: BackgroundPosition,
+}
+
 /// Fully resolved style for one element. All lengths are unresolved
 /// [`LengthValue`]s; layout resolves them against the containing block.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ComputedStyle {
     /// `display`.
     pub display: Display,
@@ -751,6 +799,10 @@ pub struct ComputedStyle {
     pub svg_fill: Option<SvgPaint>,
     /// Declared SVG `stroke` paint, when the author specified one.
     pub svg_stroke: Option<SvgPaint>,
+    /// `visibility`.
+    pub visibility: Visibility,
+    /// First `background-image` layer, when declared.
+    pub background_image: Option<BackgroundImage>,
     /// `font-size`.
     pub font_size: LengthValue,
     /// `font-weight`.
@@ -845,6 +897,8 @@ impl Default for ComputedStyle {
             box_declared: false,
             svg_fill: None,
             svg_stroke: None,
+            visibility: Visibility::Visible,
+            background_image: None,
             font_size: LengthValue::Px(16.0),
             font_weight: FontWeight::Normal,
             text_align: TextAlign::Start,

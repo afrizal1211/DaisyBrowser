@@ -45,6 +45,7 @@ enum MeasureCtx {
         text: String,
         font_size_px: f32,
         nowrap: bool,
+        trailing_space: bool,
     },
 }
 
@@ -224,10 +225,13 @@ fn inline_row_parent(
         if !matches!(dom.node_kind(child), Some(NodeKind::Element)) {
             continue;
         }
-        element_children += 1;
         let Some(child_style) = styles.get(&child) else {
             continue;
         };
+        if matches!(child_style.display, CssDisplay::None) {
+            continue;
+        }
+        element_children += 1;
         match child_style.display {
             CssDisplay::None => {}
             CssDisplay::Inline => {
@@ -569,10 +573,16 @@ fn apply_ua_layout_defaults(
                                     TaffyDimension::length(clean_length(height / ratio_h, true));
                             }
                         } else if !have_w && !have_h {
+                            // No CSS size and no attributes: use the
+                            // replaced-element default (300px longest
+                            // side, ratio preserved) instead of the
+                            // raw viewBox size — a 960-unit icon
+                            // viewBox must not become a 960px box.
+                            let scale = (300.0 / parts[2]).min(300.0 / parts[3]).min(1.0);
                             taffy_style.size.width =
-                                TaffyDimension::length(clean_length(parts[2].min(1024.0), true));
+                                TaffyDimension::length(clean_length(parts[2] * scale, true));
                             taffy_style.size.height =
-                                TaffyDimension::length(clean_length(parts[3].min(1024.0), true));
+                                TaffyDimension::length(clean_length(parts[3] * scale, true));
                         }
                     }
                 }
@@ -708,6 +718,7 @@ impl TaffyLayoutEngine {
                 }
                 let font_px = resolve_font_px(style, parent_font_px, viewport);
                 let mut child_ids: Vec<taffy::NodeId> = Vec::new();
+                let mut dom_child_ids: Vec<NodeId> = Vec::new();
                 for child in dom.child_ids(node) {
                     if let Some(child_taffy) = self.build_node(
                         dom,
@@ -720,6 +731,7 @@ impl TaffyLayoutEngine {
                         viewport,
                     )? {
                         child_ids.push(child_taffy);
+                        dom_child_ids.push(child);
                     }
                 }
                 let mut taffy_style = build_taffy_style(style, font_px, viewport);
@@ -728,8 +740,25 @@ impl TaffyLayoutEngine {
                     taffy_style.display = TaffyDisplay::Flex;
                     taffy_style.flex_direction = TaffyFlexDirection::Row;
                     taffy_style.flex_wrap = TaffyFlexWrap::Wrap;
-                    taffy_style.gap.width = TaffyLengthPercentage::length(4.0);
-                    taffy_style.gap.height = TaffyLengthPercentage::length(0.0);
+                    if matches!(style.text_align, browser_css::TextAlign::Center) {
+                        taffy_style.justify_content = TaffyJustifyContent::CENTER;
+                    }
+                    // Element items keep max-content width (a
+                    // shrinking anchor would wrap its label
+                    // mid-line); text items may shrink and wrap
+                    // internally like inline fragments do.
+                    for (dom_child, child_id) in dom_child_ids.iter().zip(child_ids.iter()) {
+                        if let Ok(existing) = tree.style(*child_id) {
+                            let mut child_style = existing.clone();
+                            child_style.flex_shrink =
+                                if matches!(dom.node_kind(*dom_child), Some(NodeKind::Text)) {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                            let _ = tree.set_style(*child_id, child_style);
+                        }
+                    }
                 }
                 let created = if child_ids.is_empty() {
                     tree.new_leaf_with_context(taffy_style, MeasureCtx::Element)
@@ -748,18 +777,46 @@ impl TaffyLayoutEngine {
             Some(NodeKind::Text) => {
                 let raw = dom.text_content(node).unwrap_or_default();
                 let text = collapsed_text(&raw);
+                let parent_style = dom.parent_id(node).and_then(|parent| styles.get(&parent));
+                let flexified_parent = match (dom.parent_id(node), parent_style) {
+                    (Some(parent), Some(parent_style)) => {
+                        inline_row_parent(dom, parent, parent_style, styles)
+                    }
+                    _ => false,
+                };
                 if text.is_empty() {
+                    // Whitespace-only separator between inline
+                    // items in a flexified row: keep one space leaf
+                    // so items don't collide (no uniform flex gap,
+                    // which would also space before punctuation).
+                    if flexified_parent && raw.chars().any(char::is_whitespace) {
+                        let leaf_style = TaffyStyle {
+                            display: TaffyDisplay::Block,
+                            flex_shrink: 0.0,
+                            ..TaffyStyle::default()
+                        };
+                        let created = tree.new_leaf_with_context(
+                            leaf_style,
+                            MeasureCtx::Text {
+                                text: " ".to_owned(),
+                                font_size_px: parent_font_px,
+                                nowrap: false,
+                                trailing_space: false,
+                            },
+                        );
+                        return Ok(Some(
+                            created.map_err(|err| taffy_err("create space leaf", err))?,
+                        ));
+                    }
                     return Ok(None);
                 }
-                let nowrap = dom
-                    .parent_id(node)
-                    .and_then(|parent| styles.get(&parent))
-                    .is_some_and(|parent_style| {
-                        matches!(
-                            parent_style.white_space,
-                            browser_css::WhiteSpace::Nowrap | browser_css::WhiteSpace::Pre
-                        )
-                    });
+                let trailing_space = raw.ends_with(|c: char| c.is_whitespace());
+                let nowrap = parent_style.is_some_and(|parent_style| {
+                    matches!(
+                        parent_style.white_space,
+                        browser_css::WhiteSpace::Nowrap | browser_css::WhiteSpace::Pre
+                    )
+                });
                 let leaf_style = TaffyStyle {
                     display: TaffyDisplay::Block,
                     flex_shrink: 0.0,
@@ -771,6 +828,7 @@ impl TaffyLayoutEngine {
                         text,
                         font_size_px: parent_font_px,
                         nowrap,
+                        trailing_space,
                     },
                 );
                 Ok(Some(
@@ -789,7 +847,18 @@ impl TaffyLayoutEngine {
                 .is_some_and(|style| !matches!(style.display, CssDisplay::None)),
             Some(NodeKind::Text) => {
                 let raw = dom.text_content(node).unwrap_or_default();
-                !collapsed_text(&raw).is_empty()
+                if !collapsed_text(&raw).is_empty() {
+                    return true;
+                }
+                // Whitespace-only nodes become space leaves inside
+                // flexified inline rows (see build_node); keep the
+                // collect walk in lockstep with the taffy tree.
+                match dom.parent_id(node) {
+                    Some(parent) => styles.get(&parent).is_some_and(|parent_style| {
+                        inline_row_parent(dom, parent, parent_style, styles)
+                    }),
+                    None => false,
+                }
             }
             _ => false,
         }
@@ -1028,16 +1097,57 @@ impl LayoutEngine for TaffyLayoutEngine {
                                 text,
                                 font_size_px,
                                 nowrap,
+                                trailing_space,
                             }) => {
-                                let available_width = if *nowrap {
-                                    None
+                                // MinContent is intrinsic sizing: measure at
+                                // the longest word, never unwrapped. An
+                                // earlier into_option() mapping treated
+                                // MinContent as unbounded, inflating every
+                                // flex item's min size to its full
+                                // single-line width (Servo features row).
+                                if !*nowrap
+                                    && known.width.is_none()
+                                    && matches!(available.width, AvailableSpace::MinContent)
+                                {
+                                    let (w, h) =
+                                        shaper.measure_min_content(text.as_str(), *font_size_px);
+                                    (w.ceil(), h)
                                 } else {
-                                    match known.width {
-                                        Some(width) => Some(width),
-                                        None => available.width.into_option(),
-                                    }
-                                };
-                                shaper.measure(text.as_str(), *font_size_px, available_width)
+                                    let available_width = if *nowrap {
+                                        None
+                                    } else {
+                                        match known.width {
+                                            Some(width) => Some(width),
+                                            None => match available.width {
+                                                AvailableSpace::Definite(w) => Some(w),
+                                                AvailableSpace::MinContent => Some(0.0),
+                                                AvailableSpace::MaxContent => None,
+                                            },
+                                        }
+                                    };
+                                    let (w, h) = shaper.measure(
+                                        text.as_str(),
+                                        *font_size_px,
+                                        available_width,
+                                    );
+                                    let extra = if *trailing_space {
+                                        shaper.measure(" ", *font_size_px, None).0
+                                    } else {
+                                        0.0
+                                    };
+                                    // Round the intrinsic width up: taffy
+                                    // rounds final boxes to integer pixels
+                                    // (cumulative rounding can shave just
+                                    // under 1px), and the display list
+                                    // re-shapes text at the rounded box
+                                    // width. A shrunk box would re-wrap a
+                                    // line layout fit on one line (e.g.
+                                    // the last word of a language link
+                                    // dropping to its own line). An
+                                    // integer measure survives rounding
+                                    // unchanged.
+                                    ((w + extra).ceil(), h)
+                                }
                             }
                             _ => (0.0, 0.0),
                         };
