@@ -536,12 +536,17 @@ fn hittable(rect: Rect) -> bool {
 /// `"#12 div"`, `"[12] div"`). Lines without a leading numeric token are
 /// decorative.
 fn devtools_node_id(line: &str) -> Option<NodeId> {
-    let token = line.split_whitespace().next()?;
-    let digits = token.trim_matches(|ch: char| matches!(ch, '#' | ':' | '[' | ']'));
-    if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
-        return None;
+    fn parse(token: &str) -> Option<NodeId> {
+        let digits = token.trim_matches(|ch: char| matches!(ch, '#' | ':' | '[' | ']'));
+        if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u64>().ok().map(NodeId::new)
     }
-    digits.parse::<u64>().ok().map(NodeId::new)
+    line.split_whitespace()
+        .next()
+        .and_then(parse)
+        .or_else(|| line.rsplit_once('[').and_then(|(_, rest)| parse(rest)))
 }
 
 /// Returns true for headers whose values must never be rendered.

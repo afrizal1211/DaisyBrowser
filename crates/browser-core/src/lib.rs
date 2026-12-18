@@ -77,6 +77,19 @@ id_type!(
     ResourceId,
     "Identifier of a decoded/external resource (image, favicon)."
 );
+id_type!(
+    ContainerId,
+    "Multi-account container identifier (0 is the default profile)."
+);
+
+impl ContainerId {
+    /// Default container/profile.
+    pub const DEFAULT: Self = Self(0);
+    /// Example development profile.
+    pub const DEV: Self = Self(1);
+    /// Example work profile.
+    pub const WORK: Self = Self(2);
+}
 
 /// 8-bit-per-channel RGBA color, non-premultiplied.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -293,6 +306,18 @@ pub struct ResourceLimits {
     pub max_css_rules: usize,
     /// Maximum CSS nesting depth.
     pub max_css_nesting_depth: usize,
+    /// Maximum UserCSS source bytes.
+    pub max_usercss_bytes: usize,
+    /// Maximum userscript source bytes.
+    pub max_userscript_bytes: usize,
+    /// Maximum tracker/filter rules loaded.
+    pub max_filter_rules: usize,
+    /// Maximum encrypted sync bundle bytes.
+    pub max_sync_bundle_bytes: usize,
+    /// Maximum page export bytes.
+    pub max_export_bytes: usize,
+    /// Maximum DoH response bytes.
+    pub max_doh_response_bytes: usize,
 }
 
 impl Default for ResourceLimits {
@@ -307,6 +332,12 @@ impl Default for ResourceLimits {
             max_css_bytes: 4 * 1024 * 1024,
             max_css_rules: 50_000,
             max_css_nesting_depth: 64,
+            max_usercss_bytes: 1024 * 1024,
+            max_userscript_bytes: 1024 * 1024,
+            max_filter_rules: 50_000,
+            max_sync_bundle_bytes: 32 * 1024 * 1024,
+            max_export_bytes: 16 * 1024 * 1024,
+            max_doh_response_bytes: 1024 * 1024,
         }
     }
 }
@@ -508,6 +539,14 @@ pub struct UiPreferences {
     pub blocker_enabled: bool,
     /// Custom keybinding overrides (action name to key chord).
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// Show the vertical tab rail.
+    pub vertical_tabs: bool,
+    /// Enable split view.
+    pub split_view_enabled: bool,
+    /// Adapt glass text scrim to the background.
+    pub auto_contrast_scrim: bool,
+    /// Idle seconds before a background tab is hibernated.
+    pub hibernation_idle_secs: u64,
 }
 
 impl Default for UiPreferences {
@@ -524,6 +563,10 @@ impl Default for UiPreferences {
             download_dir: String::new(),
             blocker_enabled: true,
             keybindings: std::collections::BTreeMap::new(),
+            vertical_tabs: false,
+            split_view_enabled: false,
+            auto_contrast_scrim: true,
+            hibernation_idle_secs: 900,
         }
     }
 }
@@ -943,6 +986,151 @@ pub enum PermissionKind {
     ExternalScheme,
     /// Confirm a download.
     Download,
+}
+
+/// String whose `Debug` output is always redacted.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Wraps a secret.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Exposes the secret to the code that needs it.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns true when no secret is stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Per-origin user preferences.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SitePrefs {
+    /// Allow page scripts on this origin.
+    pub js_enabled: bool,
+    /// Tracker blocker on this origin.
+    pub blocker_enabled: bool,
+    /// Per-site zoom override (percent).
+    pub zoom_override: Option<f32>,
+    /// Per-site theme override (dark flag).
+    pub theme_override: Option<bool>,
+    /// Apply registered UserCSS.
+    pub usercss_enabled: bool,
+    /// Run registered userscripts.
+    pub userscript_enabled: bool,
+}
+
+impl Default for SitePrefs {
+    fn default() -> Self {
+        Self {
+            js_enabled: true,
+            blocker_enabled: true,
+            zoom_override: None,
+            theme_override: None,
+            usercss_enabled: true,
+            userscript_enabled: true,
+        }
+    }
+}
+
+/// Lightweight tab lifecycle metadata.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum TabLifecycleState {
+    /// Visible and active.
+    #[default]
+    Active,
+    /// Alive but not visible.
+    Background,
+    /// Resources released; only restore metadata kept.
+    Hibernated {
+        /// Last URL.
+        url: Url,
+        /// Last title.
+        title: String,
+        /// Last scroll offset.
+        scroll_y: f32,
+        /// Container profile.
+        container_id: ContainerId,
+    },
+}
+
+/// One configured external viewer command. Never interpreted by a shell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandoffCommand {
+    /// Executable path or name.
+    pub executable: std::path::PathBuf,
+    /// Fixed argument prefix.
+    pub args: Vec<String>,
+}
+
+/// External-scheme handoff policy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandoffPolicy {
+    /// Schemes that may be handed off.
+    pub allowed_schemes: Vec<String>,
+    /// User-configured viewer commands.
+    pub commands: Vec<HandoffCommand>,
+}
+
+impl Default for HandoffPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_schemes: vec!["http".to_owned(), "https".to_owned()],
+            commands: Vec::new(),
+        }
+    }
+}
+
+/// Proxy protocol.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ProxyScheme {
+    /// HTTP CONNECT proxy.
+    Http,
+    /// SOCKS5 proxy.
+    Socks5,
+}
+
+/// Optional proxy rule for a container/domain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProxyConfig {
+    /// Proxy protocol.
+    pub scheme: ProxyScheme,
+    /// Proxy host.
+    pub host: String,
+    /// Proxy port.
+    pub port: u16,
+    /// Optional user name.
+    pub username: Option<String>,
+    /// Optional password, redacted from `Debug`.
+    pub password: Option<SecretString>,
+    /// Domains this rule applies to; empty means the whole container.
+    pub domains: Vec<String>,
+}
+
+/// DNS-over-HTTPS configuration.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DohConfig {
+    /// HTTPS resolver endpoint; `None` disables DoH.
+    pub endpoint: Option<Url>,
+    /// Per-query timeout in milliseconds.
+    pub timeout_ms: u64,
+    /// Maximum response body bytes.
+    pub max_response_bytes: usize,
 }
 
 /// Minimal mutable state for one form control.

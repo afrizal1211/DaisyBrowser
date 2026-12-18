@@ -13,9 +13,12 @@ use thiserror::Error;
 
 /// Internal arena construction helpers.
 pub(crate) mod builder;
+/// Offline Markdown/single-file HTML export (Phase 12).
+pub mod export;
 /// Tolerant HTML parser producing [`Document`] trees.
 pub mod parser;
 
+pub use export::{export_document, ExportFormat};
 pub use parser::Html5Parser;
 
 /// Errors reported by DOM construction and parsing.
@@ -35,6 +38,11 @@ pub enum DomError {
     },
     #[error("HTML parse failed: {0}")]
     Parse(String),
+    #[error("export limit exceeded: maximum {max} bytes")]
+    ExportLimitExceeded {
+        /// Configured maximum.
+        max: usize,
+    },
 }
 
 /// Data carried by an element node.

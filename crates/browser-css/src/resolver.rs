@@ -1,8 +1,9 @@
 //! Cascade style resolver.
 //!
-//! Rank order (low to high): author normal (0), inline normal (1),
-//! author `!important` (2), inline `!important` (3). Within a rank,
-//! higher specificity wins, then later source order wins.
+//! Rank order (low to high): user-agent normal, author normal, user
+//! normal, inline author normal, author `!important`, user
+//! `!important`, inline author `!important`, user-agent `!important`.
+//! Within a rank, higher specificity wins, then later source order wins.
 //!
 //! Custom properties (`--name`) cascade per element and are expanded in
 //! `var()` references before a value is applied. They are not inherited
@@ -15,10 +16,30 @@ use browser_core::{Color, DomTree, NodeId, NodeKind};
 use crate::{
     AlignItems, BoxSizing, ComputedStyle, Cursor, Display, ElementSignature, FlexDirection,
     FontWeight, JustifyContent, LengthValue, MediaContext, Overflow, Position, Specificity,
-    StyleMap, StyleResolver, Stylesheet, TextAlign, TextDecoration, WhiteSpace,
+    StyleMap, StyleOrigin, StyleResolver, Stylesheet, TextAlign, TextDecoration, WhiteSpace,
 };
 
 const MAX_CACHED_SELECTORS: usize = 4096;
+
+/// Cascade rank for one declaration; higher wins.
+///
+/// Normal order: user agent (0), author (1), user (2), inline author (3).
+/// Important order: author (4), user (5), inline author (6), user agent (7).
+/// UserCSS therefore beats page rules while inline author declarations
+/// stay on top, matching the Phase 12 contract.
+fn cascade_rank(origin: StyleOrigin, important: bool, inline: bool) -> u8 {
+    if inline {
+        return if important { 6 } else { 3 };
+    }
+    match (origin, important) {
+        (StyleOrigin::UserAgent, false) => 0,
+        (StyleOrigin::Author, false) => 1,
+        (StyleOrigin::User, false) => 2,
+        (StyleOrigin::Author, true) => 4,
+        (StyleOrigin::User, true) => 5,
+        (StyleOrigin::UserAgent, true) => 7,
+    }
+}
 
 /// Standard cascade resolver.
 #[derive(Default)]
@@ -129,6 +150,20 @@ impl CascadeResolver {
             }
             "strong" | "b" => {
                 style.font_weight = FontWeight::Bold;
+            }
+            "ruby" => {
+                style.display = Display::Inline;
+                style.text_align = TextAlign::Center;
+            }
+            "rt" => {
+                style.display = Display::Inline;
+                style.font_size = LengthValue::Em(0.5);
+                style.text_align = TextAlign::Center;
+                style.white_space = WhiteSpace::Nowrap;
+            }
+            "rp" => {
+                // Fallback parentheses are hidden when ruby is supported.
+                style.display = Display::None;
             }
             _ => {}
         }
@@ -556,7 +591,7 @@ impl CascadeResolver {
                     for expanded in crate::value::expand_declaration(declaration) {
                         let (value, important) = crate::value::split_important(&expanded.value);
                         candidates.push(Candidate {
-                            rank: if important { 2 } else { 0 },
+                            rank: cascade_rank(sheet.origin(), important, false),
                             specificity: rule.specificity,
                             order: rule_order,
                             sequence,
@@ -572,7 +607,7 @@ impl CascadeResolver {
             for expanded in crate::value::expand_declaration(declaration) {
                 let (value, important) = crate::value::split_important(&expanded.value);
                 candidates.push(Candidate {
-                    rank: if important { 3 } else { 1 },
+                    rank: cascade_rank(StyleOrigin::Author, important, true),
                     specificity: Specificity::new(0, 0, 0),
                     order: counter,
                     sequence,
@@ -1222,5 +1257,60 @@ mod tests {
         // :nth-child is more specific than :hover? Both are (0,1,1);
         // later source order wins, so green.
         assert_eq!(interactive.color, Color::from_rgba(0, 128, 0, 255));
+    }
+
+    #[test]
+    fn user_origin_beats_author_but_not_inline_author() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let element = ElementSignature {
+            tag: "p".to_owned(),
+            ..ElementSignature::default()
+        };
+        let author = parse("p { color: red }");
+        let user = parse("p { color: green }").with_origin(StyleOrigin::User);
+        let sheets = vec![author, user];
+        let resolver = CascadeResolver::new();
+        let style = resolver.resolve_with_ancestors(&element, &[], &sheets, &ctx);
+        assert_eq!(style.color, Color::from_rgba(0, 128, 0, 255));
+
+        let mut inline = element;
+        inline.inline_declarations.push(Declaration {
+            property: "color".to_owned(),
+            value: "blue".to_owned(),
+        });
+        let style = resolver.resolve_with_ancestors(&inline, &[], &sheets, &ctx);
+        assert_eq!(style.color, Color::from_rgba(0, 0, 255, 255));
+    }
+
+    #[test]
+    fn ruby_ua_defaults_are_stable() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let resolve = |tag: &str| {
+            let element = ElementSignature {
+                tag: tag.to_owned(),
+                ..ElementSignature::default()
+            };
+            CascadeResolver::new().resolve_with_ancestors(&element, &[], &[], &ctx)
+        };
+        let ruby = resolve("ruby");
+        assert_eq!(ruby.display, Display::Inline);
+        assert_eq!(ruby.text_align, TextAlign::Center);
+        let rt = resolve("rt");
+        assert_eq!(rt.display, Display::Inline);
+        assert_eq!(rt.font_size, LengthValue::Em(0.5));
+        assert_eq!(rt.white_space, WhiteSpace::Nowrap);
+        let rp = resolve("rp");
+        assert_eq!(rp.display, Display::None);
+
+        // Malformed or nested tags only feed string matching.
+        for tag in ["", "ruby<rt>", "rt rp", "ruby ruby rt rp", "ＲＵＢＹ"] {
+            let _ = resolve(tag);
+        }
+        let parent = resolve("rt");
+        let child = ElementSignature {
+            tag: "rt".to_owned(),
+            ..ElementSignature::default()
+        };
+        let _ = CascadeResolver::new().resolve_inheriting(&child, &[], Some(&parent), &[], &ctx);
     }
 }

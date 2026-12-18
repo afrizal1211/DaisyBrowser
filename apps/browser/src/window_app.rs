@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 
 use browser_core::async_rt::{bounded_channel, BoundedReceiver, BoundedSender};
 use browser_core::{
-    Bookmark, CancellationToken, DomTree, HistoryEntry, NavEvent, NodeId, Origin, Rect,
-    ResourceLimits, Size, TabId, TabIdGenerator, TabMode, UiPreferences, Url,
+    Bookmark, CancellationToken, ContainerId, DomTree, HandoffCommand, HandoffPolicy, HistoryEntry,
+    NavEvent, NodeId, Origin, PermissionKind, Rect, ResourceLimits, SitePrefs, Size, TabId,
+    TabIdGenerator, TabMode, UiPreferences, Url,
 };
 use browser_css::{MediaContext, StyleMap};
 use browser_dom::HtmlParser as _;
@@ -53,6 +54,13 @@ enum WorkerCommand {
 struct WorkerTab {
     history: Vec<Url>,
     index: usize,
+}
+
+struct HibernatedTab {
+    url: Url,
+    title: String,
+    scroll_y: f32,
+    container_id: ContainerId,
 }
 
 struct LoadedPage {
@@ -1374,6 +1382,26 @@ fn form_ancestor(doc: &browser_dom::Document, node: NodeId) -> Option<NodeId> {
     None
 }
 
+fn is_media_url(url: &Url) -> bool {
+    let extension = url
+        .path()
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    matches!(
+        extension.as_deref(),
+        Some("mp4" | "webm" | "mkv" | "mp3" | "m4a" | "ogg" | "wav" | "mov" | "avi")
+    )
+}
+
+fn handoff_argv(command: &HandoffCommand, url: &Url) -> Vec<String> {
+    let mut argv = Vec::new();
+    argv.push(command.executable.to_string_lossy().into_owned());
+    argv.extend(command.args.iter().cloned());
+    argv.push("--".to_owned());
+    argv.push(url.to_string());
+    argv
+}
+
 fn file_navigation_allowed(document_url: &Url, target: &Url) -> bool {
     target.scheme() != "file" || document_url.scheme() == "file"
 }
@@ -1420,6 +1448,12 @@ struct AppDelegate {
     last_find_active: usize,
     find_matches: Vec<NodeId>,
     private_tabs: BTreeSet<TabId>,
+    last_active: BTreeMap<TabId, std::time::Instant>,
+    hibernated: BTreeMap<TabId, HibernatedTab>,
+    pending_restore_scroll: Option<(TabId, f32)>,
+    pending_handoff: Option<Url>,
+    handoff_policy: HandoffPolicy,
+    site_prefs: BTreeMap<Origin, SitePrefs>,
 }
 
 impl AppDelegate {
@@ -1461,6 +1495,12 @@ impl AppDelegate {
             last_find_active: 0,
             find_matches: Vec::new(),
             private_tabs: BTreeSet::new(),
+            last_active: BTreeMap::new(),
+            hibernated: BTreeMap::new(),
+            pending_restore_scroll: None,
+            pending_handoff: None,
+            handoff_policy: HandoffPolicy::default(),
+            site_prefs: BTreeMap::new(),
         }
     }
 
@@ -1508,6 +1548,9 @@ impl AppDelegate {
         let Some(page) = self.pages.get(&tab) else {
             return;
         };
+        if !self.js_enabled_for(&page.base_url) {
+            return;
+        }
         let Some(engine_arc) = page.engine.as_ref().map(Arc::clone) else {
             return;
         };
@@ -1626,6 +1669,95 @@ impl AppDelegate {
         }
     }
 
+    fn js_enabled_for(&self, url: &Url) -> bool {
+        match Origin::from_url(url) {
+            Some(origin) => self
+                .site_prefs
+                .get(&origin)
+                .map(|prefs| prefs.js_enabled)
+                .unwrap_or(true),
+            None => true,
+        }
+    }
+
+    fn hibernate_idle_tabs(&mut self, state: &UiState) {
+        let idle = std::time::Duration::from_secs(self.preferences.hibernation_idle_secs.max(5));
+        let now = std::time::Instant::now();
+        if state.security().permission.is_some() || state.daily().download_status.is_some() {
+            return;
+        }
+        let candidates: Vec<TabId> = self
+            .pages
+            .keys()
+            .copied()
+            .filter(|tab| Some(*tab) != self.current_tab)
+            .collect();
+        for tab in candidates {
+            let idle_enough = self
+                .last_active
+                .get(&tab)
+                .map(|last| now.duration_since(*last) >= idle)
+                .unwrap_or(true);
+            if !idle_enough {
+                continue;
+            }
+            let dirty_form = match self.pages.get(&tab) {
+                Some(page) => match page.document.lock() {
+                    Ok(doc) => doc
+                        .form_state()
+                        .controls
+                        .values()
+                        .any(|control| !control.input_value.is_empty() || control.checked),
+                    Err(poison) => poison
+                        .into_inner()
+                        .form_state()
+                        .controls
+                        .values()
+                        .any(|control| !control.input_value.is_empty() || control.checked),
+                },
+                None => false,
+            };
+            if dirty_form {
+                continue;
+            }
+            if let Some(page) = self.pages.remove(&tab) {
+                page.js_token.cancel();
+                self.hibernated.insert(
+                    tab,
+                    HibernatedTab {
+                        url: page.base_url,
+                        title: page.title,
+                        scroll_y: page.surface.scroll.offset_y,
+                        container_id: ContainerId::DEFAULT,
+                    },
+                );
+            }
+        }
+    }
+
+    fn handoff(&self, url: &Url) -> Result<(), String> {
+        if !self
+            .handoff_policy
+            .allowed_schemes
+            .iter()
+            .any(|scheme| scheme.eq_ignore_ascii_case(url.scheme()))
+        {
+            return Err(format!("scheme not allowed: {}", url.scheme()));
+        }
+        let Some(command) = self.handoff_policy.commands.first() else {
+            return Err("no handoff command configured".to_owned());
+        };
+        let argv = handoff_argv(command, url);
+        let Some((executable, args)) = argv.split_first() else {
+            return Err("empty handoff command".to_owned());
+        };
+        std::process::Command::new(executable)
+            .args(args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("handoff failed: {err}"))
+    }
+
     fn mark_current_dirty(&mut self) {
         if let Some(tab) = self.current_tab {
             if let Some(page) = self.pages.get_mut(&tab) {
@@ -1710,10 +1842,10 @@ impl AppDelegate {
                     browser_dom::NodePayload::Document => "#document".to_owned(),
                 };
                 lines.push(format!(
-                    "{}{} [{}]",
+                    "{} {}{}",
+                    id.get(),
                     "  ".repeat(depth.min(20)),
-                    label,
-                    id.get()
+                    label
                 ));
             }
             let mut children = doc.child_ids(id);
@@ -2021,6 +2153,10 @@ impl WindowDelegate for AppDelegate {
         let Some(url) = resolve_href(&doc_guard, node, &base_url) else {
             return;
         };
+        if is_media_url(&url) && !self.handoff_policy.commands.is_empty() {
+            self.pending_handoff = Some(url);
+            return;
+        }
         // Web content may not pivot into the local filesystem. Address-bar
         // navigation stays user-initiated and a file:// document may keep
         // navigating within file://.
@@ -2261,7 +2397,16 @@ impl WindowDelegate for AppDelegate {
                 if state.security().permission == Some(*kind) {
                     state.security_mut().permission = None;
                 }
-                let _ = allow;
+                if *kind == PermissionKind::ExternalScheme {
+                    let pending = self.pending_handoff.take();
+                    if *allow {
+                        if let Some(url) = pending {
+                            if let Err(err) = self.handoff(&url) {
+                                eprintln!("browser: external handoff failed: {err}");
+                            }
+                        }
+                    }
+                }
             }
             UiAction::ReloadCrashedTab => {
                 state.security_mut().tab_crashed = false;
@@ -2271,7 +2416,22 @@ impl WindowDelegate for AppDelegate {
                     }
                 }
             }
-            UiAction::ActivateTab { .. } => {
+            UiAction::ActivateTab { tab } => {
+                self.last_active.insert(*tab, std::time::Instant::now());
+                if let Some(meta) = self.hibernated.remove(tab) {
+                    self.pending_restore_scroll = Some((*tab, meta.scroll_y));
+                    state.set_tab_title(*tab, meta.title);
+                    eprintln!(
+                        "browser: restoring tab {tab} from container {}",
+                        meta.container_id
+                    );
+                    if let Err(err) = self
+                        .transport
+                        .dispatch(&UiAction::Navigate { url: meta.url })
+                    {
+                        eprintln!("browser: hibernated tab restore failed: {err}");
+                    }
+                }
                 self.sync_security_from_active_tab(state);
             }
             UiAction::ZoomIn => {
@@ -2339,6 +2499,9 @@ impl WindowDelegate for AppDelegate {
 
     fn tick(&mut self, state: &mut UiState) {
         self.scroller.tick(&self.clock);
+        if self.pending_handoff.is_some() && state.security().permission.is_none() {
+            state.security_mut().permission = Some(PermissionKind::ExternalScheme);
+        }
         loop {
             match self.event_rx.try_recv() {
                 Ok(NavEvent::Committed { tab, url, .. }) => {
@@ -2376,6 +2539,13 @@ impl WindowDelegate for AppDelegate {
             let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
             self.scroller.set_max_offset(max);
             let tab = page.surface.tab;
+            self.last_active.insert(tab, std::time::Instant::now());
+            if let Some((pending_tab, offset)) = self.pending_restore_scroll {
+                if pending_tab == tab {
+                    self.pending_restore_scroll = None;
+                    self.scroller.scroll_to(offset);
+                }
+            }
             // Sync UiState with the worker tab so tab switching in the
             // chrome matches the page being shown. Worker and UI tab id
             // spaces can diverge after Ctrl+T; the worker id wins for
@@ -2460,6 +2630,7 @@ impl WindowDelegate for AppDelegate {
             }
         }
         self.drain_devtools(state);
+        self.hibernate_idle_tabs(state);
         self.refresh_find(state);
         self.persist_session(state);
     }
@@ -3221,6 +3392,35 @@ mod stop_regression_tests {
             .pending
             .iter()
             .any(|cmd| matches!(cmd, WorkerCommand::ReloadActive)));
+    }
+
+    #[test]
+    fn handoff_argv_is_shell_free_and_terminates_flags() {
+        let Ok(url) = Url::parse("https://example.com/-rf") else {
+            return;
+        };
+        let command = HandoffCommand {
+            executable: PathBuf::from("mpv"),
+            args: vec!["--no-config".to_owned()],
+        };
+        let argv = handoff_argv(&command, &url);
+        assert_eq!(argv[0], "mpv");
+        assert_eq!(argv[1], "--no-config");
+        assert_eq!(argv[2], "--");
+        assert_eq!(argv[3], "https://example.com/-rf");
+        assert!(!argv.iter().any(|arg| arg == "sh" || arg == "cmd"));
+    }
+
+    #[test]
+    fn media_url_detection_uses_known_extensions() {
+        let Ok(video) = Url::parse("https://example.com/clip.MP4") else {
+            return;
+        };
+        let Ok(page) = Url::parse("https://example.com/index.html") else {
+            return;
+        };
+        assert!(is_media_url(&video));
+        assert!(!is_media_url(&page));
     }
 
     #[test]

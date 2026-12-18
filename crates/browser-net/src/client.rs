@@ -12,16 +12,17 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use browser_core::{
-    CancellationToken, CspPolicy, DownloadEvent, DownloadId, DownloadObserver, DownloadProgress,
-    DownloadRequest, FetchRequest, FetchResponse, HttpMethod, Origin, ResourceLimits, TabId,
-    TabMode, Url,
+    CancellationToken, ContainerId, CspPolicy, DohConfig, DownloadEvent, DownloadId,
+    DownloadObserver, DownloadProgress, DownloadRequest, FetchRequest, FetchResponse, HttpMethod,
+    Origin, ResourceLimits, TabId, TabMode, Url,
 };
 use futures_util::StreamExt;
 
-use super::blocker::{BlockerResource, HostBlocker};
-use super::cache::ByteLruCache;
+use super::blocker::{BlockerResource, HostBlocker, RuleOutcome};
+use super::cache::{ByteLruCache, PartitionedCache};
 use super::cookie_jar::TabCookieJars;
 use super::cors::{
     build_preflight_request, cors_check_preflight, cors_check_response, is_simple_request,
@@ -241,6 +242,679 @@ async fn validate_page_target(
     Ok(pinned)
 }
 
+/// How a DoH endpoint carries queries.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DohFormat {
+    /// JSON API (`application/dns-json`, GET).
+    #[default]
+    Json,
+    /// Wire format (`application/dns-message`, POST).
+    Wire,
+}
+
+const MAX_DOH_JSON_DEPTH: usize = 32;
+const MAX_DOH_JSON_NODES: usize = 100_000;
+const MAX_DOH_ADDRESSES: usize = 64;
+const MAX_DOH_ANSWERS: usize = 256;
+
+static NEXT_DOH_QUERY_ID: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+
+/// HTTPS DNS-over-HTTPS resolver.
+///
+/// Only `https` endpoints are accepted; the production transport
+/// ([`super::reqwest_transport::ReqwestTransport`]) uses rustls with
+/// certificate verification. Responses are bounded by the configured
+/// timeout and byte cap before parsing.
+pub struct DohResolver {
+    endpoint: Url,
+    format: DohFormat,
+    timeout: Duration,
+    max_response_bytes: usize,
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl DohResolver {
+    /// Builds a resolver from `config`, or `None` when DoH is disabled.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] when the endpoint is not a credential-free
+    /// HTTPS URL.
+    pub fn new(
+        config: &DohConfig,
+        limits: &ResourceLimits,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<Option<Self>, NetError> {
+        let Some(endpoint) = &config.endpoint else {
+            return Ok(None);
+        };
+        validate_http_url(endpoint)?;
+        if endpoint.scheme() != "https" {
+            return Err(NetError::UnsupportedScheme(endpoint.scheme().to_owned()));
+        }
+        let configured_timeout = if config.timeout_ms == 0 {
+            limits.request_timeout
+        } else {
+            Duration::from_millis(config.timeout_ms)
+        };
+        let timeout = if limits.request_timeout.is_zero() {
+            configured_timeout
+        } else {
+            configured_timeout.min(limits.request_timeout)
+        };
+        let configured_max = if config.max_response_bytes == 0 {
+            limits.max_doh_response_bytes
+        } else {
+            config.max_response_bytes
+        };
+        let max_response_bytes = configured_max.min(limits.max_doh_response_bytes);
+        Ok(Some(Self {
+            endpoint: endpoint.clone(),
+            format: DohFormat::Json,
+            timeout,
+            max_response_bytes,
+            transport,
+        }))
+    }
+
+    /// Selects the payload format (JSON by default).
+    #[must_use]
+    pub fn with_format(mut self, format: DohFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Payload format in use.
+    #[must_use]
+    pub const fn format(&self) -> DohFormat {
+        self.format
+    }
+
+    /// Per-query timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Maximum accepted response body size.
+    #[must_use]
+    pub const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
+
+    /// Resolves `host` to A and AAAA addresses.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] for transport/timeout/size failures and for
+    /// malformed payloads. No system-DNS fallback happens here: when DoH
+    /// is configured it is authoritative.
+    pub async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, NetError> {
+        let host = host.trim().trim_end_matches('.');
+        if host.is_empty() {
+            return Err(NetError::InvalidUrl("empty DoH host".to_owned()));
+        }
+        let bare_host = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = bare_host.parse::<IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        let mut addresses: Vec<IpAddr> = Vec::new();
+        for qtype in [1u16, 28u16] {
+            for ip in self.query(bare_host, qtype).await? {
+                if addresses.contains(&ip) {
+                    continue;
+                }
+                if addresses.len() >= MAX_DOH_ADDRESSES {
+                    return Err(NetError::Transport("too many DoH addresses".to_owned()));
+                }
+                addresses.push(ip);
+            }
+        }
+        if addresses.is_empty() {
+            return Err(NetError::Transport(format!(
+                "DoH returned no addresses for {bare_host}"
+            )));
+        }
+        Ok(addresses)
+    }
+
+    async fn query(&self, host: &str, qtype: u16) -> Result<Vec<IpAddr>, NetError> {
+        let (request, wire_id) = match self.format {
+            DohFormat::Json => {
+                let mut url = self.endpoint.clone();
+                url.query_pairs_mut()
+                    .append_pair("name", host)
+                    .append_pair("type", if qtype == 1 { "A" } else { "AAAA" });
+                let mut request = FetchRequest::get(url);
+                request
+                    .headers
+                    .push(("Accept".to_owned(), "application/dns-json".to_owned()));
+                (request, None)
+            }
+            DohFormat::Wire => {
+                let id = NEXT_DOH_QUERY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let body = build_dns_query(host, qtype, id)?;
+                let request = FetchRequest {
+                    url: self.endpoint.clone(),
+                    method: HttpMethod::Post,
+                    headers: vec![
+                        (
+                            "Content-Type".to_owned(),
+                            "application/dns-message".to_owned(),
+                        ),
+                        ("Accept".to_owned(), "application/dns-message".to_owned()),
+                    ],
+                    body: Some(body),
+                };
+                (request, Some(id))
+            }
+        };
+        let raw = tokio::time::timeout(self.timeout, self.transport.fetch(request))
+            .await
+            .map_err(|_| NetError::Timeout(self.timeout))??;
+        if !(200..=299).contains(&raw.status) {
+            return Err(NetError::Transport(format!(
+                "DoH endpoint returned HTTP status {}",
+                raw.status
+            )));
+        }
+        if raw.body.len() > self.max_response_bytes {
+            return Err(NetError::ResponseTooLarge {
+                max: self.max_response_bytes,
+            });
+        }
+        match self.format {
+            DohFormat::Json => {
+                let root = JsonParser::new(&raw.body).parse()?;
+                json_doh_addresses(&root)
+            }
+            DohFormat::Wire => {
+                let id = wire_id
+                    .ok_or_else(|| NetError::Transport("missing DoH query id".to_owned()))?;
+                let (rcode, addresses) = parse_doh_wire(&raw.body, id)?;
+                match rcode {
+                    0 => Ok(addresses),
+                    3 => Ok(Vec::new()),
+                    other => Err(NetError::Transport(format!(
+                        "DoH server returned DNS error code {other}"
+                    ))),
+                }
+            }
+        }
+    }
+}
+
+fn doh_json_error(reason: &str) -> NetError {
+    NetError::Transport(format!("invalid DoH JSON: {reason}"))
+}
+
+#[derive(Debug)]
+enum JsonValue {
+    Null,
+    Bool,
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    nodes: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            nodes: 0,
+        }
+    }
+
+    fn parse(mut self) -> Result<JsonValue, NetError> {
+        let value = self.parse_value(0)?;
+        self.skip_ws();
+        if self.pos == self.bytes.len() {
+            Ok(value)
+        } else {
+            Err(doh_json_error("trailing data"))
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(byte) = self.bytes.get(self.pos).copied() {
+            if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, NetError> {
+        if depth > MAX_DOH_JSON_DEPTH {
+            return Err(doh_json_error("nesting too deep"));
+        }
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > MAX_DOH_JSON_NODES {
+            return Err(doh_json_error("too many values"));
+        }
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b't') => {
+                self.expect_literal(b"true")?;
+                Ok(JsonValue::Bool)
+            }
+            Some(b'f') => {
+                self.expect_literal(b"false")?;
+                Ok(JsonValue::Bool)
+            }
+            Some(b'n') => {
+                self.expect_literal(b"null")?;
+                Ok(JsonValue::Null)
+            }
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            _ => Err(doh_json_error("unexpected token")),
+        }
+    }
+
+    fn expect_literal(&mut self, literal: &[u8]) -> Result<(), NetError> {
+        let end = self.pos.saturating_add(literal.len());
+        if self.bytes.get(self.pos..end) == Some(literal) {
+            self.pos = end;
+            Ok(())
+        } else {
+            Err(doh_json_error("invalid literal"))
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, NetError> {
+        self.pos = self.pos.saturating_add(1);
+        let mut fields: Vec<(String, JsonValue)> = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos).copied() == Some(b'}') {
+            self.pos = self.pos.saturating_add(1);
+            return Ok(JsonValue::Object(fields));
+        }
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos).copied() != Some(b'"') {
+                return Err(doh_json_error("object key must be a string"));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos).copied() != Some(b':') {
+                return Err(doh_json_error("missing colon"));
+            }
+            self.pos = self.pos.saturating_add(1);
+            let value = self.parse_value(depth.saturating_add(1))?;
+            fields.push((key, value));
+            self.skip_ws();
+            match self.bytes.get(self.pos).copied() {
+                Some(b',') => self.pos = self.pos.saturating_add(1),
+                Some(b'}') => {
+                    self.pos = self.pos.saturating_add(1);
+                    return Ok(JsonValue::Object(fields));
+                }
+                _ => return Err(doh_json_error("expected , or }")),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, NetError> {
+        self.pos = self.pos.saturating_add(1);
+        let mut items: Vec<JsonValue> = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos).copied() == Some(b']') {
+            self.pos = self.pos.saturating_add(1);
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            let value = self.parse_value(depth.saturating_add(1))?;
+            items.push(value);
+            self.skip_ws();
+            match self.bytes.get(self.pos).copied() {
+                Some(b',') => self.pos = self.pos.saturating_add(1),
+                Some(b']') => {
+                    self.pos = self.pos.saturating_add(1);
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(doh_json_error("expected , or ]")),
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, NetError> {
+        let start = self.pos;
+        while let Some(byte) = self.bytes.get(self.pos).copied() {
+            if byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E') {
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let slice = self.bytes.get(start..self.pos).unwrap_or_default();
+        let text = std::str::from_utf8(slice).map_err(|_| doh_json_error("invalid number"))?;
+        if text.is_empty() || !text.bytes().any(|byte| byte.is_ascii_digit()) {
+            return Err(doh_json_error("invalid number"));
+        }
+        Ok(JsonValue::Number(text.to_owned()))
+    }
+
+    fn parse_string(&mut self) -> Result<String, NetError> {
+        if self.bytes.get(self.pos).copied() != Some(b'"') {
+            return Err(doh_json_error("expected string"));
+        }
+        self.pos = self.pos.saturating_add(1);
+        let mut out = String::new();
+        loop {
+            let byte = self
+                .bytes
+                .get(self.pos)
+                .copied()
+                .ok_or_else(|| doh_json_error("unterminated string"))?;
+            match byte {
+                b'"' => {
+                    self.pos = self.pos.saturating_add(1);
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos = self.pos.saturating_add(1);
+                    let escape = self
+                        .bytes
+                        .get(self.pos)
+                        .copied()
+                        .ok_or_else(|| doh_json_error("unterminated escape"))?;
+                    self.pos = self.pos.saturating_add(1);
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let first = self.hex4()?;
+                            let code = if (0xd800..=0xdbff).contains(&first) {
+                                if self.bytes.get(self.pos).copied() == Some(b'\\')
+                                    && self.bytes.get(self.pos.saturating_add(1)).copied()
+                                        == Some(b'u')
+                                {
+                                    self.pos = self.pos.saturating_add(2);
+                                    let second = self.hex4()?;
+                                    if (0xdc00..=0xdfff).contains(&second) {
+                                        0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                                    } else {
+                                        0xfffd
+                                    }
+                                } else {
+                                    0xfffd
+                                }
+                            } else if (0xdc00..=0xdfff).contains(&first) {
+                                0xfffd
+                            } else {
+                                first
+                            };
+                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return Err(doh_json_error("invalid escape")),
+                    }
+                }
+                byte if byte < 0x20 => {
+                    return Err(doh_json_error("control byte in string"));
+                }
+                _ => {
+                    // Decode one UTF-8 scalar at a time: re-scanning the
+                    // whole remainder per character would be quadratic.
+                    let width = match byte {
+                        0x00..=0x7f => 1,
+                        0xc2..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf4 => 4,
+                        _ => return Err(doh_json_error("invalid UTF-8")),
+                    };
+                    let end = self.pos.saturating_add(width);
+                    let chunk = self
+                        .bytes
+                        .get(self.pos..end)
+                        .ok_or_else(|| doh_json_error("truncated UTF-8"))?;
+                    let text =
+                        std::str::from_utf8(chunk).map_err(|_| doh_json_error("invalid UTF-8"))?;
+                    let ch = text
+                        .chars()
+                        .next()
+                        .ok_or_else(|| doh_json_error("invalid UTF-8"))?;
+                    out.push(ch);
+                    self.pos = end;
+                }
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, NetError> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let byte = self
+                .bytes
+                .get(self.pos)
+                .copied()
+                .ok_or_else(|| doh_json_error("short unicode escape"))?;
+            let digit = match byte {
+                b'0'..=b'9' => u32::from(byte - b'0'),
+                b'a'..=b'f' => u32::from(byte - b'a') + 10,
+                b'A'..=b'F' => u32::from(byte - b'A') + 10,
+                _ => return Err(doh_json_error("invalid unicode escape")),
+            };
+            value = value.saturating_mul(16).saturating_add(digit);
+            self.pos = self.pos.saturating_add(1);
+        }
+        Ok(value)
+    }
+}
+
+fn json_doh_addresses(root: &JsonValue) -> Result<Vec<IpAddr>, NetError> {
+    let JsonValue::Object(fields) = root else {
+        return Err(doh_json_error("root is not an object"));
+    };
+    let mut status: Option<i64> = None;
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    for (key, value) in fields {
+        match (key.as_str(), value) {
+            ("Status", JsonValue::Number(text)) => status = text.parse::<i64>().ok(),
+            ("Answer", JsonValue::Array(answers)) => {
+                for answer in answers {
+                    let JsonValue::Object(entries) = answer else {
+                        continue;
+                    };
+                    let mut record_type: Option<i64> = None;
+                    let mut data: Option<&str> = None;
+                    for (entry_key, entry_value) in entries {
+                        match (entry_key.as_str(), entry_value) {
+                            ("type", JsonValue::Number(text)) => {
+                                record_type = text.parse::<i64>().ok();
+                            }
+                            ("data", JsonValue::String(text)) => data = Some(text.as_str()),
+                            _ => {}
+                        }
+                    }
+                    if !matches!(record_type, Some(1 | 28)) {
+                        continue;
+                    }
+                    let Some(data) = data else {
+                        continue;
+                    };
+                    let Ok(ip) = data.parse::<IpAddr>() else {
+                        continue;
+                    };
+                    if addresses.contains(&ip) {
+                        continue;
+                    }
+                    if addresses.len() >= MAX_DOH_ADDRESSES {
+                        return Err(NetError::Transport("too many DoH addresses".to_owned()));
+                    }
+                    addresses.push(ip);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(status) = status {
+        if status != 0 && status != 3 {
+            return Err(NetError::Transport(format!(
+                "DoH server returned status {status}"
+            )));
+        }
+    }
+    Ok(addresses)
+}
+
+fn build_dns_query(host: &str, qtype: u16, id: u16) -> Result<Vec<u8>, NetError> {
+    let host = host.trim().trim_end_matches('.');
+    if host.is_empty() || host.len() > 253 {
+        return Err(NetError::InvalidUrl("invalid DoH host".to_owned()));
+    }
+    let mut out = Vec::with_capacity(12 + host.len() + 6);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&[0u8; 6]);
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+            return Err(NetError::InvalidUrl("invalid DoH host label".to_owned()));
+        }
+        let length = u8::try_from(label.len())
+            .map_err(|_| NetError::InvalidUrl("DoH host label too long".to_owned()))?;
+        out.push(length);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    Ok(out)
+}
+
+fn parse_doh_wire(message: &[u8], expected_id: u16) -> Result<(u8, Vec<IpAddr>), NetError> {
+    let [id_hi, id_lo, flags_hi, flags_lo, q_hi, q_lo, a_hi, a_lo, ..] = message else {
+        return Err(NetError::Transport("short DoH wire response".to_owned()));
+    };
+    let id = u16::from_be_bytes([*id_hi, *id_lo]);
+    if id != expected_id {
+        return Err(NetError::Transport("DoH response id mismatch".to_owned()));
+    }
+    let flags = u16::from_be_bytes([*flags_hi, *flags_lo]);
+    if flags & 0x8000 == 0 {
+        return Err(NetError::Transport(
+            "DoH payload is not a response".to_owned(),
+        ));
+    }
+    if flags & 0x0200 != 0 {
+        return Err(NetError::Transport("DoH response is truncated".to_owned()));
+    }
+    let rcode = (flags & 0x000f) as u8;
+    let questions = u16::from_be_bytes([*q_hi, *q_lo]);
+    let answers = u16::from_be_bytes([*a_hi, *a_lo]);
+    let mut pos = 12usize;
+    for _ in 0..questions {
+        pos = skip_dns_name(message, pos)?;
+        pos = pos
+            .checked_add(4)
+            .filter(|end| *end <= message.len())
+            .ok_or_else(|| NetError::Transport("truncated DoH question".to_owned()))?;
+    }
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    for _ in 0..usize::from(answers).min(MAX_DOH_ANSWERS) {
+        pos = skip_dns_name(message, pos)?;
+        let fixed_end = pos.saturating_add(10);
+        let Some([type_hi, type_lo, class_hi, class_lo, _, _, _, _, len_hi, len_lo]) =
+            message.get(pos..fixed_end)
+        else {
+            return Err(NetError::Transport("truncated DoH answer".to_owned()));
+        };
+        let record_type = u16::from_be_bytes([*type_hi, *type_lo]);
+        let class = u16::from_be_bytes([*class_hi, *class_lo]);
+        let length = usize::from(u16::from_be_bytes([*len_hi, *len_lo]));
+        pos = fixed_end;
+        let end = pos
+            .checked_add(length)
+            .filter(|end| *end <= message.len())
+            .ok_or_else(|| NetError::Transport("truncated DoH rdata".to_owned()))?;
+        let rdata = message.get(pos..end).unwrap_or_default();
+        if class == 1 {
+            if record_type == 1 {
+                if let [a, b, c, d] = rdata {
+                    push_doh_ip(&mut addresses, IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)))?;
+                }
+            } else if record_type == 28 {
+                if let Ok(octets) = <[u8; 16]>::try_from(rdata) {
+                    push_doh_ip(&mut addresses, IpAddr::V6(std::net::Ipv6Addr::from(octets)))?;
+                }
+            }
+        }
+        pos = end;
+    }
+    Ok((rcode, addresses))
+}
+
+fn push_doh_ip(addresses: &mut Vec<IpAddr>, ip: IpAddr) -> Result<(), NetError> {
+    if addresses.contains(&ip) {
+        return Ok(());
+    }
+    if addresses.len() >= MAX_DOH_ADDRESSES {
+        return Err(NetError::Transport("too many DoH addresses".to_owned()));
+    }
+    addresses.push(ip);
+    Ok(())
+}
+
+fn skip_dns_name(message: &[u8], start: usize) -> Result<usize, NetError> {
+    let mut pos = start;
+    let mut jumps = 0usize;
+    let mut end: Option<usize> = None;
+    loop {
+        let length = *message
+            .get(pos)
+            .ok_or_else(|| NetError::Transport("truncated DoH name".to_owned()))?;
+        match length & 0xc0 {
+            0xc0 => {
+                let low = *message
+                    .get(pos.saturating_add(1))
+                    .ok_or_else(|| NetError::Transport("truncated DoH pointer".to_owned()))?;
+                let target = (usize::from(length & 0x3f) << 8) | usize::from(low);
+                if target >= message.len() {
+                    return Err(NetError::Transport("DoH pointer out of range".to_owned()));
+                }
+                jumps = jumps.saturating_add(1);
+                if jumps > 32 {
+                    return Err(NetError::Transport("DoH compression loop".to_owned()));
+                }
+                if end.is_none() {
+                    end = Some(pos.saturating_add(2));
+                }
+                pos = target;
+            }
+            0x00 => {
+                if length == 0 {
+                    return Ok(end.unwrap_or(pos.saturating_add(1)));
+                }
+                let next = pos
+                    .checked_add(1 + usize::from(length))
+                    .filter(|next| *next <= message.len())
+                    .ok_or_else(|| NetError::Transport("truncated DoH label".to_owned()))?;
+                pos = next;
+            }
+            _ => return Err(NetError::Transport("unsupported DoH label type".to_owned())),
+        }
+    }
+}
+
 impl NetClient {
     /// Fetches with a manual redirect loop on top of [`NetClient::fetch`].
     ///
@@ -349,32 +1023,38 @@ pub struct TabbedNetClient {
     transport: Arc<dyn HttpTransport>,
     stream_transport: Mutex<Option<Arc<dyn StreamingHttpTransport>>>,
     limits: ResourceLimits,
-    cache: Mutex<ByteLruCache>,
+    cache: Mutex<PartitionedCache>,
     jars: TabCookieJars,
     tab_modes: Mutex<BTreeMap<TabId, TabMode>>,
+    tab_containers: Mutex<BTreeMap<TabId, ContainerId>>,
     private_caches: Mutex<BTreeMap<TabId, ByteLruCache>>,
     hsts: Mutex<HstsStore>,
     blocker: Mutex<HostBlocker>,
     csp_policies: Mutex<BTreeMap<TabId, (Origin, Vec<CspPolicy>)>>,
     tab_generations: Mutex<BTreeMap<TabId, u64>>,
+    doh: Mutex<Option<Arc<DohResolver>>>,
 }
 
 impl TabbedNetClient {
     /// Creates a client. The cache budget is 4x the single-response cap.
     #[must_use]
     pub fn new(transport: Arc<dyn HttpTransport>, limits: ResourceLimits) -> Self {
+        let mut blocker = HostBlocker::new();
+        blocker.set_max_filter_rules(limits.max_filter_rules);
         Self {
-            cache: Mutex::new(ByteLruCache::new(cache_budget_bytes(&limits), limits)),
+            cache: Mutex::new(PartitionedCache::new(cache_budget_bytes(&limits), limits)),
             transport,
             stream_transport: Mutex::new(None),
             limits,
             jars: TabCookieJars::new(),
             tab_modes: Mutex::new(BTreeMap::new()),
+            tab_containers: Mutex::new(BTreeMap::new()),
             private_caches: Mutex::new(BTreeMap::new()),
             hsts: Mutex::new(HstsStore::new(super::hsts::MAX_HSTS_ENTRIES)),
-            blocker: Mutex::new(HostBlocker::new()),
+            blocker: Mutex::new(blocker),
             csp_policies: Mutex::new(BTreeMap::new()),
             tab_generations: Mutex::new(BTreeMap::new()),
+            doh: Mutex::new(None),
         }
     }
 
@@ -387,6 +1067,22 @@ impl TabbedNetClient {
     /// Drops one tab's cookies.
     pub fn clear_tab_cookies(&self, tab: TabId) {
         let _removed = self.jars.remove_tab(tab);
+    }
+
+    /// Registers a tab's container and privacy mode. Switching container
+    /// drops the tab's existing jars so no cookie crosses identities.
+    pub fn open_tab_in_container(&self, tab: TabId, mode: TabMode, container: ContainerId) {
+        let changed = match self.tab_containers.lock() {
+            Ok(mut containers) => containers.insert(tab, container) != Some(container),
+            Err(_) => false,
+        };
+        if changed {
+            let _removed = self.jars.remove_tab(tab);
+            // Private caches are per tab, not per container: drop them
+            // on an identity switch so old-container responses are gone.
+            self.drop_private_cache(tab);
+        }
+        self.open_tab(tab, mode);
     }
 
     /// Registers a tab's privacy mode. A [`TabMode::Private`] tab gets
@@ -438,6 +1134,17 @@ impl TabbedNetClient {
         }
     }
 
+    /// Container assigned to `tab` (default profile when unregistered).
+    #[must_use]
+    pub fn container_for_tab(&self, tab: TabId) -> ContainerId {
+        match self.tab_containers.lock() {
+            Ok(containers) => containers.get(&tab).copied().unwrap_or_default(),
+            // Fail closed to an unused partition rather than the
+            // default one when the map is poisoned.
+            Err(_) => ContainerId::new(u64::MAX),
+        }
+    }
+
     /// Current generation of `tab` (bumped on close). Fetches snapshot
     /// it so late completions from a closed tab cannot resurrect
     /// cookies or cache entries.
@@ -469,6 +1176,10 @@ impl TabbedNetClient {
             Ok(mut modes) => modes.remove(&tab).is_some(),
             Err(_) => false,
         };
+        let container_removed = match self.tab_containers.lock() {
+            Ok(mut containers) => containers.remove(&tab).is_some(),
+            Err(_) => false,
+        };
         if let Ok(mut blocker) = self.blocker.lock() {
             blocker.clear_tab(tab);
         }
@@ -484,7 +1195,7 @@ impl TabbedNetClient {
                 .saturating_add(1);
             generations.insert(tab, next);
         }
-        cookies_removed || cache_removed || mode_removed || csp_removed
+        cookies_removed || cache_removed || mode_removed || container_removed || csp_removed
     }
 
     /// Enables or disables the tracker blocker for all tabs (Fase 9).
@@ -510,10 +1221,122 @@ impl TabbedNetClient {
         }
     }
 
+    /// Adds one EasyList/uBlock-style URL rule to the blocker. Returns
+    /// true when the rule was accepted.
+    pub fn add_filter_rule(&self, rule: &str) -> bool {
+        match self.blocker.lock() {
+            Ok(mut blocker) => blocker.add_filter_rule(rule) == RuleOutcome::Accepted,
+            Err(_) => false,
+        }
+    }
+
+    /// Loads a newline-separated rule list; returns the accepted count.
+    pub fn load_filter_list(&self, text: &str) -> usize {
+        match self.blocker.lock() {
+            Ok(mut blocker) => blocker.load_filter_list(text),
+            Err(_) => 0,
+        }
+    }
+
+    /// Number of accepted URL filter rules.
+    #[must_use]
+    pub fn filter_rule_count(&self) -> usize {
+        match self.blocker.lock() {
+            Ok(blocker) => blocker.filter_rule_count(),
+            Err(_) => 0,
+        }
+    }
+
     /// Number of live HSTS entries (Fase 9; exposed for tests).
     #[must_use]
     pub fn hsts_len(&self) -> usize {
         self.hsts.lock().map_or(0, |store| store.len())
+    }
+
+    /// Configures DNS-over-HTTPS for page-initiated fetches. A `None`
+    /// endpoint disables DoH and restores system resolution.
+    ///
+    /// # Errors
+    /// Returns [`NetError`] when the endpoint is not HTTPS or the DoH
+    /// slot is poisoned.
+    pub fn set_doh_config(&self, config: &DohConfig) -> Result<(), NetError> {
+        let resolver = DohResolver::new(config, &self.limits, Arc::clone(&self.transport))?;
+        let mut slot = self
+            .doh
+            .lock()
+            .map_err(|_| NetError::Transport("DoH lock poisoned".to_owned()))?;
+        *slot = resolver.map(Arc::new);
+        Ok(())
+    }
+
+    /// Whether a DoH resolver is configured.
+    #[must_use]
+    pub fn doh_enabled(&self) -> bool {
+        self.doh.lock().map(|slot| slot.is_some()).unwrap_or(false)
+    }
+
+    /// Resolves a page-initiated target and rejects every non-public
+    /// address, whether it came from DoH or system DNS. IPv4-mapped
+    /// IPv6 addresses are judged by their embedded IPv4 address by
+    /// [`ip_is_blocked`].
+    async fn resolve_page_target(&self, url: &Url) -> Result<Vec<SocketAddr>, NetError> {
+        let Some(host) = url.host_str() else {
+            return Ok(Vec::new());
+        };
+        if host.is_empty() {
+            return Ok(Vec::new());
+        }
+        let port = url
+            .port_or_known_default()
+            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+        // Url::host_str returns IPv6 literals bracketed ("[::1]").
+        let bare_host = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = bare_host.parse::<IpAddr>() {
+            if ip_is_blocked(ip) {
+                return Err(NetError::BlockedAddress(host.to_owned()));
+            }
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let resolver = match self.doh.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => None,
+        };
+        let addresses: Vec<IpAddr> = match resolver {
+            Some(resolver) => resolver.resolve(bare_host).await?,
+            None => {
+                let dns_error =
+                    || NetError::Transport(format!("DNS resolution failed for host {host}"));
+                let resolved = tokio::time::timeout(
+                    self.limits.request_timeout,
+                    tokio::net::lookup_host((host.to_owned(), port)),
+                )
+                .await;
+                match resolved {
+                    Ok(Ok(addrs)) => addrs.map(|addr| addr.ip()).collect(),
+                    Ok(Err(_)) => return Err(dns_error()),
+                    Err(_) => return Err(NetError::Timeout(self.limits.request_timeout)),
+                }
+            }
+        };
+        let mut pinned: Vec<SocketAddr> = Vec::new();
+        for ip in addresses {
+            if ip_is_blocked(ip) {
+                return Err(NetError::BlockedAddress(ip.to_string()));
+            }
+            let addr = SocketAddr::new(ip, port);
+            if !pinned.contains(&addr) {
+                pinned.push(addr);
+            }
+        }
+        if pinned.is_empty() {
+            return Err(NetError::Transport(format!(
+                "DNS resolution failed for host {host}"
+            )));
+        }
+        Ok(pinned)
     }
 
     /// CSP policies captured for `tab`'s current document, with the
@@ -762,6 +1585,7 @@ impl TabbedNetClient {
         token: &CancellationToken,
     ) -> Result<PathBuf, NetError> {
         let generation = self.tab_generation(tab);
+        let container = self.container_for_tab(tab);
         let csp_snapshot = if context == FetchContext::PageInitiated {
             self.csp_for_tab(tab)
         } else {
@@ -812,10 +1636,10 @@ impl TabbedNetClient {
                         )));
                     }
                 }
-                pinned = validate_page_target(&current_url, &self.limits).await?;
+                pinned = self.resolve_page_target(&current_url).await?;
             }
             let mut wire = FetchRequest::get(current_url.clone());
-            let cookie_header = self.jars.header_for(tab, &current_url);
+            let cookie_header = self.jars.header_for_in(tab, container, &current_url);
             if !cookie_header.is_empty() {
                 wire.headers.push(("Cookie".to_owned(), cookie_header));
             }
@@ -836,7 +1660,8 @@ impl TabbedNetClient {
             }
             for (name, value) in &response.headers {
                 if name.eq_ignore_ascii_case("set-cookie") {
-                    self.jars.set_from_header(tab, value, &response.final_url)?;
+                    self.jars
+                        .set_from_header_in(tab, container, value, &response.final_url)?;
                 }
             }
             if let Ok(mut store) = self.hsts.lock() {
@@ -968,6 +1793,7 @@ impl TabbedNetClient {
             _ => None,
         };
         let generation = self.tab_generation(tab);
+        let container = self.container_for_tab(tab);
         let same_origin_request =
             Origin::from_url(&request.url).is_some_and(|origin| &origin == document_origin);
         if same_origin_request {
@@ -1018,7 +1844,7 @@ impl TabbedNetClient {
                     )));
                 }
             }
-            let pinned = validate_page_target(&current.url, &self.limits).await?;
+            let pinned = self.resolve_page_target(&current.url).await?;
 
             if !is_simple_request(&current) {
                 let preflight = build_preflight_request(&current, &origin_value);
@@ -1052,7 +1878,7 @@ impl TabbedNetClient {
             wire.headers
                 .push(("Origin".to_owned(), origin_value.clone()));
             if credentials == CredentialsMode::Include {
-                let cookie_header = self.jars.header_for(tab, &current.url);
+                let cookie_header = self.jars.header_for_in(tab, container, &current.url);
                 if !cookie_header.is_empty() {
                     wire.headers.push(("Cookie".to_owned(), cookie_header));
                 }
@@ -1091,7 +1917,8 @@ impl TabbedNetClient {
             if credentials == CredentialsMode::Include {
                 for (name, value) in &response.headers {
                     if name.eq_ignore_ascii_case("set-cookie") {
-                        self.jars.set_from_header(tab, value, &response.final_url)?;
+                        self.jars
+                            .set_from_header_in(tab, container, value, &response.final_url)?;
                     }
                 }
             }
@@ -1133,6 +1960,7 @@ impl TabbedNetClient {
     ) -> Result<FetchResponse, NetError> {
         let mode = self.tab_mode(tab);
         let generation = self.tab_generation(tab);
+        let container = self.container_for_tab(tab);
         let csp_snapshot = if context == FetchContext::PageInitiated {
             self.csp_for_tab(tab)
         } else {
@@ -1190,7 +2018,7 @@ impl TabbedNetClient {
                         )));
                     }
                 }
-                pinned = validate_page_target(&current.url, &self.limits).await?;
+                pinned = self.resolve_page_target(&current.url).await?;
             }
             let hop_is_get = matches!(current.method, HttpMethod::Get);
 
@@ -1199,7 +2027,7 @@ impl TabbedNetClient {
             let mut wire = current.clone();
             wire.headers
                 .retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
-            let cookie_header = self.jars.header_for(tab, &current.url);
+            let cookie_header = self.jars.header_for_in(tab, container, &current.url);
             let sent_cookie = !cookie_header.is_empty();
             if sent_cookie {
                 wire.headers.push(("Cookie".to_owned(), cookie_header));
@@ -1214,7 +2042,7 @@ impl TabbedNetClient {
                 match mode {
                     TabMode::Normal => {
                         let mut cache = super::lock(&self.cache)?;
-                        cache.get(&current.url, &snapshot_headers, now)
+                        cache.get(container, &current.url, &snapshot_headers, now)
                     }
                     TabMode::Private => match self.private_caches.lock() {
                         Ok(mut caches) => caches
@@ -1263,7 +2091,8 @@ impl TabbedNetClient {
             }
             for (name, value) in &raw.headers {
                 if name.eq_ignore_ascii_case("set-cookie") {
-                    self.jars.set_from_header(tab, value, &raw.final_url)?;
+                    self.jars
+                        .set_from_header_in(tab, container, value, &raw.final_url)?;
                 }
             }
             if let Ok(mut store) = self.hsts.lock() {
@@ -1297,7 +2126,7 @@ impl TabbedNetClient {
                     match mode {
                         TabMode::Normal => {
                             let mut cache = super::lock(&self.cache)?;
-                            cache.put(entry, &snapshot_headers);
+                            cache.put(container, entry, &snapshot_headers);
                         }
                         TabMode::Private => {
                             if let Ok(mut caches) = self.private_caches.lock() {
@@ -2882,5 +3711,457 @@ mod tests {
             .await;
         assert!(matches!(result, Err(NetError::TooManyRedirects { max: 2 })));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    struct DohTransport {
+        responses: Mutex<BTreeMap<String, super::super::RawHttpResponse>>,
+        pinned: Mutex<Vec<Vec<SocketAddr>>>,
+    }
+
+    impl DohTransport {
+        fn new() -> Self {
+            Self {
+                responses: Mutex::new(BTreeMap::new()),
+                pinned: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn respond(&self, url: &str, response: super::super::RawHttpResponse) {
+            if let Ok(mut responses) = self.responses.lock() {
+                responses.insert(url.to_owned(), response);
+            }
+        }
+
+        fn pinned_addresses(&self) -> Vec<Vec<SocketAddr>> {
+            self.pinned
+                .lock()
+                .map(|pinned| pinned.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl HttpTransport for DohTransport {
+        fn fetch<'a>(
+            &'a self,
+            request: FetchRequest,
+        ) -> BoxFuture<'a, Result<super::super::RawHttpResponse, NetError>> {
+            let response = self
+                .responses
+                .lock()
+                .ok()
+                .and_then(|responses| responses.get(&request.url.to_string()).cloned());
+            Box::pin(async move {
+                response.ok_or_else(|| {
+                    NetError::Transport(format!("no DoH test response for {}", request.url))
+                })
+            })
+        }
+
+        fn fetch_pinned<'a>(
+            &'a self,
+            request: FetchRequest,
+            resolved: Vec<SocketAddr>,
+        ) -> BoxFuture<'a, Result<super::super::RawHttpResponse, NetError>> {
+            if let Ok(mut pinned) = self.pinned.lock() {
+                pinned.push(resolved);
+            }
+            self.fetch(request)
+        }
+    }
+
+    fn doh_query_url(endpoint: &Url, host: &str, kind: &str) -> String {
+        let mut url = endpoint.clone();
+        url.query_pairs_mut()
+            .append_pair("name", host)
+            .append_pair("type", kind);
+        url.to_string()
+    }
+
+    fn doh_json_response(
+        endpoint: &str,
+        answers: &[(&str, u16)],
+    ) -> Option<super::super::RawHttpResponse> {
+        let answers = answers
+            .iter()
+            .map(|(data, kind)| {
+                format!(r#"{{"name":"example.","type":{kind},"TTL":60,"data":"{data}"}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!(r#"{{"Status":0,"Answer":[{answers}]}}"#).into_bytes();
+        raw(
+            200,
+            vec![("Content-Type".to_owned(), "application/dns-json".to_owned())],
+            body,
+            endpoint,
+        )
+    }
+
+    #[tokio::test]
+    async fn container_cache_partitions_are_isolated() {
+        let cacheable = |body: &[u8]| {
+            raw(
+                200,
+                vec![("Cache-Control".to_owned(), "max-age=60".to_owned())],
+                body.to_vec(),
+                "https://example.com/a",
+            )
+        };
+        let (Some(first), Some(second)) = (cacheable(b"one"), cacheable(b"two")) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![first, second]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let tab = TabId::new(11);
+        let Some(url) = parse_url("https://example.com/a") else {
+            return;
+        };
+        client.open_tab_in_container(tab, TabMode::Normal, ContainerId::DEFAULT);
+        assert_eq!(client.container_for_tab(tab), ContainerId::DEFAULT);
+        assert!(client
+            .fetch_for_tab(tab, &FetchRequest::get(url.clone()))
+            .await
+            .is_ok());
+        client.open_tab_in_container(tab, TabMode::Normal, ContainerId::WORK);
+        assert_eq!(client.container_for_tab(tab), ContainerId::WORK);
+        assert!(client
+            .fetch_for_tab(tab, &FetchRequest::get(url.clone()))
+            .await
+            .is_ok());
+        // Back in the default container: its own cache entry still hits.
+        client.open_tab_in_container(tab, TabMode::Normal, ContainerId::DEFAULT);
+        assert!(client
+            .fetch_for_tab(tab, &FetchRequest::get(url))
+            .await
+            .is_ok());
+        assert_eq!(transport.recorded().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn private_tab_container_state_is_destroyed_on_close() {
+        let Some(set_cookie) = raw(
+            200,
+            vec![("Set-Cookie".to_owned(), "sid=secret; Path=/".to_owned())],
+            Vec::new(),
+            "https://example.com/set",
+        ) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![set_cookie]));
+        let client = TabbedNetClient::new(transport, ResourceLimits::default());
+        let tab = TabId::new(12);
+        client.open_tab_in_container(tab, TabMode::Private, ContainerId::WORK);
+        let (Some(set_url), Some(page)) = (
+            parse_url("https://example.com/set"),
+            parse_url("https://example.com/page"),
+        ) else {
+            return;
+        };
+        assert!(client
+            .fetch_for_tab(tab, &FetchRequest::get(set_url))
+            .await
+            .is_ok());
+        assert!(client
+            .jars
+            .header_for_in(tab, ContainerId::WORK, &page)
+            .contains("sid=secret"));
+        assert!(client.close_tab(tab));
+        assert_eq!(client.jars.header_for_in(tab, ContainerId::WORK, &page), "");
+        assert_eq!(client.jars.partition_count(tab), 0);
+    }
+
+    #[test]
+    fn doh_requires_https_endpoint() {
+        let Some(endpoint) = parse_url("http://doh.example/dns-query") else {
+            return;
+        };
+        let config = DohConfig {
+            endpoint: Some(endpoint),
+            timeout_ms: 1_000,
+            max_response_bytes: 65_536,
+        };
+        let result = DohResolver::new(
+            &config,
+            &ResourceLimits::default(),
+            Arc::new(MockHttpTransport::new()),
+        );
+        assert!(matches!(result, Err(NetError::UnsupportedScheme(_))));
+    }
+
+    #[tokio::test]
+    async fn doh_oversize_response_is_rejected() {
+        let Some(endpoint) = parse_url("https://doh.example/dns-query") else {
+            return;
+        };
+        let transport = Arc::new(MockHttpTransport::new());
+        let Some(big) = raw(
+            200,
+            Vec::new(),
+            vec![b'x'; 2048],
+            "https://doh.example/dns-query",
+        ) else {
+            return;
+        };
+        transport.respond_with(&doh_query_url(&endpoint, "target.example", "A"), big);
+        let limits = ResourceLimits {
+            max_doh_response_bytes: 1024,
+            ..ResourceLimits::default()
+        };
+        let config = DohConfig {
+            endpoint: Some(endpoint),
+            timeout_ms: 1_000,
+            max_response_bytes: 4096,
+        };
+        let Some(resolver) = DohResolver::new(&config, &limits, transport).ok().flatten() else {
+            return;
+        };
+        let result = resolver.resolve("target.example").await;
+        assert!(matches!(
+            result,
+            Err(NetError::ResponseTooLarge { max: 1024 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn doh_resolved_private_address_is_blocked() {
+        let Some(endpoint) = parse_url("https://doh.example/dns-query") else {
+            return;
+        };
+        let transport = Arc::new(DohTransport::new());
+        let (Some(a), Some(aaaa)) = (
+            doh_json_response("https://doh.example/dns-query", &[("8.8.8.8", 1)]),
+            doh_json_response("https://doh.example/dns-query", &[("::ffff:127.0.0.1", 28)]),
+        ) else {
+            return;
+        };
+        transport.respond(&doh_query_url(&endpoint, "target.example", "A"), a);
+        transport.respond(&doh_query_url(&endpoint, "target.example", "AAAA"), aaaa);
+        let client = TabbedNetClient::new(transport, ResourceLimits::default());
+        let config = DohConfig {
+            endpoint: Some(endpoint),
+            timeout_ms: 1_000,
+            max_response_bytes: 65_536,
+        };
+        assert!(client.set_doh_config(&config).is_ok());
+        assert!(client.doh_enabled());
+        let Some(target) = parse_url("https://target.example/page") else {
+            return;
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_ctx(
+                TabId::new(13),
+                &FetchRequest::get(target),
+                FetchContext::PageInitiated,
+                &token,
+            )
+            .await;
+        assert!(matches!(result, Err(NetError::BlockedAddress(_))));
+    }
+
+    #[tokio::test]
+    async fn doh_resolved_public_addresses_are_pinned() {
+        let Some(endpoint) = parse_url("https://doh.example/dns-query") else {
+            return;
+        };
+        let transport = Arc::new(DohTransport::new());
+        let (Some(a), Some(empty)) = (
+            doh_json_response("https://doh.example/dns-query", &[("8.8.8.8", 1)]),
+            doh_json_response("https://doh.example/dns-query", &[]),
+        ) else {
+            return;
+        };
+        transport.respond(&doh_query_url(&endpoint, "target.example", "A"), a);
+        transport.respond(&doh_query_url(&endpoint, "target.example", "AAAA"), empty);
+        let Some(page) = raw(
+            200,
+            Vec::new(),
+            b"ok".to_vec(),
+            "https://target.example/page",
+        ) else {
+            return;
+        };
+        transport.respond("https://target.example/page", page);
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let config = DohConfig {
+            endpoint: Some(endpoint),
+            timeout_ms: 1_000,
+            max_response_bytes: 65_536,
+        };
+        assert!(client.set_doh_config(&config).is_ok());
+        let Some(target) = parse_url("https://target.example/page") else {
+            return;
+        };
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_ctx(
+                TabId::new(14),
+                &FetchRequest::get(target),
+                FetchContext::PageInitiated,
+                &token,
+            )
+            .await;
+        assert!(result.is_ok());
+        let pinned = transport.pinned_addresses();
+        assert!(pinned
+            .iter()
+            .flatten()
+            .any(|addr| { addr.ip().to_string() == "8.8.8.8" && addr.port() == 443 }));
+    }
+
+    #[test]
+    fn client_filter_rules_respect_max_filter_rules() {
+        let limits = ResourceLimits {
+            max_filter_rules: 2,
+            ..ResourceLimits::default()
+        };
+        let client = TabbedNetClient::new(Arc::new(MockHttpTransport::new()), limits);
+        assert!(client.add_filter_rule("||a.example^"));
+        assert!(client.add_filter_rule("||b.example^"));
+        assert!(!client.add_filter_rule("||c.example^"));
+        assert_eq!(client.filter_rule_count(), 2);
+        assert_eq!(client.load_filter_list("||d.example^\n||e.example^\n"), 0);
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_is_judged_by_embedded_address() {
+        if let Ok(blocked) = "::ffff:127.0.0.1".parse::<IpAddr>() {
+            assert!(ip_is_blocked(blocked));
+        }
+        if let Ok(public) = "::ffff:8.8.8.8".parse::<IpAddr>() {
+            assert!(!ip_is_blocked(public));
+        }
+    }
+
+    #[test]
+    fn doh_json_parser_is_bounded() {
+        assert!(
+            JsonParser::new(br#"{"Answer":[{"type":1,"data":"8.8.8.8"}]}"#)
+                .parse()
+                .is_ok()
+        );
+        assert!(JsonParser::new(b"{").parse().is_err());
+        assert!(JsonParser::new(b"\xff").parse().is_err());
+        let deep = format!("{}{}", "[".repeat(1_000), "]".repeat(1_000));
+        assert!(JsonParser::new(deep.as_bytes()).parse().is_err());
+    }
+
+    struct WireEchoTransport;
+
+    impl HttpTransport for WireEchoTransport {
+        fn fetch<'a>(
+            &'a self,
+            request: FetchRequest,
+        ) -> BoxFuture<'a, Result<super::super::RawHttpResponse, NetError>> {
+            Box::pin(async move {
+                let Some(body) = request.body.as_deref() else {
+                    return Err(NetError::Transport("wire query without body".to_owned()));
+                };
+                let [id_hi, id_lo, ..] = body else {
+                    return Err(NetError::Transport("short wire query".to_owned()));
+                };
+                let id = u16::from_be_bytes([*id_hi, *id_lo]);
+                let mut response = Vec::new();
+                response.extend_from_slice(&id.to_be_bytes());
+                response.extend_from_slice(&0x8180u16.to_be_bytes());
+                response.extend_from_slice(&1u16.to_be_bytes());
+                response.extend_from_slice(&2u16.to_be_bytes());
+                response.extend_from_slice(&[0u8; 4]);
+                response.extend_from_slice(body.get(12..).unwrap_or_default());
+                let records: [(u16, Vec<u8>); 2] = [
+                    (1, vec![8, 8, 8, 8]),
+                    (28, std::net::Ipv6Addr::LOCALHOST.octets().to_vec()),
+                ];
+                for (record_type, rdata) in records {
+                    response.extend_from_slice(&[0xc0, 0x0c]);
+                    response.extend_from_slice(&record_type.to_be_bytes());
+                    response.extend_from_slice(&1u16.to_be_bytes());
+                    response.extend_from_slice(&60u32.to_be_bytes());
+                    let length = u16::try_from(rdata.len()).unwrap_or(0);
+                    response.extend_from_slice(&length.to_be_bytes());
+                    response.extend_from_slice(&rdata);
+                }
+                Ok(super::super::RawHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: response,
+                    final_url: request.url,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn doh_wire_format_resolves_mock_answers() {
+        let Some(endpoint) = parse_url("https://doh.example/dns-query") else {
+            return;
+        };
+        let config = DohConfig {
+            endpoint: Some(endpoint),
+            timeout_ms: 1_000,
+            max_response_bytes: 65_536,
+        };
+        let Some(resolver) = DohResolver::new(
+            &config,
+            &ResourceLimits::default(),
+            Arc::new(WireEchoTransport),
+        )
+        .ok()
+        .flatten() else {
+            return;
+        };
+        let resolver = resolver.with_format(DohFormat::Wire);
+        let result = resolver.resolve("example.com").await;
+        let Ok(addresses) = result else {
+            return;
+        };
+        assert!(addresses.iter().any(|ip| ip.to_string() == "8.8.8.8"));
+        assert!(addresses.iter().any(std::net::IpAddr::is_loopback));
+    }
+
+    #[test]
+    fn dns_wire_parser_rejects_malformed_input() {
+        assert!(parse_doh_wire(&[], 1).is_err());
+        assert!(parse_doh_wire(&[0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0], 2).is_err());
+        // Compression pointer loop: name at offset 12 points at itself.
+        let mut looped = vec![0u8, 2, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        looped.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+        assert!(parse_doh_wire(&looped, 2).is_err());
+    }
+
+    struct PendingTransport;
+
+    impl HttpTransport for PendingTransport {
+        fn fetch<'a>(
+            &'a self,
+            _request: FetchRequest,
+        ) -> BoxFuture<'a, Result<super::super::RawHttpResponse, NetError>> {
+            Box::pin(std::future::pending::<
+                Result<super::super::RawHttpResponse, NetError>,
+            >())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn doh_query_times_out() {
+        let Some(endpoint) = parse_url("https://doh.example/dns-query") else {
+            return;
+        };
+        let config = DohConfig {
+            endpoint: Some(endpoint),
+            timeout_ms: 50,
+            max_response_bytes: 65_536,
+        };
+        let Some(resolver) = DohResolver::new(
+            &config,
+            &ResourceLimits::default(),
+            Arc::new(PendingTransport),
+        )
+        .ok()
+        .flatten() else {
+            return;
+        };
+        let result = resolver.resolve("example.com").await;
+        assert!(matches!(result, Err(NetError::Timeout(_))));
     }
 }

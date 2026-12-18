@@ -261,6 +261,10 @@ mod tests {
             download_dir: String::new(),
             blocker_enabled: true,
             keybindings: std::collections::BTreeMap::new(),
+            vertical_tabs: false,
+            split_view_enabled: false,
+            auto_contrast_scrim: true,
+            hibernation_idle_secs: 900,
         };
         let Ok(payload) = serde_json::to_vec(&stored) else {
             return;

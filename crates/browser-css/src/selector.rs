@@ -289,9 +289,25 @@ enum Combinator {
     Child,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct ComplexSelector {
     compounds: Vec<Compound>,
     combinators: Vec<Combinator>,
+}
+
+impl ComplexSelector {
+    /// Number of compound selectors (used to bound filter selectors).
+    pub(crate) fn compound_count(&self) -> usize {
+        self.compounds.len()
+    }
+}
+
+/// Returns true when the selector can never match any element.
+pub(crate) fn is_never_matching(complex: &ComplexSelector) -> bool {
+    complex
+        .compounds
+        .iter()
+        .any(|compound| compound.never || !compound.has_any)
 }
 
 fn skip_ws(chars: &[char], pos: &mut usize) -> bool {

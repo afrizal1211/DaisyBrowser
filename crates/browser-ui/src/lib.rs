@@ -642,6 +642,13 @@ impl UiState {
         }
     }
 
+    /// Updates one tab's title.
+    pub fn set_tab_title(&mut self, id: TabId, title: String) {
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.title = title;
+        }
+    }
+
     /// Active tab summary.
     #[must_use]
     pub fn active_tab(&self) -> Option<&TabSummary> {
