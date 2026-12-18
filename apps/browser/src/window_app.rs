@@ -80,6 +80,7 @@ struct LoadedPage {
     devtools_console: Arc<Mutex<Vec<String>>>,
     devtools_network: Arc<Mutex<Vec<String>>>,
     styles: StyleMap,
+    sheets: Vec<browser_css::Stylesheet>,
     base_url: Url,
     images: super::CollectedImageResources,
     surface: PageSurfaceData,
@@ -679,6 +680,7 @@ struct Worker {
     frame_tx: BoundedSender<LoadedPage>,
     storage_hub: Arc<StorageHub>,
     meta_refresh_hops: BTreeMap<TabId, u32>,
+    prefers_dark: bool,
 }
 
 impl Worker {
@@ -931,7 +933,11 @@ impl Worker {
         if scripts.is_empty() {
             return None;
         }
-        let mut engine = match QuickJsEngine::new(JsLimits::default()) {
+        let js_limits = JsLimits {
+            prefers_dark: self.prefers_dark,
+            ..JsLimits::default()
+        };
+        let mut engine = match QuickJsEngine::new(js_limits) {
             Ok(engine) => engine,
             Err(err) => {
                 eprintln!("browser: JS engine unavailable, skipping scripts: {err}");
@@ -1113,7 +1119,8 @@ impl Worker {
         };
         let sheets = load_stylesheets_with(&doc, &final_url, &self.limits, Some(&fetcher))
             .unwrap_or_default();
-        let ctx = MediaContext::new(800.0, 600.0);
+        let mut ctx = MediaContext::new(800.0, 600.0);
+        ctx.prefers_dark = self.prefers_dark;
         let styles = browser_css::CascadeResolver::new().resolve_tree(
             &doc,
             &|id| signature_of(&doc, id),
@@ -1184,6 +1191,7 @@ impl Worker {
             devtools_console,
             devtools_network,
             styles,
+            sheets,
             base_url: final_url.clone(),
             images: collected,
             surface,
@@ -1255,6 +1263,7 @@ fn worker_loop(
         frame_tx,
         storage_hub,
         meta_refresh_hops: BTreeMap::new(),
+        prefers_dark: super::system_prefers_dark(),
     };
 
     while let Some(command) = worker.next_command() {
@@ -1745,6 +1754,7 @@ struct AppDelegate {
     handoff_policy: HandoffPolicy,
     site_prefs: BTreeMap<Origin, SitePrefs>,
     worker_pending: BTreeSet<TabId>,
+    prefers_dark: bool,
 }
 
 impl AppDelegate {
@@ -1793,6 +1803,7 @@ impl AppDelegate {
             handoff_policy: HandoffPolicy::default(),
             site_prefs: BTreeMap::new(),
             worker_pending: BTreeSet::new(),
+            prefers_dark: false,
         }
     }
 
@@ -1967,11 +1978,23 @@ impl AppDelegate {
                 ResourceLimits::default(),
                 Arc::new(move |id| img_map.get(&id).copied()),
             );
-            let mut input = browser_layout::LayoutInput::new(
-                doc_guard.root_id(),
-                viewport,
-                page.styles.clone(),
+            // Re-resolve styles against the real viewport and color
+            // scheme: the worker resolved them once at 800x600, so
+            // media queries would otherwise never track window size.
+            let media_ctx = browser_css::MediaContext {
+                viewport_width: viewport.width,
+                viewport_height: viewport.height,
+                prefers_dark: self.prefers_dark,
+                reduced_motion: false,
+            };
+            let styles = browser_css::CascadeResolver::new().resolve_tree(
+                &*doc_guard,
+                &|id| signature_of(&doc_guard, id),
+                &page.sheets,
+                &media_ctx,
             );
+            let mut input =
+                browser_layout::LayoutInput::new(doc_guard.root_id(), viewport, styles.clone());
             input.scroll_y = self.scroller.offset();
             let frame = engine.layout(&*doc_guard, &input).ok()?;
             let content_height = frame
@@ -1980,10 +2003,11 @@ impl AppDelegate {
                 .values()
                 .map(|layout_box| layout_box.rect.bottom())
                 .fold(0.0f32, f32::max);
-            Some((frame, content_height))
+            Some((frame, content_height, styles))
         }));
         match outcome {
-            Ok(Some((frame, content_height))) => {
+            Ok(Some((frame, content_height, styles))) => {
+                page.styles = styles;
                 self.scroller
                     .set_max_offset((content_height - viewport.height).max(0.0));
                 page.surface = PageSurfaceData {
@@ -3524,6 +3548,7 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     delegate.storage_hub = Arc::clone(&storage_hub);
     delegate.private_next = Arc::clone(&private_next);
     delegate.preferences = loaded_preferences.clone();
+    delegate.prefers_dark = super::system_prefers_dark() || loaded_preferences.dark_theme;
     if let Some(store) = &storage {
         if let Ok(list) = store.load_history() {
             delegate.history = list;
@@ -3748,6 +3773,7 @@ mod tests {
             frame_tx,
             storage_hub: StorageHub::ephemeral_hub(),
             meta_refresh_hops: BTreeMap::new(),
+            prefers_dark: false,
         };
         let Some(url) = Url::parse("https://example.com/slow").ok() else {
             return;
@@ -3801,6 +3827,7 @@ mod tests {
             frame_tx,
             storage_hub: StorageHub::ephemeral_hub(),
             meta_refresh_hops: BTreeMap::new(),
+            prefers_dark: false,
         };
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/js_interactive.html");
@@ -3896,6 +3923,7 @@ mod tests {
             frame_tx,
             storage_hub: StorageHub::ephemeral_hub(),
             meta_refresh_hops: BTreeMap::new(),
+            prefers_dark: false,
         };
         let Some(url) = Url::parse("https://example.com/fast").ok() else {
             return;
@@ -3969,6 +3997,7 @@ mod stop_regression_tests {
             frame_tx,
             storage_hub: StorageHub::ephemeral_hub(),
             meta_refresh_hops: BTreeMap::new(),
+            prefers_dark: false,
         };
         let Some(url) = Url::parse("https://example.com/slow").ok() else {
             return;

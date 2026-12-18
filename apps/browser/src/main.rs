@@ -62,6 +62,14 @@ pub struct CliOptions {
     pub help: bool,
 }
 
+/// Detects a dark system color scheme without new dependencies:
+/// `DAISY_PREFERS_DARK` override, `COLOR_SCHEME`, `GTK_THEME`, then
+/// the gtk-3.0/gtk-4.0 `settings.ini` most Linux desktops write
+/// (KDE Plasma sets `gtk-application-prefer-dark-theme=true`).
+pub(crate) fn system_prefers_dark() -> bool {
+    browser_core::system_prefers_dark()
+}
+
 impl Default for CliOptions {
     fn default() -> Self {
         Self {
@@ -906,7 +914,8 @@ fn run_headless_dump(options: &CliOptions, url: &Url) -> Result<(), String> {
         .parse(&html, Some(url.clone()), &limits)
         .map_err(|err| format!("HTML parse failed for {}: {err}", path.display()))?;
     let sheets = load_stylesheets(&doc, url, &limits)?;
-    let ctx = MediaContext::new(options.viewport_width, options.viewport_height);
+    let mut ctx = MediaContext::new(options.viewport_width, options.viewport_height);
+    ctx.prefers_dark = system_prefers_dark();
     let styles =
         CascadeResolver::new().resolve_tree(&doc, &|id| signature_of(&doc, id), &sheets, &ctx);
     let img_resources = Arc::new(collect_img_resources(&doc));

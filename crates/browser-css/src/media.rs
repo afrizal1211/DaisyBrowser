@@ -215,6 +215,33 @@ mod tests {
     }
 
     #[test]
+    fn width_breakpoints_follow_non_default_viewport() {
+        let ctx = MediaContext::new(1024.0, 768.0);
+        assert!(parse("(min-width: 900px)").matches(&ctx));
+        assert!(!parse("(max-width: 900px)").matches(&ctx));
+        assert!(!parse("(min-width: 1100px)").matches(&ctx));
+        assert!(parse("(max-width: 1100px)").matches(&ctx));
+    }
+
+    #[test]
+    fn prefers_color_scheme_follows_context() {
+        let dark = parse("(prefers-color-scheme: dark)");
+        let light = parse("(prefers-color-scheme: light)");
+        let dark_ctx = MediaContext {
+            prefers_dark: true,
+            ..MediaContext::new(1440.0, 900.0)
+        };
+        let light_ctx = MediaContext {
+            prefers_dark: false,
+            ..MediaContext::new(1440.0, 900.0)
+        };
+        assert!(dark.matches(&dark_ctx));
+        assert!(!light.matches(&dark_ctx));
+        assert!(!dark.matches(&light_ctx));
+        assert!(light.matches(&light_ctx));
+    }
+
+    #[test]
     fn and_combination() {
         let both = parse("(min-width: 600px) and (max-width: 900px)");
         assert_eq!(

@@ -484,6 +484,9 @@ const COMPAT_JS: &str = r##"
   globalThis.matchMedia = function (query) {
     var media = query === undefined || query === null ? "" : String(query);
     var matches = true;
+    var mmDark = globalThis.__daisyMediaDark === true;
+    var mmW = globalThis.__daisyMediaW > 0 ? globalThis.__daisyMediaW : 1280;
+    var mmH = globalThis.__daisyMediaH > 0 ? globalThis.__daisyMediaH : 800;
     var parts = media.toLowerCase().split(/\s+and\s+/);
     for (var i = 0; i < parts.length; i++) {
       var part = trim(parts[i]);
@@ -496,15 +499,15 @@ const COMPAT_JS: &str = r##"
       var feature = trim(part.slice(0, colon));
       var value = trim(part.slice(colon + 1));
       var px = parseFloat(value);
-      if (feature === "prefers-color-scheme") { if (value !== "light") matches = false; }
+      if (feature === "prefers-color-scheme") { if ((value === "dark") !== mmDark) matches = false; }
       else if (feature === "prefers-reduced-motion") { if (value !== "no-preference") matches = false; }
-      else if (feature === "min-width") { if (!(1280 >= px)) matches = false; }
-      else if (feature === "max-width") { if (!(1280 <= px)) matches = false; }
-      else if (feature === "min-height") { if (!(800 >= px)) matches = false; }
-      else if (feature === "max-height") { if (!(800 <= px)) matches = false; }
-      else if (feature === "width") { if (1280 !== px) matches = false; }
-      else if (feature === "height") { if (800 !== px) matches = false; }
-      else if (feature === "orientation") { if ((value === "landscape") !== true) matches = false; }
+      else if (feature === "min-width") { if (!(mmW >= px)) matches = false; }
+      else if (feature === "max-width") { if (!(mmW <= px)) matches = false; }
+      else if (feature === "min-height") { if (!(mmH >= px)) matches = false; }
+      else if (feature === "max-height") { if (!(mmH <= px)) matches = false; }
+      else if (feature === "width") { if (mmW !== px) matches = false; }
+      else if (feature === "height") { if (mmH !== px) matches = false; }
+      else if (feature === "orientation") { if ((value === "landscape") !== (mmW >= mmH)) matches = false; }
       else matches = false;
     }
     return {
@@ -2412,10 +2415,10 @@ fn install_inner<'js>(
     globals.set("history", history)?;
 
     let screen = Object::new(ctx.clone())?;
-    screen.set("width", 1280usize)?;
-    screen.set("height", 800usize)?;
-    screen.set("availWidth", 1280usize)?;
-    screen.set("availHeight", 800usize)?;
+    screen.set("width", limits.viewport_width_px)?;
+    screen.set("height", limits.viewport_height_px)?;
+    screen.set("availWidth", limits.viewport_width_px)?;
+    screen.set("availHeight", limits.viewport_height_px)?;
     screen.set("colorDepth", 24usize)?;
     screen.set("pixelDepth", 24usize)?;
     globals.set("screen", screen)?;
@@ -2557,6 +2560,11 @@ fn install_inner<'js>(
             },
         )?,
     )?;
+    let media_setup = format!(
+        "globalThis.__daisyMediaDark = {}; globalThis.__daisyMediaW = {}; globalThis.__daisyMediaH = {};",
+        limits.prefers_dark, limits.viewport_width_px, limits.viewport_height_px
+    );
+    let _: () = ctx.eval(media_setup.as_str())?;
     let _: () = ctx.eval(COMPAT_JS)?;
     Ok(())
 }

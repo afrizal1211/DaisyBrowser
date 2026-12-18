@@ -69,6 +69,26 @@ fn add_default_user_agent(headers: &mut Vec<(String, String)>) {
     }
 }
 
+/// Client hint advertising the OS color scheme, as Chrome/Firefox
+/// send it: some sites (Google homepage) serve their dark stylesheet
+/// only when this hint says `dark`. A page-supplied value wins.
+fn add_color_scheme_hint(headers: &mut Vec<(String, String)>) {
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("sec-ch-prefers-color-scheme"))
+    {
+        headers.push((
+            "Sec-CH-Prefers-Color-Scheme".to_owned(),
+            if browser_core::system_prefers_dark() {
+                "dark"
+            } else {
+                "light"
+            }
+            .to_owned(),
+        ));
+    }
+}
+
 fn add_default_accept(headers: &mut Vec<(String, String)>) {
     if !headers
         .iter()
@@ -1906,6 +1926,7 @@ impl TabbedNetClient {
                 !name.eq_ignore_ascii_case("origin") && !name.eq_ignore_ascii_case("cookie")
             });
             add_default_user_agent(&mut wire.headers);
+            add_color_scheme_hint(&mut wire.headers);
             wire.headers
                 .push(("Origin".to_owned(), origin_value.clone()));
             if credentials == CredentialsMode::Include {
@@ -2064,6 +2085,7 @@ impl TabbedNetClient {
                 wire.headers.push(("Cookie".to_owned(), cookie_header));
             }
             add_default_user_agent(&mut wire.headers);
+            add_color_scheme_hint(&mut wire.headers);
             if hop_is_get {
                 add_default_accept(&mut wire.headers);
             }

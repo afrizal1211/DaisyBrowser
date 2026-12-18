@@ -91,6 +91,64 @@ impl ContainerId {
     pub const WORK: Self = Self(2);
 }
 
+/// Detects a dark system color scheme without new dependencies:
+/// `DAISY_PREFERS_DARK` override, `COLOR_SCHEME`, `GTK_THEME`, then
+/// the gtk-3.0/gtk-4.0 `settings.ini` most Linux desktops write
+/// (KDE Plasma sets `gtk-application-prefer-dark-theme=true`).
+#[must_use]
+pub fn system_prefers_dark() -> bool {
+    use std::io::Read as _;
+    if let Ok(value) = std::env::var("DAISY_PREFERS_DARK") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "dark" => return true,
+            "0" | "false" | "light" => return false,
+            _ => {}
+        }
+    }
+    if let Ok(value) = std::env::var("COLOR_SCHEME") {
+        if value.trim().eq_ignore_ascii_case("dark") {
+            return true;
+        }
+        if value.trim().eq_ignore_ascii_case("light") {
+            return false;
+        }
+    }
+    if let Ok(value) = std::env::var("GTK_THEME") {
+        if value.to_ascii_lowercase().contains("dark") {
+            return true;
+        }
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    for version in ["gtk-3.0", "gtk-4.0"] {
+        let path = std::path::Path::new(&home)
+            .join(".config")
+            .join(version)
+            .join("settings.ini");
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        let _ = file.take(65_536).read_to_end(&mut bytes);
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines().take(128) {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim().to_ascii_lowercase();
+            if key == "gtk-application-prefer-dark-theme" {
+                return value == "true";
+            }
+            if key == "gtk-theme-name" && value.contains("dark") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 8-bit-per-channel RGBA color, non-premultiplied.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Color {

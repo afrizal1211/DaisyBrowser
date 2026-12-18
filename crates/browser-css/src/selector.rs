@@ -1,8 +1,8 @@
 //! Selector list splitting, specificity, and matching.
 //!
-//! Supported pseudo-classes: `:hover`, `:focus`, `:active` (from
-//! [`ElementSignature::pseudo`]), `:first-child`, `:last-child`, and
-//! `:nth-child(...)`. Other pseudo-classes and all pseudo-elements never
+//! Supported pseudo-classes: `:root`, `:hover`, `:focus`, `:active`
+//! (from [`ElementSignature::pseudo`]), `:first-child`, `:last-child`,
+//! and `:nth-child(...)`. Other pseudo-classes and all pseudo-elements never
 //! match. Invalid selector syntax never matches (and never panics).
 
 use crate::{CssError, ElementSignature, Specificity};
@@ -263,6 +263,7 @@ struct AttrCondition {
 
 #[derive(Clone, Debug, PartialEq)]
 enum PseudoClass {
+    Root,
     Hover,
     Focus,
     Active,
@@ -548,6 +549,7 @@ fn parse_compound(chars: &[char], pos: &mut usize) -> Option<Compound> {
                     compound.never = true;
                 } else {
                     match lowered.as_str() {
+                        "root" => compound.pseudos.push(PseudoClass::Root),
                         "hover" => compound.pseudos.push(PseudoClass::Hover),
                         "focus" => compound.pseudos.push(PseudoClass::Focus),
                         "active" => compound.pseudos.push(PseudoClass::Active),
@@ -648,8 +650,9 @@ fn nth_matches(a: i32, b: i32, position: usize) -> bool {
     diff % a == 0 && diff / a >= 0
 }
 
-fn pseudo_matches(pseudo: &PseudoClass, element: &ElementSignature) -> bool {
+fn pseudo_matches(pseudo: &PseudoClass, element: &ElementSignature, is_root: bool) -> bool {
     match pseudo {
+        PseudoClass::Root => is_root,
         PseudoClass::Hover => element.pseudo.hovered,
         PseudoClass::Focus => element.pseudo.focused,
         PseudoClass::Active => element.pseudo.active,
@@ -670,7 +673,7 @@ fn pseudo_matches(pseudo: &PseudoClass, element: &ElementSignature) -> bool {
 const MAX_ELEMENT_CLASSES: usize = 256;
 const MAX_COMPOUND_SIMPLES: usize = 32;
 
-fn compound_matches(compound: &Compound, element: &ElementSignature) -> bool {
+fn compound_matches(compound: &Compound, element: &ElementSignature, is_root: bool) -> bool {
     if compound.never || !compound.has_any {
         return false;
     }
@@ -719,7 +722,7 @@ fn compound_matches(compound: &Compound, element: &ElementSignature) -> bool {
         }
     }
     for pseudo in &compound.pseudos {
-        if !pseudo_matches(pseudo, element) {
+        if !pseudo_matches(pseudo, element, is_root) {
             return false;
         }
     }
@@ -754,7 +757,7 @@ pub(crate) fn matches_complex(
     };
     let element_position = ancestors.len();
     let mut current = vec![false; element_position + 1];
-    if compound_matches(last_compound, element) {
+    if compound_matches(last_compound, element, ancestors.is_empty()) {
         current[element_position] = true;
     }
     for idx in (0..last).rev() {
@@ -770,7 +773,7 @@ pub(crate) fn matches_complex(
                 for position in 1..=element_position {
                     if current[position] {
                         if let Some(node) = node_at(position - 1, element, ancestors) {
-                            if compound_matches(compound, node) {
+                            if compound_matches(compound, node, position - 1 == 0) {
                                 next[position - 1] = true;
                             }
                         }
@@ -782,7 +785,7 @@ pub(crate) fn matches_complex(
                     return false;
                 };
                 for (position, node) in ancestors.iter().enumerate().take(max_position) {
-                    if compound_matches(compound, node) {
+                    if compound_matches(compound, node, position == 0) {
                         next[position] = true;
                     }
                 }
@@ -922,6 +925,26 @@ mod tests {
         assert!(!matches_selector("body > p", &p, &ancestors));
         assert!(!matches_selector("span p", &p, &ancestors));
         assert!(!matches_selector("p > div", &p, &ancestors));
+    }
+
+    #[test]
+    fn root_pseudo_matches_only_the_root_element() {
+        let html = element("html", None, &[]);
+        assert!(matches_selector(":root", &html, &[]));
+        assert!(matches_selector("html:root", &html, &[]));
+        let body = element("body", None, &[]);
+        assert!(!matches_selector(
+            ":root",
+            &body,
+            std::slice::from_ref(&html)
+        ));
+        assert!(matches_selector(
+            ":root body",
+            &body,
+            std::slice::from_ref(&html)
+        ));
+        let div = element("div", None, &["x"]);
+        assert!(matches_selector(":root .x", &div, &[html, body]));
     }
 
     #[test]
