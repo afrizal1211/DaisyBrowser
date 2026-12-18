@@ -334,6 +334,37 @@ impl ShadowDom {
         handle
     }
 
+    /// Creates a detached text node handle (for `createTextNode` and
+    /// fragment import). Returns NO_HANDLE when caps are hit.
+    pub(crate) fn create_text_node(&mut self, text: &str) -> Handle {
+        if self.mutation_limit_hit || text.len() > MAX_TEXT_BYTES {
+            return NO_HANDLE;
+        }
+        let new_total = self.text_bytes.saturating_add(text.len());
+        if new_total > MAX_DOCUMENT_TEXT_BYTES {
+            return NO_HANDLE;
+        }
+        let handle = self.alloc_handle();
+        self.nodes.insert(
+            handle,
+            ShadowNode {
+                parent: None,
+                children: Vec::new(),
+                kind: NodeKind::Text,
+                tag: String::new(),
+                text: text.to_owned(),
+                attributes: BTreeMap::new(),
+                existing: None,
+            },
+        );
+        self.text_bytes = new_total;
+        self.record_mutation(DomMutation::SetText {
+            handle,
+            text: text.to_owned(),
+        });
+        handle
+    }
+
     pub(crate) fn set_text(&mut self, handle: Handle, text: &str) -> bool {
         if self.mutation_limit_hit || text.len() > MAX_TEXT_BYTES {
             return false;

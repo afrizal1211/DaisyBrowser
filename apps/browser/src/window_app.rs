@@ -411,6 +411,12 @@ impl JsHost for AppJsHost {
         }
     }
 
+    fn create_text_node(&mut self, text: &str) -> Result<NodeId, JsError> {
+        self.lock_doc()?
+            .create_text_node(text)
+            .map_err(|err| JsError::Host(err.to_string()))
+    }
+
     fn storage_get(
         &mut self,
         kind: StorageKind,

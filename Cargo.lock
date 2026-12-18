@@ -365,6 +365,7 @@ name = "browser-js"
 version = "1.1.0"
 dependencies = [
  "browser-core",
+ "browser-dom",
  "rquickjs",
  "thiserror 2.0.21",
 ]

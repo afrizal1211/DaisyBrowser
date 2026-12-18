@@ -891,6 +891,19 @@ fn flush_shadow(
             }
         }
     }
+    // Temp text nodes (createTextNode / fragment import) resolve via
+    // the host text factory before any SetText/AppendChild replay.
+    for mutation in mutations {
+        if let DomMutation::SetText { handle, text } = mutation {
+            let is_temp_text = shadow
+                .node(*handle)
+                .is_some_and(|node| node.kind == NodeKind::Text && node.existing.is_none());
+            if is_temp_text && !resolved.contains_key(handle) {
+                let id = host.create_text_node(text)?;
+                resolved.insert(*handle, id);
+            }
+        }
+    }
     for mutation in mutations {
         match mutation {
             DomMutation::CreateElement { .. } => {}
@@ -1113,6 +1126,12 @@ mod tests {
         fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {
             let mut guard = lock_state(&self.state);
             let handle = guard.shadow.create_element(tag);
+            Ok(NodeId::new(handle))
+        }
+
+        fn create_text_node(&mut self, text: &str) -> Result<NodeId, JsError> {
+            let mut guard = lock_state(&self.state);
+            let handle = guard.shadow.create_text_node(text);
             Ok(NodeId::new(handle))
         }
 
@@ -1636,6 +1655,44 @@ mod tests {
             Err(_) => return,
         }
         assert_eq!(p_text(&state), "hello");
+    }
+
+    #[test]
+    fn domparser_and_inner_html_roundtrip() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        // Parse a fragment, query it detached, then move a node into
+        // the live document.
+        let first = eval_with(
+            &mut engine,
+            &state,
+            "var d = new DOMParser().parseFromString('<div><p>nested</p></div>', 'text/html'); \
+             d.querySelector('p').textContent === 'nested'",
+        );
+        assert_eq!(
+            first.as_ref().ok(),
+            Some(&JsValue::Bool(true)),
+            "first eval: {first:?}"
+        );
+        let _ignored = eval_with(
+            &mut engine,
+            &state,
+            "var d2 = new DOMParser().parseFromString('<p>added</p>', 'text/html'); \
+             document.querySelector('p').appendChild(d2.querySelector('p'));",
+        );
+        assert_eq!(p_text(&state), "oldadded");
+        // innerHTML set/get on a live element.
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "var el = document.querySelector('p'); el.innerHTML = '<b>bold</b>'; el.innerHTML"
+            )
+            .ok(),
+            Some(JsValue::String("<b>bold</b>".to_owned()))
+        );
     }
 
     #[test]

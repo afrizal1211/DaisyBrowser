@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use browser_core::{NodeId, Origin, Url};
+use browser_core::{DomTree as _, NodeId, Origin, Url};
+use browser_dom::HtmlParser as _;
 use rquickjs::function::{Opt, Rest};
 use rquickjs::object::Accessor;
 use rquickjs::{Array, Ctx, Function, IntoJs, Object, Persistent, Promise, Value};
@@ -647,6 +648,9 @@ XMLHttpRequest.DONE = 4;
 XMLHttpRequest.prototype.UNSENT = 0; XMLHttpRequest.prototype.OPENED = 1;
 XMLHttpRequest.prototype.HEADERS_RECEIVED = 2; XMLHttpRequest.prototype.LOADING = 3;
 XMLHttpRequest.prototype.DONE = 4;
+globalThis.DOMParser = class DOMParser {
+  parseFromString(html, type) { return __daisyParseHTML(String(html)); }
+};
 "##;
 
 pub(crate) struct TimerEntry {
@@ -1033,6 +1037,418 @@ fn element_handle(child: &Object<'_>) -> Result<Handle, rquickjs::Error> {
 }
 
 /// Builds a JS element proxy bound to one shadow handle.
+/// Escapes text content for HTML serialization.
+fn escape_html_text_into(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Escapes a double-quoted attribute value for serialization.
+fn escape_html_attr_into(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+const HTML_VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+fn serialize_shadow_node(shadow: &ShadowDom, handle: Handle, out: &mut String, budget: &mut usize) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let Some(node) = shadow.node(handle) else {
+        return;
+    };
+    match node.kind {
+        browser_core::NodeKind::Text => escape_html_text_into(out, &node.text),
+        browser_core::NodeKind::Element => {
+            out.push('<');
+            out.push_str(&node.tag);
+            for (name, value) in &node.attributes {
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("=\"");
+                escape_html_attr_into(out, value);
+                out.push('"');
+            }
+            out.push('>');
+            if !HTML_VOID_TAGS.contains(&node.tag.as_str()) {
+                for child in node.children.clone() {
+                    serialize_shadow_node(shadow, child, out, budget);
+                }
+                out.push_str("</");
+                out.push_str(&node.tag);
+                out.push('>');
+            }
+        }
+        _ => {}
+    }
+}
+
+fn serialize_children_html(shadow: &ShadowDom, handle: Handle) -> String {
+    let mut out = String::new();
+    if let Some(node) = shadow.node(handle) {
+        let children = node.children.clone();
+        let mut budget: usize = 8192;
+        for child in children {
+            serialize_shadow_node(shadow, child, &mut out, &mut budget);
+        }
+    }
+    if out.len() > 1_048_576 {
+        out.truncate(1_048_576);
+    }
+    out
+}
+
+/// Parses HTML with the browser DOM parser under a hard input cap.
+fn parse_html_bounded(html: &str) -> Option<browser_dom::Document> {
+    if html.len() > 1_048_576 {
+        return None;
+    }
+    browser_dom::Html5Parser::new()
+        .parse(html, None, &browser_core::ResourceLimits::default())
+        .ok()
+}
+
+/// First element with `tag` at or under `root` in document order.
+fn find_first_tag_in_doc(doc: &browser_dom::Document, root: NodeId, tag: &str) -> Option<NodeId> {
+    let mut stack: Vec<NodeId> = vec![root];
+    while let Some(id) = stack.pop() {
+        match doc.node(id).map(|node| &node.payload) {
+            Some(browser_dom::NodePayload::Element(data)) if data.tag == tag => {
+                return Some(id);
+            }
+            _ => {}
+        }
+        let mut children = doc.child_ids(id);
+        children.reverse();
+        stack.extend(children);
+    }
+    None
+}
+
+/// Imports a parsed DOM subtree into the shadow tree. Returns the
+/// new shadow handle, or None when caps reject the subtree root.
+fn import_into_shadow(
+    shadow: &mut ShadowDom,
+    src: &browser_dom::Document,
+    src_id: NodeId,
+    depth: usize,
+) -> Option<Handle> {
+    if depth > 256 {
+        return None;
+    }
+    let payload = src.node(src_id)?.payload.clone();
+    match payload {
+        browser_dom::NodePayload::Element(data) => {
+            let handle = shadow.create_element(&data.tag);
+            if handle == 0 {
+                return None;
+            }
+            for (name, value) in &data.attributes {
+                let _applied = shadow.set_attribute(handle, name, value);
+            }
+            for child in src.child_ids(src_id) {
+                if let Some(child_handle) = import_into_shadow(shadow, src, child, depth + 1) {
+                    let _appended = shadow.append_child(handle, child_handle);
+                }
+            }
+            Some(handle)
+        }
+        browser_dom::NodePayload::Text(text) => {
+            let handle = shadow.create_text_node(&text);
+            if handle == 0 {
+                None
+            } else {
+                Some(handle)
+            }
+        }
+        browser_dom::NodePayload::Document => {
+            // Fragment parses have no <html> wrapper: the first
+            // element child becomes the imported root.
+            for child in src.child_ids(src_id) {
+                if let Some(handle) = import_into_shadow(shadow, src, child, depth + 1) {
+                    return Some(handle);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Replaces an element's children with the parsed fragment.
+fn set_inner_html(shared: &Rc<Mutex<Shared>>, handle: Handle, html: &str) {
+    let Some(doc) = parse_html_bounded(&format!("<body>{html}</body>")) else {
+        return;
+    };
+    let body = find_first_tag_in_doc(&doc, doc.root_id(), "body").unwrap_or_else(|| doc.root_id());
+    let children: Vec<NodeId> = doc.child_ids(body);
+    let mut guard = lock_shared(shared);
+    let Some(shadow) = guard.shadow.as_mut() else {
+        return;
+    };
+    let old_children = shadow
+        .node(handle)
+        .map_or_else(Vec::new, |node| node.children.clone());
+    for child in old_children {
+        let _removed = shadow.remove_child(handle, child);
+    }
+    for child in children {
+        if let Some(imported) = import_into_shadow(shadow, &doc, child, 0) {
+            let _appended = shadow.append_child(handle, imported);
+        }
+    }
+}
+
+fn find_shadow_tag(shadow: &ShadowDom, root: Handle, tag: &str) -> Option<Handle> {
+    let mut stack: Vec<Handle> = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(node) = shadow.node(id) else {
+            continue;
+        };
+        if node.kind == browser_core::NodeKind::Element && node.tag == tag {
+            return Some(id);
+        }
+        let mut children = node.children.clone();
+        children.reverse();
+        stack.extend(children);
+    }
+    None
+}
+
+/// Preorder handles of the subtree rooted at `root` (inclusive).
+fn shadow_subtree_handles(shadow: &ShadowDom, root: Handle) -> Vec<Handle> {
+    let mut out = Vec::new();
+    let mut stack: Vec<Handle> = vec![root];
+    while let Some(id) = stack.pop() {
+        out.push(id);
+        if let Some(node) = shadow.node(id) {
+            let mut children = node.children.clone();
+            children.reverse();
+            stack.extend(children);
+        }
+        if out.len() > 8192 {
+            break;
+        }
+    }
+    out
+}
+
+/// Minimal selector match for detached-document queries:
+/// `tag`, `.class`, `#id`, and `tag.class` / `tag#id` compounds.
+fn shadow_matches_simple(shadow: &ShadowDom, handle: Handle, selector: &str) -> bool {
+    let Some(node) = shadow.node(handle) else {
+        return false;
+    };
+    if node.kind != browser_core::NodeKind::Element {
+        return false;
+    }
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return false;
+    }
+    let (tag_part, class_part, id_part) = if let Some(stripped) = selector.strip_prefix('.') {
+        ("", Some(stripped), None)
+    } else if let Some(stripped) = selector.strip_prefix('#') {
+        ("", None, Some(stripped))
+    } else if let Some(pos) = selector.find(['.', '#']) {
+        let (tag, rest) = selector.split_at(pos);
+        if let Some(class) = rest.strip_prefix('.') {
+            (tag, Some(class), None)
+        } else if let Some(id) = rest.strip_prefix('#') {
+            (tag, None, Some(id))
+        } else {
+            (tag, None, None)
+        }
+    } else {
+        (selector, None, None)
+    };
+    if !tag_part.is_empty() && node.tag != tag_part.to_ascii_lowercase() {
+        return false;
+    }
+    if let Some(class) = class_part {
+        let matched = node
+            .attributes
+            .get("class")
+            .is_some_and(|value| value.split_whitespace().any(|c| c == class));
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(id) = id_part {
+        if node.attributes.get("id").map(String::as_str) != Some(id) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Document object for a detached parsed tree (`DOMParser` result):
+/// queries are scoped to the imported subtree.
+fn make_detached_document<'js>(
+    ctx: &Ctx<'js>,
+    shared: &Rc<Mutex<Shared>>,
+    root: Handle,
+) -> Result<Object<'js>, rquickjs::Error> {
+    let doc = Object::new(ctx.clone())?;
+    doc.set("documentElement", make_element(ctx, shared, root)?)?;
+    let (body, head) = {
+        let guard = lock_shared(shared);
+        match guard.shadow.as_ref() {
+            Some(shadow) => (
+                find_shadow_tag(shadow, root, "body"),
+                find_shadow_tag(shadow, root, "head"),
+            ),
+            None => (None, None),
+        }
+    };
+    doc.set(
+        "body",
+        match body {
+            Some(found) => make_element(ctx, shared, found)?.into_value(),
+            None => Value::new_null(ctx.clone()),
+        },
+    )?;
+    doc.set(
+        "head",
+        match head {
+            Some(found) => make_element(ctx, shared, found)?.into_value(),
+            None => Value::new_null(ctx.clone()),
+        },
+    )?;
+    let shared_query = Rc::clone(shared);
+    doc.set(
+        "querySelector",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, selector: String| -> Result<Value<'js>, rquickjs::Error> {
+                let found = {
+                    let guard = lock_shared(&shared_query);
+                    guard.shadow.as_ref().and_then(|shadow| {
+                        shadow_subtree_handles(shadow, root)
+                            .into_iter()
+                            .find(|candidate| shadow_matches_simple(shadow, *candidate, &selector))
+                    })
+                };
+                match found {
+                    Some(handle) => Ok(make_element(&ctx, &shared_query, handle)?.into_value()),
+                    None => Ok(Value::new_null(ctx.clone())),
+                }
+            },
+        )?,
+    )?;
+    let shared_query_all = Rc::clone(shared);
+    doc.set(
+        "querySelectorAll",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, selector: String| -> Result<Object<'js>, rquickjs::Error> {
+                let handles: Vec<Handle> = {
+                    let guard = lock_shared(&shared_query_all);
+                    match guard.shadow.as_ref() {
+                        Some(shadow) => shadow_subtree_handles(shadow, root)
+                            .into_iter()
+                            .filter(|candidate| {
+                                shadow_matches_simple(shadow, *candidate, &selector)
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    }
+                };
+                let array = Array::new(ctx.clone())?;
+                for (index, handle) in handles.into_iter().enumerate() {
+                    array.set(index, make_element(&ctx, &shared_query_all, handle)?)?;
+                }
+                Ok(array.into_object())
+            },
+        )?,
+    )?;
+    let shared_by_id = Rc::clone(shared);
+    doc.set(
+        "getElementById",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, id: String| -> Result<Value<'js>, rquickjs::Error> {
+                let found = {
+                    let guard = lock_shared(&shared_by_id);
+                    guard.shadow.as_ref().and_then(|shadow| {
+                        shadow_subtree_handles(shadow, root)
+                            .into_iter()
+                            .find(|candidate| {
+                                shadow
+                                    .node(*candidate)
+                                    .and_then(|node| node.attributes.get("id"))
+                                    .is_some_and(|value| value == &id)
+                            })
+                    })
+                };
+                match found {
+                    Some(handle) => Ok(make_element(&ctx, &shared_by_id, handle)?.into_value()),
+                    None => Ok(Value::new_null(ctx.clone())),
+                }
+            },
+        )?,
+    )?;
+    let shared_create = Rc::clone(shared);
+    doc.set(
+        "createElement",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, tag: String| -> Result<Object<'js>, rquickjs::Error> {
+                let handle = {
+                    let mut guard = lock_shared(&shared_create);
+                    match guard.shadow.as_mut() {
+                        Some(shadow) => shadow.create_element(&tag),
+                        None => return Err(rquickjs::Error::Unknown),
+                    }
+                };
+                if handle == 0 {
+                    return Err(rquickjs::Error::Unknown);
+                }
+                make_element(&ctx, &shared_create, handle)
+            },
+        )?,
+    )?;
+    let shared_text = Rc::clone(shared);
+    doc.set(
+        "createTextNode",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, text: String| -> Result<Object<'js>, rquickjs::Error> {
+                let handle = {
+                    let mut guard = lock_shared(&shared_text);
+                    match guard.shadow.as_mut() {
+                        Some(shadow) => shadow.create_text_node(&text),
+                        None => return Err(rquickjs::Error::Unknown),
+                    }
+                };
+                if handle == 0 {
+                    return Err(rquickjs::Error::Unknown);
+                }
+                make_element(&ctx, &shared_text, handle)
+            },
+        )?,
+    )?;
+    Ok(doc)
+}
+
 pub(crate) fn make_element<'js>(
     ctx: &Ctx<'js>,
     shared: &Rc<Mutex<Shared>>,
@@ -1060,6 +1476,23 @@ pub(crate) fn make_element<'js>(
         }
     };
     object.prop("textContent", Accessor::new(getter, setter))?;
+    let shared_html_get = Rc::clone(shared);
+    let html_getter = move || -> String {
+        let guard = lock_shared(&shared_html_get);
+        match guard.shadow.as_ref() {
+            Some(shadow) => serialize_children_html(shadow, handle),
+            None => String::new(),
+        }
+    };
+    let shared_html_set = Rc::clone(shared);
+    let html_setter = move |value: Value<'js>| {
+        let html = match value.as_string() {
+            Some(text) => text.to_string().unwrap_or_default(),
+            None => format_value(&value),
+        };
+        set_inner_html(&shared_html_set, handle, &html);
+    };
+    object.prop("innerHTML", Accessor::new(html_getter, html_setter))?;
 
     let shared_value = Rc::clone(shared);
     let value_getter = move || -> String {
@@ -1541,6 +1974,26 @@ fn make_document<'js>(
                     return Err(rquickjs::Error::Unknown);
                 }
                 make_element(&ctx, &shared_create, handle)
+            },
+        )?,
+    )?;
+    let shared_text = Rc::clone(shared);
+    document.set(
+        "createTextNode",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, text: String| -> Result<Object<'js>, rquickjs::Error> {
+                let handle = {
+                    let mut guard = lock_shared(&shared_text);
+                    match guard.shadow.as_mut() {
+                        Some(shadow) => shadow.create_text_node(&text),
+                        None => return Err(rquickjs::Error::Unknown),
+                    }
+                };
+                if handle == 0 {
+                    return Err(rquickjs::Error::Unknown);
+                }
+                make_element(&ctx, &shared_text, handle)
             },
         )?,
     )?;
@@ -2062,6 +2515,48 @@ fn install_inner<'js>(
     // URLSearchParams, XMLHttpRequest, matchMedia, getComputedStyle,
     // requestAnimationFrame, inert window listeners). Installed last so
     // `requestAnimationFrame` can ride the timers registered above.
+    let shared_parse = Rc::clone(&shared);
+    globals.set(
+        "__daisyParseHTML",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, html: String| -> Result<Value<'js>, rquickjs::Error> {
+                if html.len() > 1_048_576 {
+                    return Err(rquickjs::Error::new_from_js_message(
+                        "DOMParser",
+                        "String",
+                        "DOMParser input too large",
+                    ));
+                }
+                let Some(doc) = parse_html_bounded(&html) else {
+                    return Err(rquickjs::Error::new_from_js_message(
+                        "DOMParser",
+                        "String",
+                        "DOMParser parse failed",
+                    ));
+                };
+                let src_root = find_first_tag_in_doc(&doc, doc.root_id(), "html")
+                    .unwrap_or_else(|| doc.root_id());
+                let root_handle = {
+                    let mut guard = lock_shared(&shared_parse);
+                    match guard.shadow.as_mut() {
+                        Some(shadow) => import_into_shadow(shadow, &doc, src_root, 0),
+                        None => None,
+                    }
+                };
+                match root_handle {
+                    Some(handle) => {
+                        Ok(make_detached_document(&ctx, &shared_parse, handle)?.into_value())
+                    }
+                    None => Err(rquickjs::Error::new_from_js_message(
+                        "DOMParser",
+                        "String",
+                        "DOMParser import failed",
+                    )),
+                }
+            },
+        )?,
+    )?;
     let _: () = ctx.eval(COMPAT_JS)?;
     Ok(())
 }

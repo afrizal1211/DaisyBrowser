@@ -202,6 +202,12 @@ pub trait JsHost: Send {
     /// override this; the default ignores the request.
     fn navigate(&mut self, _url: &str) {}
 
+    /// Creates a detached text node (for `createTextNode` / fragment import).
+    /// Default: unsupported.
+    fn create_text_node(&mut self, _text: &str) -> Result<NodeId, JsError> {
+        Err(JsError::Host("create_text_node not supported".to_owned()))
+    }
+
     /// Reads one web-storage key for `origin`.
     fn storage_get(
         &mut self,

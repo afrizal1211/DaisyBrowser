@@ -38,6 +38,13 @@ pub enum DomError {
     },
     #[error("HTML parse failed: {0}")]
     Parse(String),
+    #[error("text node too large: {len} bytes (maximum {max})")]
+    TextTooLarge {
+        /// Text length in bytes.
+        len: usize,
+        /// Configured maximum.
+        max: usize,
+    },
     #[error("export limit exceeded: maximum {max} bytes")]
     ExportLimitExceeded {
         /// Configured maximum.
@@ -441,6 +448,37 @@ impl Document {
                     tag.to_ascii_lowercase(),
                     BTreeMap::new(),
                 )),
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        Ok(id)
+    }
+
+    /// Creates a detached text node (script host `createTextNode` support).
+    ///
+    /// # Errors
+    /// Returns [`DomError::NodeLimitExceeded`] at the node limit or
+    /// [`DomError::InvalidNode`] for oversized text.
+    pub fn create_text_node(&mut self, text: &str) -> Result<NodeId, DomError> {
+        if self.nodes.len() >= self.limits.max_dom_nodes {
+            return Err(DomError::NodeLimitExceeded {
+                max: self.limits.max_dom_nodes,
+            });
+        }
+        if text.len() > 1024 * 1024 {
+            return Err(DomError::TextTooLarge {
+                len: text.len(),
+                max: 1024 * 1024,
+            });
+        }
+        let id = NodeId::new(self.next_id);
+        self.next_id = self.next_id.saturating_add(1).max(2);
+        self.nodes.insert(
+            id,
+            ArenaNode {
+                id,
+                payload: NodePayload::Text(text.to_owned()),
                 parent: None,
                 children: Vec::new(),
             },
