@@ -772,6 +772,12 @@ impl CspPolicy {
     /// the CSP specification allows it.
     #[must_use]
     pub fn source_list(&self, directive: CspDirective) -> Option<&[String]> {
+        if matches!(
+            directive,
+            CspDirective::BaseUri | CspDirective::FrameAncestors
+        ) {
+            return self.directives.get(&directive).map(Vec::as_slice);
+        }
         self.directives
             .get(&directive)
             .or_else(|| self.directives.get(&CspDirective::DefaultSrc))
@@ -966,6 +972,17 @@ mod tests {
         assert_eq!(origin.host, "example.com");
         assert_eq!(origin.port, 443);
         assert_eq!(origin.key(), "https://example.com:443");
+    }
+
+    #[test]
+    fn csp_base_uri_and_frame_ancestors_do_not_fall_back() {
+        let mut policy = CspPolicy::default();
+        policy
+            .directives
+            .insert(CspDirective::DefaultSrc, vec!["*".to_owned()]);
+        assert!(policy.source_list(CspDirective::ScriptSrc).is_some());
+        assert!(policy.source_list(CspDirective::BaseUri).is_none());
+        assert!(policy.source_list(CspDirective::FrameAncestors).is_none());
     }
 
     #[cfg(feature = "async-rt")]

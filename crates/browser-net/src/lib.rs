@@ -284,19 +284,22 @@ impl CookieJar {
         // approximation without a public-suffix list).
         if let Some(domain) = domain_attr {
             if !domain.is_empty() {
+                let domain = domain.trim_end_matches('.');
                 let suffix_match =
                     request_host == domain || request_host.ends_with(&format!(".{domain}"));
                 let label_count = domain.split('.').filter(|part| !part.is_empty()).count();
                 // IP hosts accept only an exact Domain match (no partial
                 // suffixes like Domain=0.1 for 127.0.0.1).
                 let host_is_ip = request_host.parse::<std::net::IpAddr>().is_ok();
+                let public_suffix = !host_is_ip && psl::suffix_str(domain) == Some(domain);
                 if !suffix_match
                     || (label_count < 2 && request_host != domain)
                     || (host_is_ip && domain != request_host)
+                    || public_suffix
                 {
                     return;
                 }
-                cookie.domain = domain;
+                cookie.domain = domain.to_owned();
                 cookie.host_only = false;
             }
         }
@@ -891,6 +894,19 @@ mod tests {
         // Public-suffix style Domain is rejected.
         jar.set_from_header("a=1; Domain=com; Path=/", &origin);
         assert_eq!(jar.header_for(&page), "");
+        if let (Some(multi), Some(sub_multi)) = (
+            parse_url("https://shop.foo.co.uk/"),
+            parse_url("https://user.github.io/"),
+        ) {
+            let mut suffix_jar = CookieJar::new();
+            suffix_jar.set_from_header("a=1; Domain=co.uk; Path=/", &multi);
+            assert_eq!(suffix_jar.header_for(&multi), "");
+            suffix_jar.set_from_header("b=1; Domain=foo.co.uk; Path=/", &multi);
+            assert!(suffix_jar.header_for(&multi).contains("b=1"));
+            let mut github_jar = CookieJar::new();
+            github_jar.set_from_header("c=1; Domain=github.io; Path=/", &sub_multi);
+            assert_eq!(github_jar.header_for(&sub_multi), "");
+        }
         // Unrelated Domain is rejected.
         jar.set_from_header("b=1; Domain=other.com; Path=/", &origin);
         assert_eq!(jar.header_for(&page), "");

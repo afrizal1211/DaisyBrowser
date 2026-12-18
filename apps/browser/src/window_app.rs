@@ -1326,6 +1326,10 @@ fn form_ancestor(doc: &browser_dom::Document, node: NodeId) -> Option<NodeId> {
     None
 }
 
+fn file_navigation_allowed(document_url: &Url, target: &Url) -> bool {
+    target.scheme() != "file" || document_url.scheme() == "file"
+}
+
 fn resolve_href(doc: &browser_dom::Document, node: NodeId, base: &Url) -> Option<Url> {
     let mut current = Some(node);
     while let Some(id) = current {
@@ -1677,6 +1681,12 @@ impl WindowDelegate for AppDelegate {
         let Some(url) = resolve_href(&doc_guard, node, &base_url) else {
             return;
         };
+        // Web content may not pivot into the local filesystem. Address-bar
+        // navigation stays user-initiated and a file:// document may keep
+        // navigating within file://.
+        if !file_navigation_allowed(&base_url, &url) {
+            return;
+        }
         if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
             eprintln!("browser: navigation dispatch failed: {err}");
         }
@@ -2627,5 +2637,17 @@ mod stop_regression_tests {
             .pending
             .iter()
             .any(|cmd| matches!(cmd, WorkerCommand::ReloadActive)));
+    }
+
+    #[test]
+    fn file_navigation_is_limited_to_file_documents() {
+        let Ok(web) = Url::parse("https://example.com/") else {
+            return;
+        };
+        let Ok(file) = Url::parse("file:///etc/passwd") else {
+            return;
+        };
+        assert!(!file_navigation_allowed(&web, &file));
+        assert!(file_navigation_allowed(&file, &file));
     }
 }

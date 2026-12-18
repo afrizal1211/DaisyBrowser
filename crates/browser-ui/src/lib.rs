@@ -174,6 +174,8 @@ pub enum UiShortcut {
     NextTab,
     /// Ctrl+Shift+Tab
     PreviousTab,
+    /// Ctrl+Shift+P
+    TogglePrivate,
 }
 
 impl UiShortcut {
@@ -194,6 +196,7 @@ impl UiShortcut {
             (true, false, false, "l") => Some(Self::FocusAddressBar),
             (true, false, false, "tab") => Some(Self::NextTab),
             (true, false, true, "tab") => Some(Self::PreviousTab),
+            (true, false, true, "p") => Some(Self::TogglePrivate),
             _ => None,
         }
     }
@@ -759,6 +762,10 @@ mod tests {
         assert_eq!(
             UiShortcut::from_key(true, false, true, "Tab"),
             Some(UiShortcut::PreviousTab)
+        );
+        assert_eq!(
+            UiShortcut::from_key(true, false, true, "P"),
+            Some(UiShortcut::TogglePrivate)
         );
         assert_eq!(UiShortcut::from_key(false, false, false, "x"), None);
     }
