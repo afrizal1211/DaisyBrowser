@@ -271,12 +271,12 @@ fn is_control_box_tag(tag: &str, input_type: Option<&str>) -> bool {
 /// transparent (a styled background was already emitted earlier), and
 /// a fallback border only when every effective border width is zero
 /// (a styled border was already emitted earlier).
-/// Bakes element `opacity` into the alpha of every paint color
-/// (display commands carry no alpha-multiplier). Children inherit
-/// the adjusted style once, matching group-opacity closely enough
-/// for the common opacity:0/transition cases.
-fn apply_element_opacity(style: &mut ComputedStyle) {
-    let factor = style.opacity;
+/// Bakes the effective (ancestor-multiplied) `opacity` factor into
+/// the alpha of every paint color (display commands carry no
+/// alpha-multiplier). Group opacity: the factor is propagated to
+/// descendants by [`emit`], so an `opacity: 0` ancestor hides nested
+/// content, not just its direct text children.
+fn apply_element_opacity(style: &mut ComputedStyle, factor: f32) {
     if !factor.is_finite() || factor >= 1.0 {
         return;
     }
@@ -428,6 +428,7 @@ pub(crate) fn build_display_list(
         input.root,
         None,
         16.0,
+        1.0,
         dom,
         input,
         tree,
@@ -444,6 +445,7 @@ fn emit(
     node: NodeId,
     inherited: Option<&ComputedStyle>,
     parent_font_px: f32,
+    opacity_factor: f32,
     dom: &dyn DomTree,
     input: &LayoutInput,
     tree: &LayoutTree,
@@ -463,6 +465,7 @@ fn emit(
                     child,
                     None,
                     16.0,
+                    opacity_factor,
                     dom,
                     input,
                     tree,
@@ -481,7 +484,13 @@ fn emit(
                 return;
             };
             let mut owned_style = *style_ref;
-            apply_element_opacity(&mut owned_style);
+            let own_opacity = if owned_style.opacity.is_finite() {
+                owned_style.opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let effective_opacity = (opacity_factor * own_opacity).clamp(0.0, 1.0);
+            apply_element_opacity(&mut owned_style, effective_opacity);
             let style = &owned_style;
             if matches!(
                 style.visibility,
@@ -568,15 +577,10 @@ fn emit(
             if content_visible {
                 if let Some(callback) = img_resource {
                     if let Some(resource) = callback(node) {
-                        let opacity = if style.opacity.is_finite() {
-                            style.opacity.clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
                         out.push(DisplayCommand::Image {
                             dest: content,
                             resource,
-                            opacity,
+                            opacity: effective_opacity,
                         });
                     }
                 }
@@ -699,6 +703,7 @@ fn emit(
                     child,
                     Some(style),
                     font_px,
+                    effective_opacity,
                     dom,
                     input,
                     tree,

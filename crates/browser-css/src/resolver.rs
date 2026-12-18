@@ -318,6 +318,19 @@ impl CascadeResolver {
                     style.left = parsed;
                 }
             }
+            // Logical properties map to physical edges assuming LTR
+            // direction (the engine has no direction/writing-mode
+            // support yet): inline-start is left, inline-end is right.
+            "inset-inline-start" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.left = parsed;
+                }
+            }
+            "inset-inline-end" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.right = parsed;
+                }
+            }
             "font-size" => {
                 if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.font_size = parsed;
@@ -343,6 +356,16 @@ impl CascadeResolver {
                     style.margin[3] = parsed;
                 }
             }
+            "margin-inline-start" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.margin[3] = parsed;
+                }
+            }
+            "margin-inline-end" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.margin[1] = parsed;
+                }
+            }
             "padding-top" => {
                 if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.padding[0] = parsed;
@@ -361,6 +384,16 @@ impl CascadeResolver {
             "padding-left" => {
                 if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.padding[3] = parsed;
+                }
+            }
+            "padding-inline-start" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.padding[3] = parsed;
+                }
+            }
+            "padding-inline-end" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.padding[1] = parsed;
                 }
             }
             "color" => {
@@ -1603,6 +1636,21 @@ mod tests {
         assert_eq!(style.padding[3], LengthValue::Px(4.0));
         let mixed = resolve_style("div { width: calc(100% - 20px) }");
         assert_eq!(mixed.width, LengthValue::Auto);
+    }
+
+    #[test]
+    fn logical_inline_properties_map_to_physical_edges_ltr() {
+        let style = resolve_style(
+            "div { inset-inline-start: 3px; inset-inline-end: 5px; \
+             margin-inline-start: 7px; margin-inline-end: 11px; \
+             padding-inline-start: 13px; padding-inline-end: 17px }",
+        );
+        assert_eq!(style.left, LengthValue::Px(3.0));
+        assert_eq!(style.right, LengthValue::Px(5.0));
+        assert_eq!(style.margin[3], LengthValue::Px(7.0));
+        assert_eq!(style.margin[1], LengthValue::Px(11.0));
+        assert_eq!(style.padding[3], LengthValue::Px(13.0));
+        assert_eq!(style.padding[1], LengthValue::Px(17.0));
     }
 
     #[test]

@@ -509,3 +509,109 @@ fn google_components_paint_and_flow_invariants() {
         );
     }
 }
+
+#[test]
+fn google_ai_pill_layers_crossfade_without_overlap() {
+    let Some(html) = fixture("google_ai_pill.html") else {
+        return;
+    };
+    let Some((doc, frame)) = run_frame(&html, "google_ai_pill.html", 800.0, 600.0) else {
+        return;
+    };
+    let commands = frame.display_list.commands();
+    let painted = |needle: &str| {
+        commands
+            .iter()
+            .filter(|command| {
+                matches!(command, browser_paint::DisplayCommand::TextRun { text, .. } if text.contains(needle))
+            })
+            .count()
+    };
+    // Exactly one of the two pills shows each layer: the base pill
+    // shows Lens, the expanded pill shows Mode AI. The hidden layers
+    // (visibility:hidden) paint nothing in either state.
+    assert_eq!(
+        painted("Mode AI"),
+        1,
+        "Mode AI must paint only when expanded"
+    );
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(
+                command,
+                browser_paint::DisplayCommand::TextRun { text, .. } if text.trim() == "Lens"
+            ))
+            .count(),
+        1,
+        "Lens must paint only in the base pill"
+    );
+    let pills = find_by_class(&doc, "pill");
+    assert_eq!(pills.len(), 2);
+    let in_subtree = |root: NodeId, class: &str| -> Vec<NodeId> {
+        find_by_class(&doc, class)
+            .into_iter()
+            .filter(|candidate| {
+                let mut stack = vec![root];
+                let mut found = false;
+                while let Some(id) = stack.pop() {
+                    if id == *candidate {
+                        found = true;
+                        break;
+                    }
+                    stack.extend(doc.child_ids(id));
+                }
+                found
+            })
+            .collect()
+    };
+    for pill in &pills {
+        let pill_rect = rect_of(&frame, *pill).expect("pill box");
+        let expanded = doc
+            .element_attribute(*pill, "class")
+            .is_some_and(|c| c.split_whitespace().any(|part| part == "expanded"));
+        // inset-inline-start positions the sparkle from the left
+        // (LTR): its box starts 12px inside the pill's padding box.
+        for sparkle in in_subtree(*pill, "sparkle") {
+            let sparkle_rect = rect_of(&frame, sparkle).expect("sparkle box");
+            assert!(
+                (sparkle_rect.x - (pill_rect.x + 12.0)).abs() <= 1.0,
+                "inset-inline-start ignored: sparkle {sparkle_rect:?} in pill {pill_rect:?}"
+            );
+        }
+        // inset-inline-end anchors the layer's right edge: flush in
+        // the base pill, 8px in when expanded (LTR).
+        let ai_layers = in_subtree(*pill, "layer-ai");
+        assert_eq!(ai_layers.len(), 1);
+        let ai_rect = rect_of(&frame, ai_layers[0]).expect("ai layer box");
+        let expected_right = if expanded {
+            pill_rect.right() - 8.0
+        } else {
+            pill_rect.right()
+        };
+        assert!(
+            (ai_rect.right() - expected_right).abs() <= 1.0,
+            "inset-inline-end ignored: ai layer {ai_rect:?} expected right {expected_right} in pill {pill_rect:?}"
+        );
+        if expanded {
+            // The sparkle must not sit on the visible AI label.
+            let sparkles = in_subtree(*pill, "sparkle");
+            let labels = in_subtree(*pill, "ai-label");
+            assert_eq!(sparkles.len(), 1);
+            assert_eq!(labels.len(), 1);
+            let sparkle_rect = rect_of(&frame, sparkles[0]).expect("sparkle box");
+            let label_rect = rect_of(&frame, labels[0]).expect("ai label box");
+            assert!(
+                sparkle_rect.right() <= label_rect.x + 0.5,
+                "sparkle overlaps AI label: {sparkle_rect:?} vs {label_rect:?}"
+            );
+        }
+    }
+    // An opacity:0 ancestor hides nested descendants too (group
+    // opacity), not just its direct text children.
+    assert_eq!(
+        painted("LensOpacity"),
+        0,
+        "nested opacity:0 text must not paint"
+    );
+}
