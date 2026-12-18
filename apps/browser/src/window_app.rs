@@ -1308,7 +1308,8 @@ impl Worker {
             &sheets,
             &ctx,
         );
-        let collected = collect_img_resources_with(&doc, &self.limits, Some(&fetcher));
+        let collected =
+            collect_img_resources_with(&doc, &self.limits, Some(&fetcher), Some(&styles));
         let img_map = Arc::new(collected.resources.clone());
         let engine = browser_layout::TaffyLayoutEngine::new_with_img_resource(
             self.limits,

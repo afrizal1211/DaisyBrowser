@@ -1,0 +1,53 @@
+<!doctype html>
+<html>
+<head>
+<style>
+  body { background: #202124; color: #e8eaf2; font-family: sans-serif; margin: 0; }
+  .searchbar {
+    display: flex; align-items: center; background: #303134;
+    border: 1px solid #5f6368; border-radius: 24px; height: 48px;
+    padding: 0 8px; margin: 16px;
+  }
+  .plus { width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .mid { flex: 1; display: flex; min-width: 0; }
+  textarea { background: transparent; border: none; color: #e8eaf2; width: 100%; font-size: 16px; }
+  .icons { display: flex; align-items: center; flex-shrink: 0; }
+  .iconbtn {
+    background: transparent; border: none; color: #e8eaf2;
+    display: flex; align-items: center; justify-content: center;
+    width: 36px; height: 36px; padding: 0;
+  }
+  .aibtn {
+    background: transparent; border: none; color: #e8eaf2;
+    display: flex; align-items: center; justify-content: center;
+    width: 36px; height: 36px; padding: 0;
+  }
+  .icon { fill: currentColor; }
+  .chips { display: flex; gap: 8px; justify-content: center; margin-top: 16px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: #303134; color: #e8eaf2; border: none;
+    border-radius: 18px; padding: 6px 12px; white-space: nowrap;
+    font-size: 14px;
+  }
+  .langs { font-size: 13px; margin-top: 24px; }
+  .langs a { color: #8ab4f8; }
+</style>
+</head>
+<body>
+  <div class="searchbar">
+    <div class="plus"><svg width="20" height="20" viewBox="0 0 24 24" class="icon"><path d="M12 5v14M5 12h14" stroke="currentColor" fill="none"/></svg></div>
+    <div class="mid"><textarea id="q" rows="1" placeholder="Cari"></textarea></div>
+    <div class="icons">
+      <button class="iconbtn" aria-label="Suara"><svg width="20" height="20" viewBox="0 0 24 24" class="icon"><path d="M12 3v10" stroke="currentColor" fill="none"/></svg></button>
+      <button class="iconbtn" aria-label="Gambar"><svg width="20" height="20" viewBox="0 0 24 24" class="icon"><path d="M4 4h16v16H4z" fill="currentColor"/></svg></button>
+      <button class="aibtn" aria-label="Mode AI"><svg width="20" height="20" viewBox="0 0 24 24" class="icon"><path d="M12 2l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor"/></svg></button>
+    </div>
+  </div>
+  <div class="chips">
+    <button class="chip"><svg width="16" height="16" viewBox="0 0 24 24" class="icon"><path d="M4 4h16v16H4z" fill="currentColor"/></svg><span>Buat gambar</span></button>
+    <button class="chip"><svg width="16" height="16" viewBox="0 0 24 24" class="icon"><path d="M4 4h16v16H4z" fill="currentColor"/></svg><span>Tanya tentang file</span></button>
+  </div>
+  <div class="langs">Google tersedia dalam bahasa: <a href="https://example.com/en">English</a> <a href="https://example.com/id">Basa Bali</a></div>
+</body>
+</html>

@@ -281,6 +281,10 @@ keyword_enum! {
         Block => "block",
         /// `inline-block`.
         InlineBlock => "inline-block",
+        /// `inline-flex`.
+        InlineFlex => "inline-flex",
+        /// `inline-grid`.
+        InlineGrid => "inline-grid",
         /// `flex`.
         Flex => "flex",
         /// `grid`.
@@ -700,6 +704,18 @@ impl FromStr for FontWeight {
     }
 }
 
+/// SVG `fill`/`stroke` paint value relevant to rasterization:
+/// `currentColor`, a concrete color, or `none`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SvgPaint {
+    /// `currentColor`: resolves against the element's `color`.
+    CurrentColor,
+    /// A concrete color.
+    Color(Color),
+    /// `none`: no paint.
+    None,
+}
+
 /// Fully resolved style for one element. All lengths are unresolved
 /// [`LengthValue`]s; layout resolves them against the containing block.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -728,6 +744,13 @@ pub struct ComputedStyle {
     pub color: Color,
     /// `background-color`.
     pub background_color: Color,
+    /// Author declared a background or border (any shorthand or
+    /// longhand): suppresses UA-style fallback control boxes.
+    pub box_declared: bool,
+    /// Declared SVG `fill` paint, when the author specified one.
+    pub svg_fill: Option<SvgPaint>,
+    /// Declared SVG `stroke` paint, when the author specified one.
+    pub svg_stroke: Option<SvgPaint>,
     /// `font-size`.
     pub font_size: LengthValue,
     /// `font-weight`.
@@ -819,6 +842,9 @@ impl Default for ComputedStyle {
             left: LengthValue::Auto,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
+            box_declared: false,
+            svg_fill: None,
+            svg_stroke: None,
             font_size: LengthValue::Px(16.0),
             font_weight: FontWeight::Normal,
             text_align: TextAlign::Start,

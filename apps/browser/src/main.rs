@@ -558,10 +558,61 @@ fn escape_svg_attr_into(out: &mut String, value: &str) {
 
 /// Serializes an inline `<svg>` subtree back to SVG markup for
 /// rasterization. Bounded in nodes and total length.
-fn serialize_svg_subtree(doc: &Document, root: NodeId) -> Option<String> {
+/// Resolves an SVG paint value to a presentation-attribute string.
+fn svg_paint_attr(paint: browser_css::SvgPaint, current: browser_core::Color) -> String {
+    fn hex(color: browser_core::Color) -> String {
+        format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+    }
+    match paint {
+        browser_css::SvgPaint::CurrentColor => hex(current),
+        browser_css::SvgPaint::Color(color) => hex(color),
+        browser_css::SvgPaint::None => "none".to_owned(),
+    }
+}
+
+/// Presentation attributes injected on the `<svg>` root so resvg
+/// sees the page's computed `color`/`fill`/`stroke`: `color` +
+/// inherited `fill`/`stroke` (first declared walking up from the
+/// svg element). Without this, `fill="currentColor"` icons and
+/// CSS-filled paths rasterize black regardless of page styling.
+fn svg_root_paint_attrs(doc: &Document, styles: &browser_css::StyleMap, node: NodeId) -> String {
+    let color = styles
+        .get(&node)
+        .map(|style| style.color)
+        .unwrap_or(browser_core::Color::BLACK);
+    let mut fill = None;
+    let mut stroke = None;
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if let Some(style) = styles.get(&id) {
+            if fill.is_none() {
+                fill = style.svg_fill;
+            }
+            if stroke.is_none() {
+                stroke = style.svg_stroke;
+            }
+            if fill.is_some() && stroke.is_some() {
+                break;
+            }
+        }
+        current = doc.parent_id(id);
+    }
+    let mut out = format!(" color=\"#{:02x}{:02x}{:02x}\"", color.r, color.g, color.b);
+    if let Some(paint) = fill {
+        out.push_str(&format!(" fill=\"{}\"", svg_paint_attr(paint, color)));
+    }
+    if let Some(paint) = stroke {
+        out.push_str(&format!(" stroke=\"{}\"", svg_paint_attr(paint, color)));
+    }
+    out
+}
+
+fn serialize_svg_subtree(doc: &Document, root: NodeId, paint_attrs: &str) -> Option<String> {
     fn write_node(
         doc: &Document,
         id: NodeId,
+        root: NodeId,
+        paint_attrs: &str,
         out: &mut String,
         depth: usize,
         budget: &mut usize,
@@ -584,9 +635,12 @@ fn serialize_svg_subtree(doc: &Document, root: NodeId) -> Option<String> {
                     escape_svg_attr_into(out, value);
                     out.push('"');
                 }
+                if id == root {
+                    out.push_str(paint_attrs);
+                }
                 out.push('>');
                 for child in doc.child_ids(id) {
-                    if !write_node(doc, child, out, depth + 1, budget) {
+                    if !write_node(doc, child, root, paint_attrs, out, depth + 1, budget) {
                         return false;
                     }
                 }
@@ -604,7 +658,7 @@ fn serialize_svg_subtree(doc: &Document, root: NodeId) -> Option<String> {
     }
     let mut out = String::new();
     let mut budget: usize = 4096;
-    if write_node(doc, root, &mut out, 0, &mut budget) {
+    if write_node(doc, root, root, paint_attrs, &mut out, 0, &mut budget) {
         Some(out)
     } else {
         None
@@ -659,13 +713,14 @@ pub(crate) struct CollectedImageResources {
 }
 
 fn collect_img_resources(doc: &Document) -> BTreeMap<NodeId, ResourceId> {
-    collect_img_resources_with(doc, &ResourceLimits::default(), None).resources
+    collect_img_resources_with(doc, &ResourceLimits::default(), None, None).resources
 }
 
 fn collect_img_resources_with(
     doc: &Document,
     limits: &ResourceLimits,
     fetcher: Option<ResourceFetcher>,
+    styles: Option<&browser_css::StyleMap>,
 ) -> CollectedImageResources {
     let mut resources: BTreeMap<NodeId, ResourceId> = BTreeMap::new();
     let mut decoded: BTreeMap<ResourceId, DecodedImage> = BTreeMap::new();
@@ -715,7 +770,10 @@ fn collect_img_resources_with(
                             }
                         } else {
                             fetched += 1;
-                            match serialize_svg_subtree(doc, id)
+                            let paint_attrs = styles
+                                .map(|map| svg_root_paint_attrs(doc, map, id))
+                                .unwrap_or_default();
+                            match serialize_svg_subtree(doc, id, &paint_attrs)
                                 .and_then(|svg| render_svg_bytes(svg.as_bytes()))
                             {
                                 Some(image) => {
@@ -1094,6 +1152,47 @@ mod tests {
     }
 
     #[test]
+    fn svg_currentcolor_resolves_against_injected_color() {
+        // resvg alone: color attr on the root drives currentColor.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" color="#00ff00"><path d="M0 0h10v10H0z" fill="currentColor"/></svg>"##;
+        let image = render_svg_bytes(svg).expect("svg should rasterize");
+        assert_eq!(&image.rgba[..4], &[0, 255, 0, 255]);
+
+        // Page CSS: .icon declares fill:currentColor + green color;
+        // collection must inject both onto the serialized root.
+        let html = "<html><head><style>.icon{fill:currentColor;color:#00ff00}</style></head><body><svg class=\"icon\" viewBox=\"0 0 10 10\"><path d=\"M0 0h10v10H0z\"/></svg></body></html>";
+        let Ok(base) = Url::parse("https://example.com/") else {
+            return;
+        };
+        let Ok(doc) =
+            browser_dom::Html5Parser::new().parse(html, Some(base), &ResourceLimits::default())
+        else {
+            return;
+        };
+        let limits = ResourceLimits::default();
+        let sheets: Vec<_> = doc
+            .style_blocks()
+            .iter()
+            .filter_map(|block| {
+                browser_css::StandardCssParser::new()
+                    .parse(block, &limits)
+                    .ok()
+            })
+            .collect();
+        let styles = browser_css::CascadeResolver::new().resolve_tree(
+            &doc,
+            &|id| signature_of(&doc, id),
+            &sheets,
+            &browser_css::MediaContext::new(800.0, 600.0),
+        );
+        let fetch = |_url: &Url| -> Option<Vec<u8>> { Some(Vec::new()) };
+        let collected = collect_img_resources_with(&doc, &limits, Some(&fetch), Some(&styles));
+        assert_eq!(collected.decoded.len(), 1);
+        let image = collected.decoded.values().next().expect("decoded svg");
+        assert_eq!(&image.rgba[..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
     fn inline_svg_collects_decoded_entry() {
         let html = "<html><body><svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"#00ff00\"/></svg></body></html>";
         let Ok(base) = Url::parse("https://example.com/") else {
@@ -1105,7 +1204,8 @@ mod tests {
             return;
         };
         let fetch = |_url: &Url| -> Option<Vec<u8>> { Some(Vec::new()) };
-        let collected = collect_img_resources_with(&doc, &ResourceLimits::default(), Some(&fetch));
+        let collected =
+            collect_img_resources_with(&doc, &ResourceLimits::default(), Some(&fetch), None);
         assert_eq!(collected.resources.len(), 1);
         assert_eq!(collected.decoded.len(), 1);
         let Some(image) = collected.decoded.values().next() else {
@@ -1176,7 +1276,7 @@ mod tests {
         assert_eq!(sheets.len(), 1);
         assert_eq!(sheets[0].rule_count(), 1);
 
-        let images = collect_img_resources_with(&doc, &limits, Some(&fetch));
+        let images = collect_img_resources_with(&doc, &limits, Some(&fetch), None);
         assert_eq!(images.resources.len(), 1);
         assert!(images.decoded.is_empty());
 

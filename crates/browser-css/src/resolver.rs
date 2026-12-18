@@ -19,8 +19,8 @@ use browser_core::{Color, DomTree, NodeId, NodeKind};
 use crate::{
     AlignItems, BoxSizing, ComputedStyle, Cursor, Display, ElementSignature, FlexDirection,
     FontWeight, JustifyContent, JustifyItems, LengthValue, MediaContext, Overflow, Position,
-    Specificity, StyleMap, StyleOrigin, StyleResolver, Stylesheet, TextAlign, TextDecoration,
-    WhiteSpace,
+    Specificity, StyleMap, StyleOrigin, StyleResolver, Stylesheet, SvgPaint, TextAlign,
+    TextDecoration, WhiteSpace,
 };
 
 const MAX_CACHED_SELECTORS: usize = 4096;
@@ -39,6 +39,18 @@ struct MatchBudget<'a> {
 
 /// Shared empty custom-property map for resolutions without a parent.
 static EMPTY_CUSTOM: BTreeMap<String, String> = BTreeMap::new();
+
+/// Parses an SVG `fill`/`stroke` paint value for rasterization.
+fn parse_svg_paint(value: &str) -> Option<SvgPaint> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("currentcolor") {
+        return Some(SvgPaint::CurrentColor);
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(SvgPaint::None);
+    }
+    crate::value::parse_color(trimmed).ok().map(SvgPaint::Color)
+}
 
 fn contains_var_function(value: &str) -> bool {
     value
@@ -346,6 +358,7 @@ impl CascadeResolver {
                 }
             }
             "background" => {
+                style.box_declared = true;
                 // Shorthand: take the first token that parses as a
                 // color (whole-value `rgb()` forms included).
                 let parsed = crate::value::parse_color(value).ok().or_else(|| {
@@ -358,6 +371,7 @@ impl CascadeResolver {
                 }
             }
             "background-color" => {
+                style.box_declared = true;
                 if let Ok(parsed) = crate::value::parse_color(value) {
                     style.background_color = parsed;
                 }
@@ -367,7 +381,18 @@ impl CascadeResolver {
                     style.opacity = parsed;
                 }
             }
+            "fill" | "stroke" => {
+                let paint = parse_svg_paint(value);
+                if let Some(paint) = paint {
+                    if lowered == "fill" {
+                        style.svg_fill = Some(paint);
+                    } else {
+                        style.svg_stroke = Some(paint);
+                    }
+                }
+            }
             "border" => {
+                style.box_declared = true;
                 if let Ok(parsed) = crate::value::parse_border(value) {
                     let width = if parsed.style == "none" || parsed.style == "hidden" {
                         LengthValue::ZERO
@@ -833,6 +858,9 @@ impl CascadeResolver {
                 Some(value) => value,
                 None => continue,
             };
+            if candidate.property.starts_with("border-") {
+                style.box_declared = true;
+            }
             Self::apply_property(style, &candidate.property, &value);
         }
         custom

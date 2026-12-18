@@ -23,7 +23,7 @@ use taffy::style_helpers::{auto, fr, length as taffy_length, minmax, percent as 
 use taffy::{
     AlignItems as TaffyAlignItems, AvailableSpace, BoxSizing as TaffyBoxSizing,
     Dimension as TaffyDimension, Display as TaffyDisplay, FlexDirection as TaffyFlexDirection,
-    GridTemplateComponent, JustifyContent as TaffyJustifyContent,
+    FlexWrap as TaffyFlexWrap, GridTemplateComponent, JustifyContent as TaffyJustifyContent,
     LengthPercentage as TaffyLengthPercentage, LengthPercentageAuto as TaffyLengthPercentageAuto,
     Overflow as TaffyOverflow, Point as TaffyPoint, Position as TaffyPosition, Rect as TaffyRect,
     Size as TaffySize, Style as TaffyStyle, TaffyTree,
@@ -41,7 +41,11 @@ use super::{LayoutBox, LayoutEngine, LayoutError, LayoutFrame, LayoutInput, Layo
 #[derive(Clone, Debug)]
 enum MeasureCtx {
     Element,
-    Text { text: String, font_size_px: f32 },
+    Text {
+        text: String,
+        font_size_px: f32,
+        nowrap: bool,
+    },
 }
 
 type Tree = TaffyTree<MeasureCtx>;
@@ -171,17 +175,88 @@ fn grid_tracks_to_taffy<S: taffy::style::CheapCloneStr>(
         .collect()
 }
 
+/// True when a block/inline-block parent contains only inline-level
+/// element children (at least two): taffy has no inline formatting
+/// context, so flowing those children in a wrapping flex row is
+/// the closest approximation (e.g. a line of text + links).
+fn inline_row_parent(
+    dom: &dyn DomTree,
+    node: NodeId,
+    style: &ComputedStyle,
+    styles: &StyleMap,
+) -> bool {
+    if !matches!(style.display, CssDisplay::Block | CssDisplay::InlineBlock) {
+        return false;
+    }
+    // Never flexify form/table internals or containers without
+    // direct text (control clusters keep block flow).
+    if let Some(tag) = dom.element_tag_name(node) {
+        let lowered = tag.to_ascii_lowercase();
+        if matches!(
+            lowered.as_str(),
+            "form"
+                | "fieldset"
+                | "table"
+                | "thead"
+                | "tbody"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+                | "select"
+                | "ul"
+                | "ol"
+                | "dl"
+        ) {
+            return false;
+        }
+    }
+    let has_direct_text = dom.child_ids(node).iter().any(|child| {
+        matches!(dom.node_kind(*child), Some(NodeKind::Text))
+            && dom
+                .text_content(*child)
+                .is_some_and(|text| !collapsed_text(&text).is_empty())
+    });
+    let mut inline_elements = 0usize;
+    let mut pure_inline_elements = 0usize;
+    let mut element_children = 0usize;
+    for child in dom.child_ids(node) {
+        if !matches!(dom.node_kind(child), Some(NodeKind::Element)) {
+            continue;
+        }
+        element_children += 1;
+        let Some(child_style) = styles.get(&child) else {
+            continue;
+        };
+        match child_style.display {
+            CssDisplay::None => {}
+            CssDisplay::Inline => {
+                inline_elements += 1;
+                pure_inline_elements += 1;
+            }
+            CssDisplay::InlineBlock | CssDisplay::InlineFlex => {
+                inline_elements += 1;
+            }
+            _ => return false,
+        }
+    }
+    // Inline flow needs either direct text beside inline elements,
+    // or a single inline child (span wrappers sizing to content).
+    inline_elements >= 1
+        && (has_direct_text || (element_children == 1 && pure_inline_elements == 1))
+}
+
 fn build_taffy_style(style: &ComputedStyle, font_px: f32, viewport: Size) -> TaffyStyle {
     let mut taffy_style = TaffyStyle {
         display: match style.display {
-            CssDisplay::Flex => TaffyDisplay::Flex,
-            CssDisplay::Grid => TaffyDisplay::Grid,
+            CssDisplay::Flex | CssDisplay::InlineFlex => TaffyDisplay::Flex,
+            CssDisplay::Grid | CssDisplay::InlineGrid => TaffyDisplay::Grid,
             CssDisplay::None => TaffyDisplay::None,
             CssDisplay::Block | CssDisplay::Inline | CssDisplay::InlineBlock => TaffyDisplay::Block,
         },
         ..TaffyStyle::default()
     };
-    if matches!(style.display, CssDisplay::Grid) {
+    if matches!(style.display, CssDisplay::Grid | CssDisplay::InlineGrid) {
         // Fase 8: honor grid-template-* tracks when declared; otherwise
         // fall back to one flexible column with implicit auto rows,
         // which also approximates a basic table.
@@ -228,8 +303,10 @@ fn build_taffy_style(style: &ComputedStyle, font_px: f32, viewport: Size) -> Taf
         width: lpa_from_value(&style.min_width, font_px, viewport, true),
         height: lpa_from_value(&style.min_height, font_px, viewport, true),
     };
-    if matches!(style.display, CssDisplay::InlineBlock)
-        && matches!(style.height, LengthValue::Auto)
+    if matches!(
+        style.display,
+        CssDisplay::InlineBlock | CssDisplay::InlineFlex
+    ) && matches!(style.height, LengthValue::Auto)
         && matches!(style.min_height, LengthValue::Auto)
     {
         // Form controls (input/button/select) are inline-block leaves in
@@ -647,6 +724,13 @@ impl TaffyLayoutEngine {
                 }
                 let mut taffy_style = build_taffy_style(style, font_px, viewport);
                 apply_ua_layout_defaults(dom, node, style, font_px, &mut taffy_style);
+                if inline_row_parent(dom, node, style, styles) {
+                    taffy_style.display = TaffyDisplay::Flex;
+                    taffy_style.flex_direction = TaffyFlexDirection::Row;
+                    taffy_style.flex_wrap = TaffyFlexWrap::Wrap;
+                    taffy_style.gap.width = TaffyLengthPercentage::length(4.0);
+                    taffy_style.gap.height = TaffyLengthPercentage::length(0.0);
+                }
                 let created = if child_ids.is_empty() {
                     tree.new_leaf_with_context(taffy_style, MeasureCtx::Element)
                 } else {
@@ -667,6 +751,15 @@ impl TaffyLayoutEngine {
                 if text.is_empty() {
                     return Ok(None);
                 }
+                let nowrap = dom
+                    .parent_id(node)
+                    .and_then(|parent| styles.get(&parent))
+                    .is_some_and(|parent_style| {
+                        matches!(
+                            parent_style.white_space,
+                            browser_css::WhiteSpace::Nowrap | browser_css::WhiteSpace::Pre
+                        )
+                    });
                 let leaf_style = TaffyStyle {
                     display: TaffyDisplay::Block,
                     flex_shrink: 0.0,
@@ -677,6 +770,7 @@ impl TaffyLayoutEngine {
                     MeasureCtx::Text {
                         text,
                         font_size_px: parent_font_px,
+                        nowrap,
                     },
                 );
                 Ok(Some(
@@ -930,10 +1024,18 @@ impl LayoutEngine for TaffyLayoutEngine {
                     |_, _| 0.0,
                     |known, available| {
                         let (measured_w, measured_h) = match context {
-                            Some(MeasureCtx::Text { text, font_size_px }) => {
-                                let available_width = match known.width {
-                                    Some(width) => Some(width),
-                                    None => available.width.into_option(),
+                            Some(MeasureCtx::Text {
+                                text,
+                                font_size_px,
+                                nowrap,
+                            }) => {
+                                let available_width = if *nowrap {
+                                    None
+                                } else {
+                                    match known.width {
+                                        Some(width) => Some(width),
+                                        None => available.width.into_option(),
+                                    }
                                 };
                                 shaper.measure(text.as_str(), *font_size_px, available_width)
                             }

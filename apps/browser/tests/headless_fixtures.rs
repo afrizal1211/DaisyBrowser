@@ -114,3 +114,190 @@ fn representative_fixtures_reach_expected_stages() {
     assert!(dump.lines().count() > 5);
     assert!(commands > 0);
 }
+
+fn run_frame(html: &str, name: &str, width: f32, height: f32) -> Option<(Document, LayoutFrame)> {
+    let url = Url::parse(&format!("file:///fixtures/{name}")).ok()?;
+    let limits = ResourceLimits::default();
+    let doc = Html5Parser::new().parse(html, Some(url), &limits).ok()?;
+    let parser = StandardCssParser::new();
+    let sheets: Vec<_> = doc
+        .style_blocks()
+        .iter()
+        .filter_map(|block| parser.parse(block, &limits).ok())
+        .collect();
+    let context = MediaContext::new(width, height);
+    let styles: StyleMap =
+        CascadeResolver::new().resolve_tree(&doc, &|id| signature(&doc, id), &sheets, &context);
+    let engine = TaffyLayoutEngine::new();
+    let input = LayoutInput::new(doc.root_id(), Size::new(width, height), styles);
+    let frame: LayoutFrame = engine.layout(&doc, &input).ok()?;
+    Some((doc, frame))
+}
+
+fn find_nodes(doc: &Document, tag: &str) -> Vec<NodeId> {
+    let mut found = Vec::new();
+    let mut stack = vec![doc.root_id()];
+    while let Some(id) = stack.pop() {
+        if let Some(node) = doc.node(id) {
+            if let NodePayload::Element(data) = &node.payload {
+                if data.tag.eq_ignore_ascii_case(tag) {
+                    found.push(id);
+                }
+            }
+        }
+        let mut children = doc.child_ids(id);
+        children.reverse();
+        stack.extend(children);
+    }
+    found
+}
+
+fn find_by_class(doc: &Document, class: &str) -> Vec<NodeId> {
+    let mut found = Vec::new();
+    let mut stack = vec![doc.root_id()];
+    while let Some(id) = stack.pop() {
+        if let Some(node) = doc.node(id) {
+            if let NodePayload::Element(data) = &node.payload {
+                if data
+                    .get_attribute("class")
+                    .is_some_and(|c| c.split_whitespace().any(|part| part == class))
+                {
+                    found.push(id);
+                }
+            }
+        }
+        let mut children = doc.child_ids(id);
+        children.reverse();
+        stack.extend(children);
+    }
+    found
+}
+
+fn rect_of(frame: &LayoutFrame, node: NodeId) -> Option<browser_core::Rect> {
+    frame.tree.get(node).map(|layout_box| layout_box.rect)
+}
+
+#[test]
+fn google_components_fixture_layout_invariants() {
+    let Some(html) = fixture("google_components.html") else {
+        return;
+    };
+    let Some((doc, frame)) = run_frame(&html, "google_components.html", 800.0, 600.0) else {
+        return;
+    };
+    let commands = frame.display_list.commands();
+
+    // (a) Inline SVGs get sized boxes (rasterization itself is
+    // covered by render_svg_bytes tests in the app crate).
+    let svg_nodes = find_nodes(&doc, "svg");
+    assert!(!svg_nodes.is_empty(), "fixture must contain inline svgs");
+    for svg in &svg_nodes {
+        let rect = rect_of(&frame, *svg).expect("svg box");
+        assert!(
+            rect.width > 0.0 && rect.height > 0.0,
+            "svg box must be sized: {rect:?}"
+        );
+    }
+
+    // (b) Textarea fills its flex middle cell and paints no white block.
+    let textareas = find_nodes(&doc, "textarea");
+    assert_eq!(textareas.len(), 1);
+    let textarea = textareas[0];
+    let textarea_rect = rect_of(&frame, textarea).expect("textarea box");
+    let mids = find_by_class(&doc, "mid");
+    assert_eq!(mids.len(), 1);
+    let mid_rect = rect_of(&frame, mids[0]).expect("mid box");
+    assert!(
+        textarea_rect.width >= mid_rect.width * 0.8,
+        "textarea width {} should fill most of mid cell {}",
+        textarea_rect.width,
+        mid_rect.width
+    );
+    let white_fill = commands.iter().any(|command| {
+        matches!(command, browser_paint::DisplayCommand::RoundedRect { rect, color, .. }
+            if color.r == 255 && color.g == 255 && color.b == 255
+                && rect.x < textarea_rect.right()
+                && rect.right() > textarea_rect.x
+                && rect.y < textarea_rect.bottom()
+                && rect.bottom() > textarea_rect.y)
+    });
+    assert!(
+        !white_fill,
+        "transparent textarea must not paint a white block"
+    );
+
+    // (c) Chip icon and label are vertically centered on the same line.
+    let chips = find_by_class(&doc, "chip");
+    assert_eq!(chips.len(), 2);
+    for chip in &chips {
+        let chip_rect = rect_of(&frame, *chip).expect("chip box");
+        assert!(
+            chip_rect.height <= 44.0,
+            "chip wrapped to {}px height",
+            chip_rect.height
+        );
+        let mut stack = vec![*chip];
+        let mut svg_center = None;
+        let mut label_center = None;
+        while let Some(id) = stack.pop() {
+            for child in doc.child_ids(id) {
+                stack.push(child);
+            }
+            if let Some(node) = doc.node(id) {
+                match &node.payload {
+                    NodePayload::Element(data) if data.tag.eq_ignore_ascii_case("svg") => {
+                        if let Ok(r) = rect_of(&frame, id).ok_or(()) {
+                            svg_center = Some(r.y + r.height / 2.0);
+                        }
+                    }
+                    NodePayload::Text(text) if text.contains("gambar") || text.contains("file") => {
+                        if let Ok(r) = rect_of(&frame, id).ok_or(()) {
+                            label_center = Some(r.y + r.height / 2.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (svg_y, label_y) = (
+            svg_center.expect("chip svg box"),
+            label_center.expect("chip label box"),
+        );
+        assert!(
+            (svg_y - label_y).abs() <= 8.0,
+            "chip icon/label vertical centers differ: {svg_y} vs {label_y}"
+        );
+    }
+
+    // (d) Right icon buttons do not overlap each other.
+    let buttons: Vec<_> = find_by_class(&doc, "iconbtn")
+        .into_iter()
+        .chain(find_by_class(&doc, "aibtn"))
+        .filter_map(|id| rect_of(&frame, id))
+        .collect();
+    assert_eq!(buttons.len(), 3);
+    for pair in buttons.windows(2) {
+        assert!(
+            pair[0].right() <= pair[1].x + 0.5,
+            "icon buttons overlap: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // (e) Two inline anchors share the same line (same y, side by side).
+    let anchors = find_nodes(&doc, "a");
+    assert_eq!(anchors.len(), 2);
+    let first = rect_of(&frame, anchors[0]).expect("first anchor box");
+    let second = rect_of(&frame, anchors[1]).expect("second anchor box");
+    assert!(
+        (first.y - second.y).abs() <= 2.0,
+        "anchors on different lines: y {} vs {}",
+        first.y,
+        second.y
+    );
+    assert!(
+        second.x >= first.right() - 0.5,
+        "anchors do not flow side by side: {first:?} -> {second:?}"
+    );
+}
