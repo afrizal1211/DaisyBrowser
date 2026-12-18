@@ -1,7 +1,7 @@
 # Overnight Progress — checkpoint persisten
 
-Terakhir diperbarui: 2026-12-18 15:00 WIB (sesi lanjutan)
-Branch aktif (Fase 11): `phase-11/perf-devtools-hardening` (stacked di atas `phase-10/desktop-ux-daily`; PR #2–#5 masih Draft, belum merge ke `main`)
+Terakhir diperbarui: 2026-12-18 18:20 WIB (sesi lanjutan)
+Branch aktif (Fase 12): `release/v1.0.0` (HEAD `8a5b132`; Draft PR #7). Tag `v1.0.0` sudah ada dari sesi lain dan tidak diubah.
 
 ## Status Queue
 
@@ -20,6 +20,17 @@ Branch aktif (Fase 11): `phase-11/perf-devtools-hardening` (stacked di atas `pha
 - Prasyarat belum terpenuhi: `main` masih `43ed261` (Fase 6), tag yang ada hanya `v0.1.0` dan `v0.4.0`; tidak ada `v0.5.0`, `v0.6.0`, atau `v0.9.0-rc`.
 - `release/v1.0.0` **tidak** dibuat dari `main`, karena itu akan membuang Fase 7–11. Versi workspace **tidak** dinaikkan ke `1.0.0` sebelum RC nyata ada.
 - Yang sudah disiapkan: soak test 200 tab + churn JS, snapshot deterministik lintas fixture (`headless_fixtures`), baseline benchmark, dan daftar audit final yang menunggu Fase 11 stabil.
+
+## Fase 12 checkpoint (branch `release/v1.0.0`)
+
+- HEAD `8a5b132`; Draft PR #7: https://github.com/afrizal1211/browser/pull/7
+- Konflik rilis: tag `v1.0.0` sudah ada dan sudah di-push dari sesi lain. Tidak ada tag baru, pemindahan, atau penghapusan tag.
+- Audit final: A **GO**, B **GO**, C **GO**. Tidak ada Blocker/Major terbuka; sisa Minor terdokumentasi.
+- Gate lokal: fmt 0, clippy workspace + window + GPU 0, test workspace hijau.
+- CI PR #7 run 50286498252 pending saat checkpoint.
+- Selesai: Wave A contracts; container cookie/cache, DoH + pinned SSRF, proxy rules, rule-list; origin/container storage, sync bundle AEAD+Argon2id, UserCSS/userscript registry; UserCSS engine, cosmetic filters, ruby defaults; Markdown/HTML export; tab hibernation, handoff argv tanpa shell, site-prefs JS switch.
+- Belum: Command Palette, Vim hints, IME, Split View, Vertical Tabs, auto-contrast scrim, userscript runner penuh, container/sync UI, permission state machine.
+- Jangan merge atau menandai rilis sebelum konfirmasi eksplisit user.
 
 ## Fase 11 checkpoint (branch `phase-11/perf-devtools-hardening`)
 

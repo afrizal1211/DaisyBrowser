@@ -1,5 +1,65 @@
 # Morning Report
 
+## Fase 12 / release/v1.0.0 (terbaru)
+
+Status: release candidate di Draft PR #7. Audit final A/B/C: **GO**.
+CI PR #7 (run 50286498252) pending. **Tag `v1.0.0` sudah ada dari sesi
+lain** dan tidak diubah; tidak ada tag baru yang dibuat.
+
+- Branch: `release/v1.0.0`, HEAD `8a5b132`.
+- Base: commit tag `v1.0.0` lama (`f4fc329`) plus fix Phase 11, karena
+  `main` belum memuat Fase 7–11.
+- PR: https://github.com/afrizal1211/browser/pull/7
+
+### (a) Fitur selesai per wave
+
+- **Wave A:** `Origin`, `ContainerId`, `SitePrefs`, `TabLifecycleState`,
+  `HandoffPolicy`, `ProxyConfig`, `DohConfig`, `SecretString`, limit
+  ResourceLimits baru, dan konfigurasi UI baru.
+- **Wave B:** container-partitioned cookie/cache, DoH berbatas dengan
+  SSRF validation + address pinning, HTTP proxy rules (credential
+  redacted), rule-list matcher linear, container/session storage,
+  UserCSS/userscript registry, encrypted sync bundle Argon2id +
+  ChaCha20-Poly1305, UserCSS engine, cosmetic filter, ruby defaults.
+- **Wave C:** sanitized Markdown/single-file HTML export dengan
+  `max_export_bytes`; ruby UA styling. Belum: auto-contrast scrim,
+  layout CJK/ruby khusus.
+- **Wave D:** tab hibernation/restore dengan skip form dirty, external
+  media handoff argv tanpa shell, site-prefs JS switch untuk event,
+  DevTools selection fix. Belum: Command Palette, Vim hints, IME,
+  Split View, Vertical Tabs, permission state machine, container/sync UI.
+
+### (b) Soak dan benchmark
+
+- Soak 200 tab + churn JS: lulus.
+- Snapshot headless lintas fixture (basic, grid, forms, media query,
+  dark/light, js_interactive, malformed nesting, dll): deterministik.
+- Baseline benchmark: `docs/PERFORMANCE.md`.
+
+### (c) Audit final
+
+- Auditor A (`browser-net`, storage, CI, fuzz, lockfile): **GO**.
+- Auditor B (`browser-dom`, CSS, layout, JS): **GO**.
+- Auditor C (`browser-paint`, UI, app, docs): **GO**.
+- Sisa temuan adalah Minor terdokumentasi; tidak ada Blocker/Major terbuka.
+
+### (d) Verifikasi lokal
+
+`cargo fmt --check`, clippy workspace/window/GPU, dan
+`cargo test --workspace` hijau. Jumlah test crate terakhir: net 100,
+storage 54, CSS 91, DOM 18, JS 18, UI 69, window app 11 + 2 + 2.
+
+### (e) Konfirmasi yang dibutuhkan
+
+1. Putuskan tag `v1.0.0` yang sudah ada: jangan dipindah tanpa keputusan
+   eksplisit, atau rilis memakai nama tag baru.
+2. Setujui merge PR #7 ke `main`.
+3. Setujui dry-run `gh workflow run release.yml --ref main` dan smoke test
+   Linux di Bazzite Wayland 165 Hz.
+4. Setujui perintah tag final setelah konflik di atas diselesaikan.
+
+---
+
 Tanggal: 2026-12-18 (sesi lanjutan). Branch terakhir:
 `phase-9/isolation-privacy-security`. Fase 7+8 sudah merged ke `main`
 (`1132cb7`); tag `v0.3.0` belum dibuat. Fase 9: audit final **GO** dan CI
