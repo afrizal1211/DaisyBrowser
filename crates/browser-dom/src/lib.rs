@@ -366,11 +366,7 @@ impl Document {
         if !self.nodes.contains_key(&parent) {
             return Err(DomError::InvalidNode(parent));
         }
-        let Some(child_parent) = self
-            .nodes
-            .get(&child)
-            .and_then(|child_node| child_node.parent)
-        else {
+        let Some(child_parent) = self.nodes.get(&child).map(|child_node| child_node.parent) else {
             return Err(DomError::InvalidNode(child));
         };
         // Cycle check: child must not be an ancestor of parent.
@@ -392,7 +388,7 @@ impl Document {
                 max: self.limits.max_dom_depth,
             });
         }
-        if let Some(old_parent) = self.nodes.get_mut(&child_parent) {
+        if let Some(old_parent) = child_parent.and_then(|id| self.nodes.get_mut(&id)) {
             old_parent.children.retain(|candidate| *candidate != child);
         }
         if let Some(child_node) = self.nodes.get_mut(&child) {
@@ -691,6 +687,22 @@ mod tests {
         });
         assert_eq!(tag, Some("span".to_owned()));
         assert_eq!(doc.parent_id(span), None);
+    }
+
+    #[test]
+    fn detached_element_can_be_attached() {
+        let mut doc = Document::with_default_limits(None);
+        let root = doc.root_id();
+        let Ok(element) = doc.create_element("div") else {
+            return;
+        };
+        assert_eq!(doc.parent_id(element), None);
+        assert!(doc
+            .append_child(element, NodePayload::Text("x".to_owned()))
+            .is_ok());
+        assert!(doc.append_existing_child(root, element).is_ok());
+        assert_eq!(doc.parent_id(element), Some(root));
+        assert_eq!(doc.text_content(element), Some("x".to_owned()));
     }
 
     #[test]

@@ -20,6 +20,8 @@ use crate::{
 };
 
 const MAX_CACHED_SELECTORS: usize = 4096;
+/// Rough selector-matching work allowed for one `resolve_tree` call.
+const MATCH_WORK_BUDGET: usize = 50_000_000;
 
 /// Cascade rank for one declaration; higher wins.
 ///
@@ -47,6 +49,7 @@ pub struct CascadeResolver {
     selector_cache: std::sync::Mutex<
         std::collections::BTreeMap<String, std::sync::Arc<crate::selector::ComplexSelector>>,
     >,
+    rejected_selectors: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for CascadeResolver {
@@ -61,6 +64,7 @@ impl CascadeResolver {
     pub const fn new() -> Self {
         Self {
             selector_cache: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            rejected_selectors: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -75,7 +79,21 @@ impl CascadeResolver {
         if let Some(complex) = cache.get(selector) {
             return Some(std::sync::Arc::clone(complex));
         }
-        let complex = std::sync::Arc::new(crate::selector::parse_complex(selector)?);
+        if let Ok(rejected) = self.rejected_selectors.lock() {
+            if rejected.contains(selector) {
+                return None;
+            }
+        }
+        let Some(parsed) = crate::selector::parse_complex(selector) else {
+            if let Ok(mut rejected) = self.rejected_selectors.lock() {
+                if rejected.len() >= MAX_CACHED_SELECTORS {
+                    rejected.clear();
+                }
+                rejected.insert(selector.to_owned());
+            }
+            return None;
+        };
+        let complex = std::sync::Arc::new(parsed);
         if cache.len() >= MAX_CACHED_SELECTORS {
             cache.clear();
         }
@@ -552,6 +570,7 @@ impl CascadeResolver {
         ancestors: &[ElementSignature],
         stylesheets: &[Stylesheet],
         ctx: &MediaContext,
+        budget: &std::cell::Cell<usize>,
     ) {
         struct Candidate {
             rank: u8,
@@ -567,6 +586,11 @@ impl CascadeResolver {
         let mut counter: u32 = 0;
         for sheet in stylesheets {
             for rule in sheet.rules() {
+                if budget.get() == 0 {
+                    break;
+                }
+                let cost = rule.selector.len().saturating_add(ancestors.len()).max(1);
+                budget.set(budget.get().saturating_sub(cost));
                 let rule_order = counter;
                 counter = counter.saturating_add(1);
                 if !rule.media.matches(ctx) {
@@ -655,7 +679,14 @@ impl CascadeResolver {
     ) -> ComputedStyle {
         let mut style = ComputedStyle::default();
         Self::apply_ua_defaults(&mut style, &element.tag);
-        self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx);
+        self.apply_cascade(
+            &mut style,
+            element,
+            ancestors,
+            stylesheets,
+            ctx,
+            &std::cell::Cell::new(usize::MAX),
+        );
         style
     }
 
@@ -670,6 +701,25 @@ impl CascadeResolver {
         stylesheets: &[Stylesheet],
         ctx: &MediaContext,
     ) -> ComputedStyle {
+        self.resolve_inheriting_budget(
+            element,
+            ancestors,
+            parent,
+            stylesheets,
+            ctx,
+            &std::cell::Cell::new(usize::MAX),
+        )
+    }
+
+    fn resolve_inheriting_budget(
+        &self,
+        element: &ElementSignature,
+        ancestors: &[ElementSignature],
+        parent: Option<&ComputedStyle>,
+        stylesheets: &[Stylesheet],
+        ctx: &MediaContext,
+        budget: &std::cell::Cell<usize>,
+    ) -> ComputedStyle {
         let mut style = ComputedStyle::default();
         if let Some(parent_style) = parent {
             style.color = parent_style.color;
@@ -678,7 +728,7 @@ impl CascadeResolver {
             style.text_align = parent_style.text_align;
         }
         Self::apply_ua_defaults(&mut style, &element.tag);
-        self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx);
+        self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx, budget);
         style
     }
 
@@ -701,6 +751,7 @@ impl CascadeResolver {
             signature_of: &'a dyn Fn(NodeId) -> Option<ElementSignature>,
             stylesheets: &'a [Stylesheet],
             ctx: &'a MediaContext,
+            budget: &'a std::cell::Cell<usize>,
         }
 
         impl Walk<'_> {
@@ -718,12 +769,13 @@ impl CascadeResolver {
                 match self.dom.node_kind(node) {
                     Some(NodeKind::Element) => {
                         let signature = (self.signature_of)(node).unwrap_or_default();
-                        let computed = self.resolver.resolve_inheriting(
+                        let computed = self.resolver.resolve_inheriting_budget(
                             &signature,
                             ancestors,
                             parent,
                             self.stylesheets,
                             self.ctx,
+                            self.budget,
                         );
                         map.insert(node, computed);
                         let mut child_ancestors: Vec<ElementSignature> = ancestors.to_vec();
@@ -747,12 +799,14 @@ impl CascadeResolver {
             }
         }
 
+        let budget = std::cell::Cell::new(MATCH_WORK_BUDGET);
         let walk = Walk {
             resolver: self,
             dom,
             signature_of,
             stylesheets,
             ctx,
+            budget: &budget,
         };
         let mut map = StyleMap::new();
         walk.visit(dom.root_id(), &[], None, &mut map, 0);

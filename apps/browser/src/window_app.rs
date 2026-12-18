@@ -2185,6 +2185,7 @@ impl WindowDelegate for AppDelegate {
             self.pending_handoff = Some(url);
             return;
         }
+        self.worker_pending.insert(tab);
         if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
             eprintln!("browser: navigation dispatch failed: {err}");
         }
@@ -2365,6 +2366,9 @@ impl WindowDelegate for AppDelegate {
             UiAction::NewTab { .. } => {
                 if let Some(tab) = state.active_tab_id() {
                     self.worker_pending.insert(tab);
+                    if self.private_next.load(Ordering::Relaxed) {
+                        self.private_tabs.insert(tab);
+                    }
                 }
             }
             UiAction::ToggleTheme => {
@@ -2449,7 +2453,11 @@ impl WindowDelegate for AppDelegate {
             }
             UiAction::ReloadCrashedTab => {
                 state.security_mut().tab_crashed = false;
-                if let Some(url) = state.active_tab().and_then(|tab| tab.url.clone()) {
+                if let Some((tab, url)) = state
+                    .active_tab()
+                    .and_then(|tab| tab.url.clone().map(|url| (tab.id, url)))
+                {
+                    self.worker_pending.insert(tab);
                     if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
                         eprintln!("browser: crashed-tab reload failed: {err}");
                     }
@@ -2477,6 +2485,7 @@ impl WindowDelegate for AppDelegate {
                         "browser: restoring tab {tab} from container {}",
                         meta.container_id
                     );
+                    self.worker_pending.insert(*tab);
                     if let Err(err) = self.transport.dispatch(&UiAction::NavigateTab {
                         tab: *tab,
                         url: meta.url,
@@ -3129,6 +3138,9 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
                     let _ = state.activate_tab(active);
                 }
                 if let Some(url) = state.active_tab().and_then(|tab| tab.url.clone()) {
+                    if let Some(tab) = state.active_tab_id() {
+                        delegate.worker_pending.insert(tab);
+                    }
                     if let Err(err) = transport.dispatch(&UiAction::Navigate { url }) {
                         eprintln!("browser: session navigation dispatch failed: {err}");
                     }
@@ -3138,6 +3150,9 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     }
     if let Some(url) = &options.url {
         state.open_tab(Some(url.clone()));
+        if let Some(tab) = state.active_tab_id() {
+            delegate.worker_pending.insert(tab);
+        }
         if let Err(err) = transport.dispatch(&UiAction::Navigate { url: url.clone() }) {
             eprintln!("browser: initial navigation dispatch failed: {err}");
         }
