@@ -32,7 +32,8 @@ Branch aktif (Fase 11): `phase-11/perf-devtools-hardening` (stacked di atas `pha
 - Gate lokal Fase 11: fmt 0; clippy workspace + window + `browser-paint backend-gpu` 0; test workspace hijau; window app 13 test; paint CPU 17 test.
 - Benchmark sesudah optimasi tercatat di `docs/PERFORMANCE.md` (cascade -8,9%, layout -3,2%, CSS parse -3,6%; noise quick-run).
 - Audit Fase 10 yang masih terbuka: private-tab session bookkeeping sudah diperbaiki; klasifikasi SSRF IPv6 transition diperbaiki; DNS pinning TOCTOU tetap residual terdokumentasi.
-- Menunggu audit keamanan Fase 11 dan CI PR.
+- Draft PR #6: https://github.com/afrizal1211/browser/pull/6. CI run 50256788120 untuk `f733785` **success** (`check-linux` + `check-windows`); run untuk HEAD `c12c410` menyusul.
+- Audit Fase 11 ronde 1: **NO-GO** (4 Major: redaksi DevTools, wiring DevTools mati, budget instance GPU setelah staging, SSRF DNS pinning). Semua diperbaiki di `c12c410`: sanitizer header/param/userinfo, AppDelegate DevTools + producer log, budget per command/texture dengan `FrameStatus::Skipped`, dan `fetch_pinned`/`fetch_stream_pinned` + `resolve_to_addrs`. Re-audit sedang berjalan.
 
 ## Fase 10 checkpoint (branch `phase-10/desktop-ux-daily`)
 
