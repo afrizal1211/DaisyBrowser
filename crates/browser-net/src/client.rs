@@ -317,6 +317,7 @@ pub struct TabbedNetClient {
     hsts: Mutex<HstsStore>,
     blocker: Mutex<HostBlocker>,
     csp_policies: Mutex<BTreeMap<TabId, (Origin, Vec<CspPolicy>)>>,
+    tab_generations: Mutex<BTreeMap<TabId, u64>>,
 }
 
 impl TabbedNetClient {
@@ -333,6 +334,7 @@ impl TabbedNetClient {
             hsts: Mutex::new(HstsStore::new(super::hsts::MAX_HSTS_ENTRIES)),
             blocker: Mutex::new(HostBlocker::new()),
             csp_policies: Mutex::new(BTreeMap::new()),
+            tab_generations: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -390,7 +392,19 @@ impl TabbedNetClient {
     pub fn tab_mode(&self, tab: TabId) -> TabMode {
         match self.tab_modes.lock() {
             Ok(modes) => modes.get(&tab).copied().unwrap_or_default(),
-            Err(_) => TabMode::Normal,
+            // Fail closed: a poisoned mode map must not silently
+            // downgrade a private tab to shared/disk state.
+            Err(_) => TabMode::Private,
+        }
+    }
+
+    /// Current generation of `tab` (bumped on close). Fetches snapshot
+    /// it so late completions from a closed tab cannot resurrect
+    /// cookies or cache entries.
+    fn tab_generation(&self, tab: TabId) -> u64 {
+        match self.tab_generations.lock() {
+            Ok(generations) => generations.get(&tab).copied().unwrap_or(0),
+            Err(_) => 0,
         }
     }
 
@@ -422,6 +436,14 @@ impl TabbedNetClient {
             Ok(mut policies) => policies.remove(&tab).is_some(),
             Err(_) => false,
         };
+        if let Ok(mut generations) = self.tab_generations.lock() {
+            let next = generations
+                .get(&tab)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            generations.insert(tab, next);
+        }
         cookies_removed || cache_removed || mode_removed || csp_removed
     }
 
@@ -461,7 +483,21 @@ impl TabbedNetClient {
     pub fn csp_for_tab(&self, tab: TabId) -> Option<(Origin, Vec<CspPolicy>)> {
         match self.csp_policies.lock() {
             Ok(policies) => policies.get(&tab).cloned(),
-            Err(_) => None,
+            // Fail closed on a poisoned map: deny every connect/script
+            // rather than silently dropping the stored policy.
+            Err(_) => Some((
+                Origin {
+                    scheme: "https".to_owned(),
+                    host: String::new(),
+                    port: 443,
+                },
+                vec![CspPolicy {
+                    directives: BTreeMap::from([(
+                        browser_core::CspDirective::DefaultSrc,
+                        vec!["'none'".to_owned()],
+                    )]),
+                }],
+            )),
         }
     }
 
@@ -585,20 +621,12 @@ impl TabbedNetClient {
         token: &CancellationToken,
     ) -> Result<FetchResponse, NetError> {
         // Fase 9: captured CSP `connect-src` gates page fetch/XHR on
-        // every hop target, same-origin included (checked once here
-        // for the initial URL; redirects re-enter through the inner
-        // loop's SSRF/origin gates only, a documented subset limit).
-        if let Some((csp_origin, policies)) = self.csp_for_tab(tab) {
-            if &csp_origin == document_origin {
-                let checker = CspChecker::new(&policies, document_origin);
-                if !checker.allows_connect(&request.url) {
-                    return Err(NetError::Transport(format!(
-                        "blocked by CSP connect-src: {}",
-                        request.url.host_str().unwrap_or("")
-                    )));
-                }
-            }
-        }
+        // every hop target below (snapshot taken once at entry).
+        let csp_snapshot = match self.csp_for_tab(tab) {
+            Some((csp_origin, policies)) if &csp_origin == document_origin => Some(policies),
+            _ => None,
+        };
+        let generation = self.tab_generation(tab);
         let same_origin_request =
             Origin::from_url(&request.url).is_some_and(|origin| &origin == document_origin);
         if same_origin_request {
@@ -621,6 +649,34 @@ impl TabbedNetClient {
                 return Err(NetError::Cancelled);
             }
             validate_http_url(&current.url)?;
+            if current.url.scheme() == "http" {
+                if let Ok(store) = self.hsts.lock() {
+                    if let Some(upgraded) = store.upgrade_url(&current.url, now_unix_ms()) {
+                        current.url = upgraded;
+                    }
+                }
+            }
+            let blocked = match self.blocker.lock() {
+                Ok(blocker) => {
+                    blocker.should_block(tab, &current.url, BlockerResource::Subresource)
+                }
+                Err(_) => true,
+            };
+            if blocked {
+                return Err(NetError::Transport(format!(
+                    "blocked by tracker blocker: {}",
+                    current.url.host_str().unwrap_or("")
+                )));
+            }
+            if let Some(policies) = &csp_snapshot {
+                let checker = CspChecker::new(policies, document_origin);
+                if !checker.allows_connect(&current.url) {
+                    return Err(NetError::Transport(format!(
+                        "blocked by CSP connect-src: {}",
+                        current.url.host_str().unwrap_or("")
+                    )));
+                }
+            }
             validate_page_target(&current.url, &self.limits).await?;
 
             if !is_simple_request(&current) {
@@ -669,12 +725,11 @@ impl TabbedNetClient {
                     max: self.limits.max_response_bytes,
                 });
             }
-            if credentials == CredentialsMode::Include {
-                for (name, value) in &raw.headers {
-                    if name.eq_ignore_ascii_case("set-cookie") {
-                        self.jars.set_from_header(tab, value, &raw.final_url)?;
-                    }
-                }
+            if self.tab_generation(tab) != generation {
+                return Err(NetError::Cancelled);
+            }
+            if let Ok(mut store) = self.hsts.lock() {
+                store.observe_headers(&raw.final_url, &raw.headers, now_unix_ms());
             }
 
             let response = FetchResponse {
@@ -683,7 +738,15 @@ impl TabbedNetClient {
                 body: raw.body,
                 final_url: raw.final_url,
             };
+            // CORS verdict before any cookie is stored from this response.
             cors_check_response(document_origin, credentials, &response).map_err(cors_blocked)?;
+            if credentials == CredentialsMode::Include {
+                for (name, value) in &response.headers {
+                    if name.eq_ignore_ascii_case("set-cookie") {
+                        self.jars.set_from_header(tab, value, &response.final_url)?;
+                    }
+                }
+            }
 
             if !is_redirect_status(response.status) {
                 return Ok(response);
@@ -721,6 +784,12 @@ impl TabbedNetClient {
         allowed_origin: Option<&Url>,
     ) -> Result<FetchResponse, NetError> {
         let mode = self.tab_mode(tab);
+        let generation = self.tab_generation(tab);
+        let csp_snapshot = if context == FetchContext::PageInitiated {
+            self.csp_for_tab(tab)
+        } else {
+            None
+        };
         let mut current = request.clone();
         let mut followed: u32 = 0;
         loop {
@@ -752,13 +821,25 @@ impl TabbedNetClient {
                     Ok(blocker) => {
                         blocker.should_block(tab, &current.url, BlockerResource::Subresource)
                     }
-                    Err(_) => false,
+                    // Fail closed on a poisoned blocker map.
+                    Err(_) => true,
                 };
                 if blocked {
                     return Err(NetError::Transport(format!(
                         "blocked by tracker blocker: {}",
                         current.url.host_str().unwrap_or("")
                     )));
+                }
+                // Fase 9 audit: CSP connect-src on the real fetch path,
+                // re-checked per hop against the captured policy.
+                if let Some((doc_origin, policies)) = &csp_snapshot {
+                    let checker = CspChecker::new(policies, doc_origin);
+                    if !checker.allows_connect(&current.url) {
+                        return Err(NetError::Transport(format!(
+                            "blocked by CSP connect-src: {}",
+                            current.url.host_str().unwrap_or("")
+                        )));
+                    }
                 }
                 validate_page_target(&current.url, &self.limits).await?;
             }
@@ -819,6 +900,11 @@ impl TabbedNetClient {
                 });
             }
 
+            // The tab may have been closed while this hop was in
+            // flight; drop every side effect for the stale generation.
+            if self.tab_generation(tab) != generation {
+                return Err(NetError::Cancelled);
+            }
             for (name, value) in &raw.headers {
                 if name.eq_ignore_ascii_case("set-cookie") {
                     self.jars.set_from_header(tab, value, &raw.final_url)?;

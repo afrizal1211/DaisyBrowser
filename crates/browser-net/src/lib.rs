@@ -393,7 +393,7 @@ impl CookieJar {
 /// lowercases and strips the brackets around IPv6 literals
 /// (`host_str` returns `"[::1]"`, cookie domains use `"::1"`).
 fn normalize_host(raw: &str) -> String {
-    let lowered = raw.to_ascii_lowercase();
+    let lowered = raw.trim_end_matches('.').to_ascii_lowercase();
     match lowered
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
@@ -938,13 +938,13 @@ mod tests {
             assert!(!fresh.header_for(&origin).contains("b=1"));
             assert_eq!(fresh.header_for(&origin), "");
         }
-        // Trailing-dot host: fail closed when the URL crate keeps the
-        // dot (host_str ends with '.'); skip when it normalizes away.
+        // Trailing-dot host normalizes to the same host (Fase 9 audit):
+        // cookies and origins treat `example.com.` as `example.com`.
         if let Some(origin) = parse_url("https://example.com./login") {
             if origin.host_str() == Some("example.com.") {
                 let mut jar = CookieJar::new();
                 jar.set_from_header("t=1; Domain=example.com; Path=/", &origin);
-                assert!(!jar.header_for(&origin).contains("t=1"));
+                assert!(jar.header_for(&origin).contains("t=1"));
             }
         }
     }

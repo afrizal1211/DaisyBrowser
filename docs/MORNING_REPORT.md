@@ -15,7 +15,7 @@ menunggu PR Fase 9 + CI. Merge dan tag `v0.4.0` menunggu konfirmasi eksplisit.
 | Q4 Fase 7 rquickjs sandbox | **DONE (gate GO)** | Implementasi dan gate lokal lulus. Tiga ronde audit menutup 1 Blocker dan 4 Major; verifikasi final **GO (0 Blocker, 0 Major)**. CI hijau untuk HEAD kode `f6990ad`. |
 | Q5 Fase 8 | **DONE (merged)** | PR #3 merged ke `main` (`1132cb7`), CI hijau. |
 | Q6 fallback | **SEBAGIAN** | `js_eval` fuzz target, `SECURITY.md`, `CHANGELOG.md` draft, dan PR template ditambahkan. |
-| Q7 Fase 9 | **DONE (gate lokal)** | Isolasi tab, CORS/CSP/HSTS/blocker, web storage per-origin, private mode RAM. Audit manual coordinator (sub-agent auditor kehabisan kuota); 301 test workspace hijau. |
+| Q7 Fase 9 | **DONE (gate lokal)** | Isolasi tab, CORS/CSP/HSTS/blocker, web storage per-origin, private mode RAM. Audit manual coordinator (sub-agent auditor kehabisan kuota); 303 test workspace hijau. |
 
 ## 2. Branch, Commit, dan URL
 

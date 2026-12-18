@@ -163,6 +163,13 @@ fn check_allow_origin(
             }
         }
     }
+    // Browsers reject comma-joined multi-value ACAO responses.
+    if found.len() > 1 {
+        return Err(CorsError::OriginMismatch {
+            expected,
+            found: found.join(", "),
+        });
+    }
     if wildcard {
         if credentials == CredentialsMode::Include {
             return Err(CorsError::WildcardWithCredentials);
@@ -246,9 +253,9 @@ pub fn cors_check_preflight(
     let allowed_headers = header_tokens(&response.headers, "access-control-allow-headers");
     for header in requested_headers {
         let lowered = header.to_ascii_lowercase();
-        if is_safelisted_header_name(&lowered) {
-            continue;
-        }
+        // `requested_headers` already excludes safelisted name+value
+        // pairs, so every listed header needs explicit coverage
+        // (a safelisted *name* with an unsafe value still counts).
         let explicit = allowed_headers
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(&lowered));
@@ -727,5 +734,37 @@ mod tests {
             body: None,
         };
         assert_eq!(requested_header_names(&req).len(), MAX_PREFLIGHT_HEADERS);
+    }
+
+    #[test]
+    fn preflight_requires_coverage_for_unsafe_value_safelisted_name() {
+        let doc = Origin {
+            scheme: "https".to_owned(),
+            host: "app.test".to_owned(),
+            port: 443,
+        };
+        let Some(resp) = response(
+            200,
+            &[
+                ("Access-Control-Allow-Origin", "https://app.test"),
+                ("Vary", "Origin"),
+                ("Access-Control-Allow-Methods", "GET"),
+            ],
+        ) else {
+            return;
+        };
+        // Content-Type with a non-simple value was requested (it is in
+        // the requested list) and the preflight does not cover it.
+        let result = cors_check_preflight(
+            &doc,
+            CredentialsMode::Omit,
+            "GET",
+            &["content-type".to_owned()],
+            &resp,
+        );
+        assert!(matches!(
+            result,
+            Err(CorsError::PreflightHeaderNotAllowed { .. })
+        ));
     }
 }

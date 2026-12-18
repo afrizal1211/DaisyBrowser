@@ -167,13 +167,16 @@ impl<'a> CspChecker<'a> {
             let Some(sources) = policy.source_list(directive) else {
                 return true;
             };
+            // CSP3: when a nonce-source is present for scripts,
+            // 'unsafe-inline' is ignored for that directive.
+            let has_nonce_source = sources.iter().any(|source| source_contains_nonce(source));
             sources.iter().any(|source| {
                 let lowered = source.to_ascii_lowercase();
                 if lowered == "'unsafe-inline'" {
-                    return true;
+                    return !(directive == CspDirective::ScriptSrc && has_nonce_source);
                 }
                 match nonce {
-                    Some(nonce) => lowered == format!("'nonce-{}'", nonce.to_ascii_lowercase()),
+                    Some(nonce) => nonce_source_value(source) == Some(nonce),
                     None => false,
                 }
             })
@@ -188,6 +191,23 @@ impl<'a> CspChecker<'a> {
                 None => true,
             })
     }
+}
+
+/// Nonce value of a `'nonce-...'` source expression, if any. The
+/// keyword is case-insensitive; the value is case-sensitive.
+fn nonce_source_value(source: &str) -> Option<&str> {
+    let trimmed = source.trim();
+    let inner = trimmed.strip_prefix('\'')?.strip_suffix('\'')?;
+    let value = inner.get(6..)?;
+    if inner.get(..6)?.eq_ignore_ascii_case("nonce-") {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn source_contains_nonce(source: &str) -> bool {
+    nonce_source_value(source).is_some()
 }
 
 fn effective_sources(policy: &CspPolicy, directive: CspDirective) -> Option<&[String]> {
@@ -221,7 +241,9 @@ fn source_matches(raw: &str, url: &Url, document_origin: &Origin) -> bool {
                 return scheme_matches(scheme, url.scheme());
             }
             match parse_host_source(&lowered) {
-                Some(host_source) => host_source_matches(&host_source, url),
+                Some(host_source) => {
+                    host_source_matches(&host_source, url, &document_origin.scheme)
+                }
                 None => false,
             }
         }
@@ -335,12 +357,13 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-fn host_source_matches(source: &HostSource<'_>, url: &Url) -> bool {
+fn host_source_matches(source: &HostSource<'_>, url: &Url, document_scheme: &str) -> bool {
     let url_scheme = url.scheme().to_ascii_lowercase();
-    if let Some(scheme) = source.scheme {
-        if !scheme_matches(scheme, &url_scheme) {
-            return false;
-        }
+    // A schemeless host-source inherits the document scheme (with
+    // the usual http->https upgrade), never a plaintext downgrade.
+    let required_scheme = source.scheme.unwrap_or(document_scheme);
+    if !scheme_matches(required_scheme, &url_scheme) {
+        return false;
     }
     let Some(url_host) = url.host_str() else {
         return false;
@@ -400,10 +423,9 @@ fn origin_matches_source(raw: &str, ancestor: &Origin, document_origin: &Origin)
             }
             match parse_host_source(&lowered) {
                 Some(host_source) => {
-                    if let Some(scheme) = host_source.scheme {
-                        if !scheme_matches(scheme, &ancestor.scheme) {
-                            return false;
-                        }
+                    let required_scheme = host_source.scheme.unwrap_or(&document_origin.scheme);
+                    if !scheme_matches(required_scheme, &ancestor.scheme) {
+                        return false;
                     }
                     if !host_matches(host_source.host, &ancestor.host) {
                         return false;
@@ -561,7 +583,8 @@ mod tests {
 
         let policies = single("script-src 'nonce-AbC'");
         let checker = CspChecker::new(&policies, &doc);
-        assert!(checker.allows_inline_script(Some("abc")));
+        assert!(checker.allows_inline_script(Some("AbC")));
+        assert!(!checker.allows_inline_script(Some("abc")));
         assert!(!checker.allows_inline_script(Some("other")));
     }
 
@@ -641,5 +664,18 @@ mod tests {
         let outside = parse("https://example.com/other/cat.png");
         assert!(inside.is_some_and(|url| checker.allows_image(&url)));
         assert!(outside.is_some_and(|url| !checker.allows_image(&url)));
+    }
+
+    #[test]
+    fn schemeless_host_source_inherits_document_scheme() {
+        let Some(doc) = origin("https://site.test") else {
+            return;
+        };
+        let policies = single("script-src cdn.example");
+        let checker = CspChecker::new(&policies, &doc);
+        let secure = parse("https://cdn.example/x.js");
+        let plain = parse("http://cdn.example/x.js");
+        assert!(secure.is_some_and(|url| checker.allows_external_script(&url)));
+        assert!(plain.is_some_and(|url| !checker.allows_external_script(&url)));
     }
 }

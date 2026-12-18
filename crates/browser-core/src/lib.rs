@@ -705,7 +705,11 @@ impl Origin {
     /// Builds an origin from a URL. Returns `None` for opaque origins.
     #[must_use]
     pub fn from_url(url: &Url) -> Option<Self> {
-        let host = url.host_str()?.to_ascii_lowercase();
+        // Trailing-dot hosts are the same origin as without the dot.
+        let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
         let port = url.port_or_known_default()?;
         Some(Self {
             scheme: url.scheme().to_ascii_lowercase(),

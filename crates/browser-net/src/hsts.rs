@@ -198,6 +198,7 @@ fn host_of(url: &Url) -> Option<String> {
     url.host_str()
         .map(|host| {
             host.trim_matches(|c| c == '[' || c == ']')
+                .trim_end_matches('.')
                 .to_ascii_lowercase()
         })
         .filter(|host| !host.is_empty())
