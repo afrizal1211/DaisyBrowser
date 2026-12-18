@@ -1245,6 +1245,17 @@ impl TabIdGenerator {
         }
     }
 
+    /// Advances the counter past an externally allocated id, so ids
+    /// issued here never collide with ids allocated elsewhere (the
+    /// UI state allocates tab ids for the worker).
+    pub fn observe(&self, tab: TabId) {
+        let next_value = tab.get().saturating_add(1);
+        if next_value > 1 {
+            self.next
+                .fetch_max(next_value, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Allocates the next identifier.
     #[must_use]
     pub fn next_id(&self) -> TabId {

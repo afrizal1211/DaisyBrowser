@@ -601,7 +601,7 @@ fn run_turn(
         }
     }
     if let TurnAction::Eval(source) = &action {
-        if source.len() > 1_048_576 {
+        if source.len() > 2_097_152 {
             return Err(JsError::LimitExceeded("script source too large".to_owned()));
         }
     }
@@ -1323,6 +1323,50 @@ mod tests {
             .ok(),
             Some(JsValue::Bool(false))
         );
+    }
+
+    #[test]
+    fn compat_shims_for_real_world_scripts() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        let cases: [(&str, bool); 12] = [
+            ("globalThis.NodeFilter.SHOW_ALL === 4294967295", true),
+            ("globalThis.NodeFilter.FILTER_ACCEPT === 1", true),
+            ("typeof document.createTreeWalker === 'function'", true),
+            (
+                "document.createTreeWalker(document).nextNode() === null",
+                true,
+            ),
+            (
+                "typeof document.implementation.createHTMLDocument === 'function'",
+                true,
+            ),
+            (
+                "document.implementation.createHTMLDocument('t') !== null",
+                true,
+            ),
+            (
+                "typeof new MessageChannel().port1.postMessage === 'function'",
+                true,
+            ),
+            ("new Headers({ 'X-Test': 'v' }).get('x-test') === 'v'", true),
+            ("document.readyState === 'complete'", true),
+            ("typeof document.getElementsByTagName === 'function'", true),
+            (
+                "typeof document.getElementsByTagName('p').length === 'number'",
+                true,
+            ),
+            ("typeof queueMicrotask === 'function'", true),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                eval_with(&mut engine, &state, source).ok(),
+                Some(JsValue::Bool(expected)),
+                "shim case: {source}"
+            );
+        }
     }
 
     #[test]

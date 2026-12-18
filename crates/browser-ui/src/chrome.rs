@@ -1013,7 +1013,9 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
     // Tabs: active fill, then title text.
     let active_id = state.active_tab_id();
     let summaries: Vec<&crate::TabSummary> = state.tabs().collect();
-    for ((tab_id, rect), summary) in tab_rects(state, viewport).into_iter().zip(summaries.iter()) {
+    let rects = tab_rects(state, viewport);
+    let next_tab_x = rects.last().map_or(0.0, |(_, rect)| rect.right());
+    for ((tab_id, rect), summary) in rects.into_iter().zip(summaries.iter()) {
         if Some(tab_id) == active_id {
             push_rect(&mut list, rect, 0.0, raised);
         }
@@ -1056,6 +1058,18 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             "\u{00d7}".to_owned(),
             color,
             13.0,
+        );
+    }
+
+    // New-tab "+" after the last tab, when it fits in the strip.
+    if geometry.tab_bar.height >= 1.0 && next_tab_x + 28.0 <= geometry.tab_bar.right() {
+        push_text(
+            &mut list,
+            next_tab_x + 10.0,
+            geometry.tab_bar.y + geometry.tab_bar.height / 2.0 + 5.0,
+            "+".to_owned(),
+            text_color,
+            15.0,
         );
     }
 
