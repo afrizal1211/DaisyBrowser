@@ -61,6 +61,8 @@ struct LoadedPage {
     engine: Option<Arc<Mutex<QuickJsEngine>>>,
     js_token: CancellationToken,
     js_pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
+    devtools_console: Arc<Mutex<Vec<String>>>,
+    devtools_network: Arc<Mutex<Vec<String>>>,
     styles: StyleMap,
     base_url: Url,
     surface: PageSurfaceData,
@@ -104,6 +106,8 @@ struct AppJsHost {
     pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
     mutated: Arc<AtomicBool>,
     storage_hub: Arc<StorageHub>,
+    devtools_console: Arc<Mutex<Vec<String>>>,
+    devtools_network: Arc<Mutex<Vec<String>>>,
 }
 
 /// Shared web-storage routing (Fase 9): one persistent instance for
@@ -486,6 +490,11 @@ impl JsHost for AppJsHost {
 
     fn console(&mut self, level: browser_js::ConsoleLevel, message: &str) -> Result<(), JsError> {
         eprintln!("[js:{level:?}] {message}");
+        if let Ok(mut lines) = self.devtools_console.lock() {
+            if lines.len() < 500 {
+                lines.push(format!("[{level:?}] {message}"));
+            }
+        }
         Ok(())
     }
 
@@ -510,9 +519,15 @@ impl JsHost for AppJsHost {
         }
         let client = Arc::clone(&self.client);
         let pending = Arc::clone(&self.pending);
+        let network = Arc::clone(&self.devtools_network);
         let token = self.token.clone();
         let tab = self.tab;
         let origin = origin.clone();
+        if let Ok(mut lines) = network.lock() {
+            if lines.len() < 500 {
+                lines.push(format!("GET {url}"));
+            }
+        }
         self.runtime.spawn(async move {
             let request = browser_core::FetchRequest::get(url);
             let result = client
@@ -537,6 +552,14 @@ impl JsHost for AppJsHost {
                 }),
                 Err(err) => Err(err.to_string()),
             };
+            if let Ok(mut lines) = network.lock() {
+                if lines.len() < 500 {
+                    lines.push(match &js_result {
+                        Ok(response) => format!("{} {}", response.status, response.final_url),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+            }
             if let Ok(mut queue) = pending.lock() {
                 queue.push_back(JsFetchResult {
                     id,
@@ -808,6 +831,8 @@ impl Worker {
         tab: TabId,
         token: &CancellationToken,
         pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
+        devtools_console: Arc<Mutex<Vec<String>>>,
+        devtools_network: Arc<Mutex<Vec<String>>>,
     ) -> Option<Arc<Mutex<QuickJsEngine>>> {
         let scripts = {
             let doc = match doc_arc.lock() {
@@ -843,6 +868,8 @@ impl Worker {
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
                 storage_hub: Arc::clone(&self.storage_hub),
+                devtools_console: Arc::clone(&devtools_console),
+                devtools_network: Arc::clone(&devtools_network),
             };
             if let Err(err) = engine.eval_script(source, base, Box::new(host)) {
                 eprintln!("script error: {err}");
@@ -860,6 +887,8 @@ impl Worker {
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
                 storage_hub: Arc::clone(&self.storage_hub),
+                devtools_console: Arc::clone(&devtools_console),
+                devtools_network: Arc::clone(&devtools_network),
             };
             if let Err(err) = engine.tick_timers(now_ms_pub(), Box::new(host)) {
                 eprintln!("script timer error: {err}");
@@ -930,12 +959,16 @@ impl Worker {
         self.current_cancel = Some((tab, script_token.clone()));
         let doc_arc = Arc::new(Mutex::new(doc));
         let js_pending: Arc<Mutex<VecDeque<JsFetchResult>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let devtools_console: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let devtools_network: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let engine_arc = self.run_page_scripts(
             &doc_arc,
             &final_url,
             tab,
             &script_token,
             Arc::clone(&js_pending),
+            Arc::clone(&devtools_console),
+            Arc::clone(&devtools_network),
         );
         self.current_cancel = None;
         let doc = match Arc::try_unwrap(doc_arc) {
@@ -1014,6 +1047,8 @@ impl Worker {
             engine: engine_arc,
             js_token: script_token,
             js_pending,
+            devtools_console,
+            devtools_network,
             styles,
             base_url: final_url.clone(),
             surface,
@@ -1480,6 +1515,8 @@ impl AppDelegate {
         let token = page.js_token.clone();
         let base_url = page.base_url.clone();
         let pending = Arc::clone(&page.js_pending);
+        let devtools_console = Arc::clone(&page.devtools_console);
+        let devtools_network = Arc::clone(&page.devtools_network);
         let mutated = Arc::new(AtomicBool::new(false));
         let host = AppJsHost {
             client: Arc::clone(&self.js_client),
@@ -1491,6 +1528,8 @@ impl AppDelegate {
             pending,
             mutated: Arc::clone(&mutated),
             storage_hub: Arc::clone(&self.storage_hub),
+            devtools_console,
+            devtools_network,
         };
         // Fase 9: a panic in script dispatch must not take down the
         // window; contain it like the worker loop does.
@@ -1643,6 +1682,112 @@ impl AppDelegate {
             Ok(path) => format!("screenshot saved: {}", path.display()),
             Err(err) => format!("screenshot failed: {err}"),
         });
+    }
+
+    fn devtools_dom_lines(&self) -> Vec<String> {
+        let Some(page) = self.current_page() else {
+            return Vec::new();
+        };
+        let doc = match page.document.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        let mut lines = Vec::new();
+        let mut stack = vec![(doc.root_id(), 0usize)];
+        while let Some((id, depth)) = stack.pop() {
+            if lines.len() >= 500 {
+                break;
+            }
+            if let Some(node) = doc.node(id) {
+                let label = match &node.payload {
+                    browser_dom::NodePayload::Element(data) => format!("<{}>", data.tag),
+                    browser_dom::NodePayload::Text(text) => {
+                        let text: String =
+                            text.chars().filter(|c| !c.is_control()).take(40).collect();
+                        format!("\"{text}\"")
+                    }
+                    browser_dom::NodePayload::Comment(_) => "<!-- -->".to_owned(),
+                    browser_dom::NodePayload::Document => "#document".to_owned(),
+                };
+                lines.push(format!(
+                    "{}{} [{}]",
+                    "  ".repeat(depth.min(20)),
+                    label,
+                    id.get()
+                ));
+            }
+            let mut children = doc.child_ids(id);
+            children.reverse();
+            for child in children {
+                stack.push((child, depth.saturating_add(1)));
+            }
+        }
+        lines
+    }
+
+    fn devtools_style_summary(&self, node: NodeId) -> Option<String> {
+        let page = self.current_page()?;
+        let doc = match page.document.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        let found = doc.node(node)?;
+        let label = match &found.payload {
+            browser_dom::NodePayload::Element(data) => {
+                let id = data.get_attribute("id").unwrap_or("");
+                let class = data.get_attribute("class").unwrap_or("");
+                format!("<{}> id={id} class={class}", data.tag)
+            }
+            browser_dom::NodePayload::Text(text) => {
+                format!("text {:?}", text.chars().take(40).collect::<String>())
+            }
+            browser_dom::NodePayload::Comment(_) => "comment".to_owned(),
+            browser_dom::NodePayload::Document => "#document".to_owned(),
+        };
+        let style = match page.styles.get(&node) {
+            Some(style) => format!("{style:?}"),
+            None => "no computed style".to_owned(),
+        };
+        Some(format!("{label}\n{style}").chars().take(2000).collect())
+    }
+
+    fn populate_devtools(&mut self, state: &mut UiState) {
+        let lines = self.devtools_dom_lines();
+        let selected = state.daily().devtools_node.or_else(|| {
+            let page = self.current_page()?;
+            let doc = page.document.lock().ok()?;
+            Some(doc.root_id())
+        });
+        let style = selected.and_then(|node| self.devtools_style_summary(node));
+        state.daily_mut().devtools_dom = lines;
+        state.daily_mut().devtools_node = selected;
+        state.daily_mut().devtools_style = style;
+    }
+
+    fn drain_devtools(&mut self, state: &mut UiState) {
+        let Some(tab) = self.current_tab else {
+            return;
+        };
+        let (console, network) = match self.pages.get(&tab) {
+            Some(page) => {
+                let console = match page.devtools_console.lock() {
+                    Ok(mut lines) => std::mem::take(&mut *lines),
+                    Err(_) => Vec::new(),
+                };
+                let network = match page.devtools_network.lock() {
+                    Ok(mut lines) => std::mem::take(&mut *lines),
+                    Err(_) => Vec::new(),
+                };
+                (console, network)
+            }
+            None => return,
+        };
+        for line in console {
+            push_devtools_line(&mut state.daily_mut().devtools_console, line);
+        }
+        for line in network {
+            push_devtools_line(&mut state.daily_mut().devtools_network, line);
+        }
     }
 
     fn refresh_find(&mut self, state: &mut UiState) {
@@ -2165,6 +2310,20 @@ impl WindowDelegate for AppDelegate {
             UiAction::FindClose => {
                 state.daily_mut().find.close();
             }
+            UiAction::ToggleDevTools => {
+                let open = state.daily().devtools_open;
+                state.daily_mut().devtools_open = !open;
+                if !open {
+                    self.populate_devtools(state);
+                }
+            }
+            UiAction::DevToolsTab { tab } => {
+                state.daily_mut().devtools_tab = *tab;
+            }
+            UiAction::DevToolsSelectNode { node } => {
+                state.daily_mut().devtools_node = Some(*node);
+                state.daily_mut().devtools_style = self.devtools_style_summary(*node);
+            }
             UiAction::ExportScreenshot => {
                 #[cfg(feature = "backend-cpu")]
                 self.export_screenshot(state);
@@ -2238,6 +2397,9 @@ impl WindowDelegate for AppDelegate {
             }
             self.pages.insert(tab, page);
             self.sync_security_from_active_tab(state);
+            if state.daily().devtools_open {
+                self.populate_devtools(state);
+            }
         }
         // Drive timers/fetch completions for the current page.
         let js_work = self.current_page().and_then(|page| {
@@ -2247,12 +2409,24 @@ impl WindowDelegate for AppDelegate {
                     Arc::clone(&page.document),
                     page.js_token.clone(),
                     Arc::clone(&page.js_pending),
+                    Arc::clone(&page.devtools_console),
+                    Arc::clone(&page.devtools_network),
                     page.base_url.clone(),
                     page.surface.tab,
                 )
             })
         });
-        if let Some((engine_arc, doc_arc, token, pending, base_url, tab)) = js_work {
+        if let Some((
+            engine_arc,
+            doc_arc,
+            token,
+            pending,
+            devtools_console,
+            devtools_network,
+            base_url,
+            tab,
+        )) = js_work
+        {
             let mutated = Arc::new(AtomicBool::new(false));
             let host = AppJsHost {
                 client: Arc::clone(&self.js_client),
@@ -2264,6 +2438,8 @@ impl WindowDelegate for AppDelegate {
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
                 storage_hub: Arc::clone(&self.storage_hub),
+                devtools_console: Arc::clone(&devtools_console),
+                devtools_network: Arc::clone(&devtools_network),
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Ok(mut engine) = engine_arc.lock() {
@@ -2283,9 +2459,17 @@ impl WindowDelegate for AppDelegate {
                 Err(_) => eprintln!("browser: js tick panic contained"),
             }
         }
+        self.drain_devtools(state);
         self.refresh_find(state);
         self.persist_session(state);
     }
+}
+
+fn push_devtools_line(lines: &mut Vec<String>, line: String) {
+    if lines.len() >= 500 {
+        lines.remove(0);
+    }
+    lines.push(line);
 }
 
 fn download_root(preferences: &UiPreferences) -> PathBuf {

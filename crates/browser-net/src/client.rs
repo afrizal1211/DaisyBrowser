@@ -9,7 +9,7 @@
 //! [`super::cache::ByteLruCache`] on the same rules.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -188,20 +188,24 @@ pub(crate) fn ip_is_blocked(ip: IpAddr) -> bool {
 /// that are not public, and hostnames that resolve (any answer) to a
 /// non-public address.
 ///
-/// Residual TOCTOU race: this is a check-then-connect guard. DNS is
-/// resolved here for validation, then the transport resolves again
-/// when connecting, so an attacker-controlled resolver can return a
-/// public answer first and a private answer at connect time (DNS
-/// rebinding). The guard narrows that window but does not pin the
-/// validated address; full pinning needs a connector resolve
-/// override in the transport, which is deferred.
-async fn validate_page_target(url: &Url, limits: &ResourceLimits) -> Result<(), NetError> {
+/// The validated addresses are returned to the caller and passed to the
+/// transport through `fetch_pinned`/`fetch_stream_pinned`. The production
+/// `ReqwestTransport` pins them with `resolve_to_addrs`, closing the DNS
+/// rebinding window. A custom transport that ignores the default pinned
+/// methods would still have the check-then-connect race.
+async fn validate_page_target(
+    url: &Url,
+    limits: &ResourceLimits,
+) -> Result<Vec<SocketAddr>, NetError> {
     let Some(host) = url.host_str() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if host.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let port = url
+        .port_or_known_default()
+        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
     // Url::host_str returns IPv6 literals bracketed ("[::1]").
     let bare_host = host
         .strip_prefix('[')
@@ -211,18 +215,8 @@ async fn validate_page_target(url: &Url, limits: &ResourceLimits) -> Result<(), 
         if ip_is_blocked(ip) {
             return Err(NetError::BlockedAddress(host.to_owned()));
         }
-        return Ok(());
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let port = match url.port_or_known_default() {
-        Some(port) => port,
-        None => {
-            if url.scheme() == "https" {
-                443
-            } else {
-                80
-            }
-        }
-    };
     let dns_error = || NetError::Transport(format!("DNS resolution failed for host {host}"));
     let resolved = tokio::time::timeout(
         limits.request_timeout,
@@ -234,18 +228,17 @@ async fn validate_page_target(url: &Url, limits: &ResourceLimits) -> Result<(), 
         Ok(Err(_)) => return Err(dns_error()),
         Err(_) => return Err(NetError::Timeout(limits.request_timeout)),
     };
-    let mut seen_any = false;
+    let mut pinned = Vec::new();
     for addr in addrs {
-        seen_any = true;
-        let ip = addr.ip();
-        if ip_is_blocked(ip) {
-            return Err(NetError::BlockedAddress(ip.to_string()));
+        if ip_is_blocked(addr.ip()) {
+            return Err(NetError::BlockedAddress(addr.ip().to_string()));
         }
+        pinned.push(addr);
     }
-    if !seen_any {
+    if pinned.is_empty() {
         return Err(dns_error());
     }
-    Ok(())
+    Ok(pinned)
 }
 
 impl NetClient {
@@ -314,10 +307,16 @@ impl NetClient {
                 return Err(NetError::Cancelled);
             }
             validate_http_url(&current.url)?;
-            if context == FetchContext::PageInitiated {
-                validate_page_target(&current.url, &self.limits).await?;
-            }
-            let response = self.fetch(&current).await?;
+            let pinned = if context == FetchContext::PageInitiated {
+                validate_page_target(&current.url, &self.limits).await?
+            } else {
+                Vec::new()
+            };
+            let response = if pinned.is_empty() {
+                self.fetch(&current).await?
+            } else {
+                self.fetch_pinned(&current, pinned).await?
+            };
             if !is_redirect_status(response.status) {
                 return Ok(response);
             }
@@ -790,6 +789,7 @@ impl TabbedNetClient {
                     }
                 }
             }
+            let mut pinned = Vec::new();
             if context == FetchContext::PageInitiated {
                 let blocked = match self.blocker.lock() {
                     Ok(blocker) => {
@@ -812,17 +812,23 @@ impl TabbedNetClient {
                         )));
                     }
                 }
-                validate_page_target(&current_url, &self.limits).await?;
+                pinned = validate_page_target(&current_url, &self.limits).await?;
             }
             let mut wire = FetchRequest::get(current_url.clone());
             let cookie_header = self.jars.header_for(tab, &current_url);
             if !cookie_header.is_empty() {
                 wire.headers.push(("Cookie".to_owned(), cookie_header));
             }
-            let response =
-                tokio::time::timeout(self.limits.request_timeout, transport.fetch_stream(wire))
-                    .await
-                    .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
+            let response = tokio::time::timeout(
+                self.limits.request_timeout,
+                if pinned.is_empty() {
+                    transport.fetch_stream(wire)
+                } else {
+                    transport.fetch_stream_pinned(wire, pinned)
+                },
+            )
+            .await
+            .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
             // The tab may have been closed while this hop was in flight;
             // drop every side effect for the stale generation.
             if self.tab_generation(tab) != generation {
@@ -1012,13 +1018,13 @@ impl TabbedNetClient {
                     )));
                 }
             }
-            validate_page_target(&current.url, &self.limits).await?;
+            let pinned = validate_page_target(&current.url, &self.limits).await?;
 
             if !is_simple_request(&current) {
                 let preflight = build_preflight_request(&current, &origin_value);
                 let raw_preflight = tokio::time::timeout(
                     self.limits.request_timeout,
-                    self.transport.fetch(preflight),
+                    self.transport.fetch_pinned(preflight, pinned.clone()),
                 )
                 .await
                 .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
@@ -1052,9 +1058,16 @@ impl TabbedNetClient {
                 }
             }
 
-            let raw = tokio::time::timeout(self.limits.request_timeout, self.transport.fetch(wire))
-                .await
-                .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
+            let raw = tokio::time::timeout(
+                self.limits.request_timeout,
+                if pinned.is_empty() {
+                    self.transport.fetch(wire)
+                } else {
+                    self.transport.fetch_pinned(wire, pinned)
+                },
+            )
+            .await
+            .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
             if raw.body.len() > self.limits.max_response_bytes {
                 return Err(NetError::ResponseTooLarge {
                     max: self.limits.max_response_bytes,
@@ -1151,6 +1164,7 @@ impl TabbedNetClient {
                     }
                 }
             }
+            let mut pinned = Vec::new();
             if context == FetchContext::PageInitiated {
                 let blocked = match self.blocker.lock() {
                     Ok(blocker) => {
@@ -1176,7 +1190,7 @@ impl TabbedNetClient {
                         )));
                     }
                 }
-                validate_page_target(&current.url, &self.limits).await?;
+                pinned = validate_page_target(&current.url, &self.limits).await?;
             }
             let hop_is_get = matches!(current.method, HttpMethod::Get);
 
@@ -1225,9 +1239,16 @@ impl TabbedNetClient {
                 return Ok(response);
             }
 
-            let raw = tokio::time::timeout(self.limits.request_timeout, self.transport.fetch(wire))
-                .await
-                .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
+            let raw = tokio::time::timeout(
+                self.limits.request_timeout,
+                if pinned.is_empty() {
+                    self.transport.fetch(wire)
+                } else {
+                    self.transport.fetch_pinned(wire, pinned)
+                },
+            )
+            .await
+            .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;
 
             if raw.body.len() > self.limits.max_response_bytes {
                 return Err(NetError::ResponseTooLarge {
@@ -1750,6 +1771,66 @@ mod tests {
                 assert!(ip_is_blocked(ip), "{text} should be blocked");
             }
         }
+    }
+
+    struct PinnedTransport {
+        seen: Mutex<Vec<Vec<SocketAddr>>>,
+    }
+
+    impl PinnedTransport {
+        fn new() -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HttpTransport for PinnedTransport {
+        fn fetch<'a>(
+            &'a self,
+            request: FetchRequest,
+        ) -> BoxFuture<'a, Result<super::super::RawHttpResponse, NetError>> {
+            Box::pin(async move {
+                Ok(super::super::RawHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"ok".to_vec(),
+                    final_url: request.url,
+                })
+            })
+        }
+
+        fn fetch_pinned<'a>(
+            &'a self,
+            request: FetchRequest,
+            resolved: Vec<SocketAddr>,
+        ) -> BoxFuture<'a, Result<super::super::RawHttpResponse, NetError>> {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(resolved);
+            }
+            self.fetch(request)
+        }
+    }
+
+    #[tokio::test]
+    async fn page_initiated_pins_validated_addresses() {
+        let transport = Arc::new(PinnedTransport::new());
+        let client = NetClient::new(transport.clone(), ResourceLimits::default());
+        let Some(url) = parse_url("http://8.8.8.8/x") else {
+            return;
+        };
+        let result = client
+            .fetch_with_context(&FetchRequest::get(url), FetchContext::PageInitiated)
+            .await;
+        assert!(result.is_ok());
+        let seen = transport
+            .seen
+            .lock()
+            .map(|seen| seen.clone())
+            .unwrap_or_default();
+        assert!(seen
+            .iter()
+            .any(|addrs| addrs.iter().any(|addr| addr.ip().to_string() == "8.8.8.8")));
     }
 
     #[tokio::test]

@@ -51,10 +51,11 @@ impl ReqwestTransport {
     }
 }
 
-impl HttpTransport for ReqwestTransport {
-    fn fetch<'a>(
+impl ReqwestTransport {
+    fn fetch_with_client<'a>(
         &'a self,
         request: FetchRequest,
+        client: reqwest::Client,
     ) -> BoxFuture<'a, Result<RawHttpResponse, NetError>> {
         Box::pin(async move {
             validate_http_url(&request.url)?;
@@ -62,7 +63,7 @@ impl HttpTransport for ReqwestTransport {
             let method = http::Method::from_bytes(request.method.as_str().as_bytes())
                 .map_err(|err| NetError::Transport(format!("invalid HTTP method: {err}")))?;
 
-            let mut builder = self.client.request(method, request.url.clone());
+            let mut builder = client.request(method, request.url.clone());
             for (name, value) in &request.headers {
                 if super::is_sensitive_header(name) {
                     tracing::debug!(header = "<redacted>", "sensitive request header present");
@@ -137,6 +138,42 @@ impl HttpTransport for ReqwestTransport {
                 final_url,
             })
         })
+    }
+}
+
+impl HttpTransport for ReqwestTransport {
+    fn fetch<'a>(
+        &'a self,
+        request: FetchRequest,
+    ) -> BoxFuture<'a, Result<RawHttpResponse, NetError>> {
+        self.fetch_with_client(request, self.client.clone())
+    }
+
+    fn fetch_pinned<'a>(
+        &'a self,
+        request: FetchRequest,
+        resolved: Vec<std::net::SocketAddr>,
+    ) -> BoxFuture<'a, Result<RawHttpResponse, NetError>> {
+        if resolved.is_empty() {
+            return self.fetch(request);
+        }
+        let host = match request.url.host_str() {
+            Some(host) => host.to_owned(),
+            None => return self.fetch(request),
+        };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(self.limits.request_timeout)
+            .resolve_to_addrs(&host, &resolved)
+            .build();
+        match client {
+            Ok(client) => self.fetch_with_client(request, client),
+            Err(err) => {
+                Box::pin(
+                    async move { Err(NetError::Transport(format!("pinned HTTP client: {err}"))) },
+                )
+            }
+        }
     }
 }
 
