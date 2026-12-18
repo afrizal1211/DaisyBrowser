@@ -618,9 +618,6 @@ const COMPAT_JS: &str = r##"
     if (typeof globalThis.clearTimeout === "function") globalThis.clearTimeout(id);
   };
 
-  globalThis.addEventListener = function () {};
-  globalThis.removeEventListener = function () {};
-  globalThis.dispatchEvent = function () { return true; };
 })();
 globalThis.Node = class Node {};
 globalThis.Element = class Element extends Node {};
@@ -1750,6 +1747,27 @@ pub(crate) fn make_element<'js>(
             },
         )?,
     )?;
+    {
+        let shared_dispatch = Rc::clone(shared);
+        object.set(
+            "dispatchEvent",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, event: Object<'js>| -> Result<bool, rquickjs::Error> {
+                    let event_type: String = event.get("type").unwrap_or_default();
+                    if event_type.is_empty() || event_type.len() > 128 {
+                        return Ok(true);
+                    }
+                    dispatch_listeners(&ctx, &shared_dispatch, handle, &event_type)?;
+                    Ok(true)
+                },
+            )?,
+        )?;
+        object.set(
+            "removeEventListener",
+            Function::new(ctx.clone(), move |_args: Rest<Value<'js>>| {})?,
+        )?;
+    }
     let shared_click = Rc::clone(shared);
     object.set(
         "click",
@@ -1962,7 +1980,11 @@ pub(crate) fn dispatch_listeners<'js>(
             "({ type: '', target: null, defaultPrevented: false,              preventDefault() { this.defaultPrevented = true; } })",
         )?;
         event.set("type", event_type.to_owned())?;
-        event.set("target", make_element(ctx, shared, handle)?)?;
+        if handle == crate::WINDOW_EVENT_HANDLE {
+            event.set("target", ctx.globals())?;
+        } else {
+            event.set("target", make_element(ctx, shared, handle)?)?;
+        }
         function.call::<_, ()>((event.clone(),))?;
         if event.get::<_, bool>("defaultPrevented").unwrap_or(false) {
             prevented = true;
@@ -2451,6 +2473,54 @@ fn install_inner<'js>(
     globals.set("document", make_document(ctx, &shared)?)?;
     globals.set("window", globals.clone())?;
     globals.set("self", globals.clone())?;
+    // Real window listener registry (keyed by WINDOW_EVENT_HANDLE),
+    // replacing the old inert compat stub: scripts commonly gate
+    // startup on DOMContentLoaded/load and resize/scroll handlers.
+    {
+        let shared_window_add = Rc::clone(&shared);
+        globals.set(
+            "addEventListener",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, event_type: String, callback: Function<'js>| {
+                    if event_type.is_empty() || event_type.len() > 128 {
+                        return;
+                    }
+                    let saved = Persistent::save(&ctx, callback);
+                    let mut guard = lock_shared(&shared_window_add);
+                    let key = (crate::WINDOW_EVENT_HANDLE, event_type);
+                    let count = guard.listeners.get(&key).map(Vec::len).unwrap_or(0);
+                    if count < MAX_LISTENERS_PER_TARGET {
+                        guard.listeners.entry(key).or_default().push(saved);
+                    }
+                },
+            )?,
+        )?;
+        globals.set(
+            "removeEventListener",
+            Function::new(ctx.clone(), move |_args: Rest<Value<'js>>| {})?,
+        )?;
+        let shared_window_dispatch = Rc::clone(&shared);
+        globals.set(
+            "dispatchEvent",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, event: Object<'js>| -> Result<bool, rquickjs::Error> {
+                    let event_type: String = event.get("type").unwrap_or_default();
+                    if event_type.is_empty() || event_type.len() > 128 {
+                        return Ok(true);
+                    }
+                    dispatch_listeners(
+                        &ctx,
+                        &shared_window_dispatch,
+                        crate::WINDOW_EVENT_HANDLE,
+                        &event_type,
+                    )?;
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
     let navigator = Object::new(ctx.clone())?;
     navigator.set(
         "userAgent",

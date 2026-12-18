@@ -1326,6 +1326,61 @@ mod tests {
     }
 
     #[test]
+    fn window_and_document_lifecycle_listeners_fire() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        let _ = eval_with(
+            &mut engine,
+            &state,
+            "window.__win = 0; window.__doc = 0; \
+             window.addEventListener('DOMContentLoaded', function () { window.__win = 42; }); \
+             document.addEventListener('DOMContentLoaded', function () { window.__doc = 7; }); \
+             window.__win",
+        );
+        let root = {
+            let guard = lock_state(&state);
+            guard.shadow.root()
+        };
+        let host = || {
+            Box::new(MemoryHost {
+                state: Arc::clone(&state),
+            }) as Box<dyn JsHost>
+        };
+        engine
+            .dispatch_event(NodeId::new(root), "DOMContentLoaded", host())
+            .expect("document dispatch should succeed");
+        assert_eq!(
+            eval_with(&mut engine, &state, "window.__doc").ok(),
+            Some(JsValue::Number(7.0))
+        );
+        engine
+            .dispatch_event(
+                NodeId::new(crate::WINDOW_EVENT_HANDLE),
+                "DOMContentLoaded",
+                host(),
+            )
+            .expect("window dispatch should succeed");
+        assert_eq!(
+            eval_with(&mut engine, &state, "window.__win").ok(),
+            Some(JsValue::Number(42.0))
+        );
+        // Element dispatchEvent reaches element listeners.
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "var p = document.querySelector('p'); window.__el = 0; \
+                 p.addEventListener('ping', function () { window.__el = 3; }); \
+                 p.dispatchEvent(new Event('ping')); window.__el"
+            )
+            .ok(),
+            Some(JsValue::Number(3.0))
+        );
+    }
+
+    #[test]
     fn compat_shims_for_real_world_scripts() {
         let Some(mut engine) = make_engine() else {
             return;
