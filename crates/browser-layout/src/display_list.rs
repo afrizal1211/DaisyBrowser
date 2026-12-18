@@ -7,7 +7,9 @@
 //! into viewport coordinates by `-scroll_y` here.
 
 use browser_core::{Color, DomTree, NodeId, Rect, ResourceId, Size};
-use browser_css::{ComputedStyle, Display as CssDisplay, LengthValue, Overflow, Position};
+use browser_css::{
+    ComputedStyle, Display as CssDisplay, LengthValue, Overflow, Position, TextAlign,
+};
 use browser_paint::{DisplayCommand, DisplayList};
 
 use super::text_shaper::{TextShaper, LINE_HEIGHT_FACTOR};
@@ -208,6 +210,7 @@ fn control_text_lines(
     input_type: Option<&str>,
     live_value: Option<&str>,
     value_attr: Option<&str>,
+    placeholder: Option<&str>,
     text_content: Option<&str>,
 ) -> Vec<String> {
     if tag.eq_ignore_ascii_case("input") {
@@ -219,6 +222,11 @@ fn control_text_lines(
             return Vec::new();
         }
         let value = live_value.or(value_attr).unwrap_or("");
+        if value.is_empty() {
+            if let Some(text) = placeholder.filter(|text| !text.is_empty()) {
+                return vec![text.to_string()];
+            }
+        }
         if kind.eq_ignore_ascii_case("password") {
             return vec!["•".repeat(value.chars().count())];
         }
@@ -226,6 +234,11 @@ fn control_text_lines(
     }
     if tag.eq_ignore_ascii_case("textarea") {
         let value = live_value.or(text_content).unwrap_or("");
+        if value.is_empty() {
+            if let Some(text) = placeholder.filter(|text| !text.is_empty()) {
+                return vec![text.to_string()];
+            }
+        }
         return value.split('\n').map(ToOwned::to_owned).collect();
     }
     Vec::new()
@@ -309,6 +322,31 @@ fn control_box_commands(
     commands
 }
 
+/// Opaque root/body background used as the canvas color, if any:
+/// the root element wins, then its `body` child.
+fn canvas_background(dom: &dyn DomTree, input: &LayoutInput) -> Option<browser_core::Color> {
+    let opaque = |node: NodeId| {
+        let color = input.styles.get(&node)?.background_color;
+        if color.a > 0 {
+            Some(color)
+        } else {
+            None
+        }
+    };
+    if let Some(color) = opaque(input.root) {
+        return Some(color);
+    }
+    for child in dom.child_ids(input.root) {
+        if dom
+            .element_tag_name(child)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("body"))
+        {
+            return opaque(child);
+        }
+    }
+    None
+}
+
 /// Builds the display list for one laid-out frame.
 pub(crate) fn build_display_list(
     dom: &dyn DomTree,
@@ -318,6 +356,21 @@ pub(crate) fn build_display_list(
     shaper: &TextShaper,
 ) -> DisplayList {
     let mut out = DisplayList::new();
+    // Canvas background propagation: browsers paint the root/body
+    // background over the whole viewport, so a short dark page does
+    // not leave a white strip below the content.
+    if let Some(color) = canvas_background(dom, input) {
+        out.push(DisplayCommand::RoundedRect {
+            rect: Rect::new(
+                0.0,
+                input.scroll_y,
+                input.viewport.width,
+                input.viewport.height,
+            ),
+            radius: 0.0,
+            color,
+        });
+    }
     let bounds = cull_bounds(input.viewport, input.scroll_y);
     emit(
         input.root,
@@ -486,6 +539,7 @@ fn emit(
                     }
                     if tag.eq_ignore_ascii_case("input") || tag.eq_ignore_ascii_case("textarea") {
                         let value_attr = dom.element_attribute(node, "value");
+                        let placeholder_attr = dom.element_attribute(node, "placeholder");
                         let text_content = dom.text_content(node);
                         let live_value = dom
                             .form_state()
@@ -496,6 +550,7 @@ fn emit(
                             type_attr.as_deref(),
                             live_value.as_deref(),
                             value_attr.as_deref(),
+                            placeholder_attr.as_deref(),
                             text_content.as_deref(),
                         );
                         let single_line = tag.eq_ignore_ascii_case("input");
@@ -517,7 +572,12 @@ fn emit(
                                 }
                                 let line_top_doc = layout_box.content_rect.y
                                     + line_index as f32 * font_px * LINE_HEIGHT_FACTOR;
-                                if line_visible(bounds, line_top_doc, font_px * LINE_HEIGHT_FACTOR)
+                                if style.color.a > 0
+                                    && line_visible(
+                                        bounds,
+                                        line_top_doc,
+                                        font_px * LINE_HEIGHT_FACTOR,
+                                    )
                                 {
                                     out.push(DisplayCommand::TextRun {
                                         x: content.x,
@@ -537,6 +597,21 @@ fn emit(
                 }
             }
 
+            // Text controls draw their value (or placeholder) above;
+            // their child text nodes are that same value, so recursing
+            // would paint it twice.
+            let skip_children = matches!(
+                dom.element_tag_name(node).as_deref(),
+                Some(tag)
+                    if tag.eq_ignore_ascii_case("input")
+                        || tag.eq_ignore_ascii_case("textarea")
+            );
+            if skip_children {
+                if clips {
+                    out.push(DisplayCommand::PopClip);
+                }
+                return;
+            }
             let parent_is_flex_or_grid =
                 matches!(style.display, CssDisplay::Flex | CssDisplay::Grid);
             let mut children: Vec<(usize, NodeId)> =
@@ -585,7 +660,7 @@ fn emit(
             }
             let raw_text = dom.text_content(node).unwrap_or_default();
             let collapsed = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if collapsed.is_empty() {
+            if collapsed.is_empty() || style.color.a == 0 {
                 return;
             }
             let lines = shaper.shape(&collapsed, font_px, content.width);
@@ -595,8 +670,13 @@ fn emit(
                 if !line_visible(bounds, line_top, font_px * LINE_HEIGHT_FACTOR) {
                     continue;
                 }
+                let align_offset = match style.text_align {
+                    TextAlign::Center => ((content.width - line.width) / 2.0).max(0.0),
+                    TextAlign::End | TextAlign::Right => (content.width - line.width).max(0.0),
+                    _ => 0.0,
+                };
                 out.push(DisplayCommand::TextRun {
-                    x: content.x,
+                    x: content.x + align_offset,
                     y: content.y + index as f32 * font_px * LINE_HEIGHT_FACTOR + font_px,
                     text: line.text.clone(),
                     color: style.color,
@@ -618,24 +698,32 @@ mod control_text_tests {
 
     #[test]
     fn password_values_are_masked() {
-        let lines = control_text_lines("input", Some("password"), Some("s3cret"), None, None);
+        let lines = control_text_lines("input", Some("password"), Some("s3cret"), None, None, None);
         assert_eq!(lines, vec!["••••••"]);
-        let from_attr = control_text_lines("input", Some("PASSWORD"), None, Some("abc"), None);
+        let from_attr =
+            control_text_lines("input", Some("PASSWORD"), None, Some("abc"), None, None);
         assert_eq!(from_attr, vec!["•••"]);
     }
 
     #[test]
     fn text_input_prefers_live_value_then_attribute() {
         assert_eq!(
-            control_text_lines("input", Some("text"), Some("live"), Some("attr"), None),
+            control_text_lines(
+                "input",
+                Some("text"),
+                Some("live"),
+                Some("attr"),
+                None,
+                None
+            ),
             vec!["live"]
         );
         assert_eq!(
-            control_text_lines("input", None, None, Some("attr"), None),
+            control_text_lines("input", None, None, Some("attr"), None, None),
             vec!["attr"]
         );
         assert_eq!(
-            control_text_lines("input", Some("text"), Some(""), Some("attr"), None),
+            control_text_lines("input", Some("text"), Some(""), Some("attr"), None, None),
             vec![""]
         );
     }
@@ -643,9 +731,11 @@ mod control_text_tests {
     #[test]
     fn non_text_controls_and_other_tags_have_no_lines() {
         for kind in ["checkbox", "radio", "button", "submit", "hidden"] {
-            assert!(control_text_lines("input", Some(kind), Some("x"), None, None).is_empty());
+            assert!(
+                control_text_lines("input", Some(kind), Some("x"), None, None, None).is_empty()
+            );
         }
-        assert!(control_text_lines("div", None, Some("x"), None, None).is_empty());
+        assert!(control_text_lines("div", None, Some("x"), None, None, None).is_empty());
     }
 
     #[test]
@@ -748,13 +838,53 @@ mod control_text_tests {
     }
 
     #[test]
+    fn control_placeholder_shows_only_when_value_empty() {
+        assert_eq!(
+            control_text_lines("input", None, None, None, Some("Cari"), None),
+            vec!["Cari"]
+        );
+        assert_eq!(
+            control_text_lines("input", None, Some("typed"), None, Some("Cari"), None),
+            vec!["typed"]
+        );
+        assert_eq!(
+            control_text_lines("input", None, None, Some("attr"), Some("Cari"), None),
+            vec!["attr"]
+        );
+        assert_eq!(
+            control_text_lines("textarea", None, None, None, Some("Cari"), Some("isi")),
+            vec!["isi"]
+        );
+        assert_eq!(
+            control_text_lines("textarea", None, None, None, Some("Cari"), None),
+            vec!["Cari"]
+        );
+        // Password with a value still masks; empty shows placeholder.
+        assert_eq!(
+            control_text_lines(
+                "input",
+                Some("password"),
+                Some("rahasia"),
+                None,
+                Some("Cari"),
+                None
+            ),
+            vec!["•".repeat(7)]
+        );
+        assert_eq!(
+            control_text_lines("input", Some("password"), None, None, Some("Cari"), None),
+            vec!["Cari"]
+        );
+    }
+
+    #[test]
     fn textarea_splits_lines_and_falls_back_to_content() {
         assert_eq!(
-            control_text_lines("textarea", None, None, None, Some("one\ntwo")),
+            control_text_lines("textarea", None, None, None, None, Some("one\ntwo")),
             vec!["one", "two"]
         );
         assert_eq!(
-            control_text_lines("textarea", None, Some("typed"), None, Some("initial")),
+            control_text_lines("textarea", None, Some("typed"), None, None, Some("initial")),
             vec!["typed"]
         );
     }

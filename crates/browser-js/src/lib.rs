@@ -69,6 +69,12 @@ pub struct JsLimits {
     pub max_console_bytes: usize,
     /// Maximum DOM mutations applied per turn.
     pub max_dom_mutations_per_tick: usize,
+    /// User prefers a dark color scheme (`prefers-color-scheme`).
+    pub prefers_dark: bool,
+    /// Viewport width in pixels for `matchMedia`.
+    pub viewport_width_px: u32,
+    /// Viewport height in pixels for `matchMedia`.
+    pub viewport_height_px: u32,
 }
 
 impl Default for JsLimits {
@@ -81,6 +87,9 @@ impl Default for JsLimits {
             max_pending_fetches: 16,
             max_console_bytes: 64 * 1024,
             max_dom_mutations_per_tick: 1024,
+            prefers_dark: false,
+            viewport_width_px: 1280,
+            viewport_height_px: 800,
         }
     }
 }
@@ -98,6 +107,8 @@ impl JsLimits {
             || self.max_pending_fetches == 0
             || self.max_console_bytes == 0
             || self.max_dom_mutations_per_tick == 0
+            || self.viewport_width_px == 0
+            || self.viewport_height_px == 0
         {
             return Err(JsError::LimitExceeded(
                 "all JsLimits caps must be non-zero".to_owned(),

@@ -5,9 +5,11 @@
 //! `!important`, inline author `!important`, user-agent `!important`.
 //! Within a rank, higher specificity wins, then later source order wins.
 //!
-//! Custom properties (`--name`) cascade per element and are expanded in
-//! `var()` references before a value is applied. They are not inherited
-//! because `ComputedStyle` carries no custom-property map.
+//! Custom properties (`--name`) cascade per element, inherit down the
+//! tree during `resolve_tree`, and are expanded in `var()` references
+//! before a value is applied. `ComputedStyle` carries no
+//! custom-property map, so single-element resolution sees only the
+//! element's own custom properties.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -16,8 +18,9 @@ use browser_core::{Color, DomTree, NodeId, NodeKind};
 
 use crate::{
     AlignItems, BoxSizing, ComputedStyle, Cursor, Display, ElementSignature, FlexDirection,
-    FontWeight, JustifyContent, LengthValue, MediaContext, Overflow, Position, Specificity,
-    StyleMap, StyleOrigin, StyleResolver, Stylesheet, TextAlign, TextDecoration, WhiteSpace,
+    FontWeight, JustifyContent, JustifyItems, LengthValue, MediaContext, Overflow, Position,
+    Specificity, StyleMap, StyleOrigin, StyleResolver, Stylesheet, TextAlign, TextDecoration,
+    WhiteSpace,
 };
 
 const MAX_CACHED_SELECTORS: usize = 4096;
@@ -30,7 +33,12 @@ const MATCH_TIME_BUDGET: Duration = Duration::from_millis(1000);
 struct MatchBudget<'a> {
     budget: &'a std::cell::Cell<usize>,
     started: Instant,
+    /// Inherited custom properties for `var()` expansion.
+    custom: &'a BTreeMap<String, String>,
 }
+
+/// Shared empty custom-property map for resolutions without a parent.
+static EMPTY_CUSTOM: BTreeMap<String, String> = BTreeMap::new();
 
 fn contains_var_function(value: &str) -> bool {
     value
@@ -237,6 +245,11 @@ impl CascadeResolver {
                     style.align_items = parsed;
                 }
             }
+            "justify-items" => {
+                if let Ok(parsed) = JustifyItems::parse_keyword(value) {
+                    style.justify_items = parsed;
+                }
+            }
             "box-sizing" => {
                 if let Ok(parsed) = BoxSizing::parse_keyword(value) {
                     style.box_sizing = parsed;
@@ -332,6 +345,18 @@ impl CascadeResolver {
                     style.color = parsed;
                 }
             }
+            "background" => {
+                // Shorthand: take the first token that parses as a
+                // color (whole-value `rgb()` forms included).
+                let parsed = crate::value::parse_color(value).ok().or_else(|| {
+                    value
+                        .split_whitespace()
+                        .find_map(|token| crate::value::parse_color(token).ok())
+                });
+                if let Some(color) = parsed {
+                    style.background_color = color;
+                }
+            }
             "background-color" => {
                 if let Ok(parsed) = crate::value::parse_color(value) {
                     style.background_color = parsed;
@@ -372,6 +397,80 @@ impl CascadeResolver {
                     if parsed.is_finite() && parsed >= 0.0 {
                         style.flex_shrink = parsed;
                     }
+                }
+            }
+            "flex-basis" => {
+                if value.trim().eq_ignore_ascii_case("auto") {
+                    style.flex_basis = LengthValue::Auto;
+                } else if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.flex_basis = parsed;
+                }
+            }
+            "flex" => {
+                fn flex_number(token: &str) -> Option<f32> {
+                    token
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|parsed| parsed.is_finite() && *parsed >= 0.0)
+                }
+                fn flex_basis_of(token: &str) -> Option<LengthValue> {
+                    if token.eq_ignore_ascii_case("auto") {
+                        Some(LengthValue::Auto)
+                    } else {
+                        crate::value::parse_length_or_calc(token).ok()
+                    }
+                }
+                let tokens: Vec<&str> = value.split_whitespace().collect();
+                match tokens.as_slice() {
+                    ["none"] => {
+                        style.flex_grow = 0.0;
+                        style.flex_shrink = 0.0;
+                        style.flex_basis = LengthValue::Auto;
+                    }
+                    ["auto"] => {
+                        style.flex_grow = 1.0;
+                        style.flex_shrink = 1.0;
+                        style.flex_basis = LengthValue::Auto;
+                    }
+                    ["initial"] => {
+                        style.flex_grow = 0.0;
+                        style.flex_shrink = 1.0;
+                        style.flex_basis = LengthValue::Auto;
+                    }
+                    [one] => {
+                        if let Some(grow) = flex_number(one) {
+                            style.flex_grow = grow;
+                            style.flex_shrink = 1.0;
+                            style.flex_basis = LengthValue::Percent(0.0);
+                        } else if let Some(basis) = flex_basis_of(one) {
+                            style.flex_grow = 1.0;
+                            style.flex_shrink = 1.0;
+                            style.flex_basis = basis;
+                        }
+                    }
+                    [grow, second] => {
+                        if let Some(grow) = flex_number(grow) {
+                            if let Some(shrink) = flex_number(second) {
+                                style.flex_grow = grow;
+                                style.flex_shrink = shrink;
+                                style.flex_basis = LengthValue::Percent(0.0);
+                            } else if let Some(basis) = flex_basis_of(second) {
+                                style.flex_grow = grow;
+                                style.flex_shrink = 1.0;
+                                style.flex_basis = basis;
+                            }
+                        }
+                    }
+                    [grow, shrink, basis] => {
+                        if let (Some(grow), Some(shrink), Some(basis)) =
+                            (flex_number(grow), flex_number(shrink), flex_basis_of(basis))
+                        {
+                            style.flex_grow = grow;
+                            style.flex_shrink = shrink;
+                            style.flex_basis = basis;
+                        }
+                    }
+                    _ => {}
                 }
             }
             "min-width" => {
@@ -587,8 +686,12 @@ impl CascadeResolver {
         stylesheets: &[Stylesheet],
         ctx: &MediaContext,
         budget: MatchBudget<'_>,
-    ) {
-        let MatchBudget { budget, started } = budget;
+    ) -> BTreeMap<String, String> {
+        let MatchBudget {
+            budget,
+            started,
+            custom: inherited_custom,
+        } = budget;
         struct Candidate {
             rank: u8,
             specificity: Specificity,
@@ -603,13 +706,13 @@ impl CascadeResolver {
         let mut counter: u32 = 0;
         let mut evaluations = 0usize;
         if started.elapsed() >= MATCH_TIME_BUDGET {
-            return;
+            return inherited_custom.clone();
         }
         for sheet in stylesheets {
             for rule in sheet.rules() {
                 evaluations = evaluations.saturating_add(1);
                 if evaluations.is_multiple_of(4096) && started.elapsed() >= MATCH_TIME_BUDGET {
-                    return;
+                    return inherited_custom.clone();
                 }
                 if budget.get() == 0 {
                     break;
@@ -671,7 +774,7 @@ impl CascadeResolver {
                         expansions = expansions.saturating_add(1);
                         if expansions.is_multiple_of(256) && started.elapsed() >= MATCH_TIME_BUDGET
                         {
-                            return;
+                            return inherited_custom.clone();
                         }
                         let (value, important) = crate::value::split_important(&expanded.value);
                         candidates.push(Candidate {
@@ -711,7 +814,7 @@ impl CascadeResolver {
         // Custom properties cascade like normal declarations but are
         // kept out of ComputedStyle: they are expanded into var()
         // references below. BTreeMap keeps expansion deterministic.
-        let mut custom: BTreeMap<String, String> = BTreeMap::new();
+        let mut custom: BTreeMap<String, String> = inherited_custom.clone();
         for candidate in &candidates {
             if candidate.property.starts_with("--") {
                 custom.insert(candidate.property.clone(), candidate.value.clone());
@@ -721,7 +824,7 @@ impl CascadeResolver {
         for candidate in &candidates {
             substitutions = substitutions.saturating_add(1);
             if substitutions.is_multiple_of(64) && started.elapsed() >= MATCH_TIME_BUDGET {
-                return;
+                return custom;
             }
             if candidate.property.starts_with("--") {
                 continue;
@@ -732,6 +835,7 @@ impl CascadeResolver {
             };
             Self::apply_property(style, &candidate.property, &value);
         }
+        custom
     }
 
     /// Resolves an element with explicit ancestors (root..parent).
@@ -744,7 +848,7 @@ impl CascadeResolver {
     ) -> ComputedStyle {
         let mut style = ComputedStyle::default();
         Self::apply_ua_defaults(&mut style, &element.tag);
-        self.apply_cascade(
+        let _custom = self.apply_cascade(
             &mut style,
             element,
             ancestors,
@@ -753,6 +857,7 @@ impl CascadeResolver {
             MatchBudget {
                 budget: &std::cell::Cell::new(usize::MAX),
                 started: Instant::now(),
+                custom: &EMPTY_CUSTOM,
             },
         );
         style
@@ -778,8 +883,10 @@ impl CascadeResolver {
             MatchBudget {
                 budget: &std::cell::Cell::new(usize::MAX),
                 started: Instant::now(),
+                custom: &EMPTY_CUSTOM,
             },
         )
+        .0
     }
 
     fn resolve_inheriting_budget(
@@ -790,7 +897,7 @@ impl CascadeResolver {
         stylesheets: &[Stylesheet],
         ctx: &MediaContext,
         budget: MatchBudget<'_>,
-    ) -> ComputedStyle {
+    ) -> (ComputedStyle, BTreeMap<String, String>) {
         let mut style = ComputedStyle::default();
         if let Some(parent_style) = parent {
             style.color = parent_style.color;
@@ -799,8 +906,8 @@ impl CascadeResolver {
             style.text_align = parent_style.text_align;
         }
         Self::apply_ua_defaults(&mut style, &element.tag);
-        self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx, budget);
-        style
+        let custom = self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx, budget);
+        (style, custom)
     }
 
     /// Resolves computed styles for every element node in `dom`.
@@ -831,6 +938,7 @@ impl CascadeResolver {
                 node: NodeId,
                 path: &mut Vec<ElementSignature>,
                 parent: Option<&ComputedStyle>,
+                parent_custom: &BTreeMap<String, String>,
                 map: &mut StyleMap,
                 depth: usize,
             ) {
@@ -840,24 +948,42 @@ impl CascadeResolver {
                 match self.dom.node_kind(node) {
                     Some(NodeKind::Element) => {
                         let signature = (self.signature_of)(node).unwrap_or_default();
-                        let computed = self.resolver.resolve_inheriting_budget(
+                        let node_budget = MatchBudget {
+                            custom: parent_custom,
+                            ..self.budget
+                        };
+                        let (computed, custom) = self.resolver.resolve_inheriting_budget(
                             &signature,
                             path.as_slice(),
                             parent,
                             self.stylesheets,
                             self.ctx,
-                            self.budget,
+                            node_budget,
                         );
                         map.insert(node, computed);
                         path.push(signature);
                         for child in self.dom.child_ids(node) {
-                            self.visit(child, path, Some(&computed), map, depth.saturating_add(1));
+                            self.visit(
+                                child,
+                                path,
+                                Some(&computed),
+                                &custom,
+                                map,
+                                depth.saturating_add(1),
+                            );
                         }
                         path.pop();
                     }
                     _ => {
                         for child in self.dom.child_ids(node) {
-                            self.visit(child, path, parent, map, depth.saturating_add(1));
+                            self.visit(
+                                child,
+                                path,
+                                parent,
+                                parent_custom,
+                                map,
+                                depth.saturating_add(1),
+                            );
                         }
                     }
                 }
@@ -875,11 +1001,19 @@ impl CascadeResolver {
             budget: MatchBudget {
                 budget: &budget,
                 started,
+                custom: &EMPTY_CUSTOM,
             },
         };
         let mut map = StyleMap::new();
         let mut path = Vec::new();
-        walk.visit(dom.root_id(), &mut path, None, &mut map, 0);
+        walk.visit(
+            dom.root_id(),
+            &mut path,
+            None,
+            &BTreeMap::new(),
+            &mut map,
+            0,
+        );
         map
     }
 }
@@ -1117,6 +1251,49 @@ mod tests {
     }
 
     #[test]
+    fn justify_items_parses_and_is_not_inherited() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let (_dom, map) = resolve_sample("#main { display: grid; justify-items: center }", &ctx);
+        assert_eq!(
+            map.get(&nid(3)).map(|style| style.justify_items),
+            Some(JustifyItems::Center)
+        );
+        // Children keep the initial value; justify-items never inherits.
+        assert_eq!(
+            map.get(&nid(5)).map(|style| style.justify_items),
+            Some(JustifyItems::Stretch)
+        );
+    }
+
+    #[test]
+    fn flex_shorthand_sets_grow_shrink_basis() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let (_dom, map) = resolve_sample("#main { flex: 1 }", &ctx);
+        let style = map.get(&nid(3)).expect("div style");
+        assert_eq!((style.flex_grow, style.flex_shrink), (1.0, 1.0));
+        assert_eq!(style.flex_basis, LengthValue::Percent(0.0));
+
+        let (_dom, map) = resolve_sample("#main { flex: 0 0 auto }", &ctx);
+        let style = map.get(&nid(3)).expect("div style");
+        assert_eq!((style.flex_grow, style.flex_shrink), (0.0, 0.0));
+        assert_eq!(style.flex_basis, LengthValue::Auto);
+
+        let (_dom, map) = resolve_sample("#main { flex: 100% }", &ctx);
+        let style = map.get(&nid(3)).expect("div style");
+        assert_eq!((style.flex_grow, style.flex_shrink), (1.0, 1.0));
+        assert_eq!(style.flex_basis, LengthValue::Percent(100.0));
+
+        let (_dom, map) = resolve_sample("#main { flex: 2 30px }", &ctx);
+        let style = map.get(&nid(3)).expect("div style");
+        assert_eq!(style.flex_grow, 2.0);
+        assert_eq!(style.flex_basis, LengthValue::Px(30.0));
+
+        let (_dom, map) = resolve_sample("#main { flex-basis: 50% }", &ctx);
+        let style = map.get(&nid(3)).expect("div style");
+        assert_eq!(style.flex_basis, LengthValue::Percent(50.0));
+    }
+
+    #[test]
     fn inheritance_flows_to_span_but_not_display() {
         let ctx = MediaContext::new(800.0, 600.0);
         let (_dom, map) = resolve_sample(
@@ -1328,6 +1505,33 @@ mod tests {
                 color: Color::from_rgba(0, 0, 0, 255),
                 inset: false,
             })
+        );
+    }
+
+    #[test]
+    fn custom_properties_inherit_from_root_and_background_shorthand() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let (_dom, map) = resolve_sample(
+            "html { --tone: rgb(7, 8, 9); --bg: #22242a } \
+             span { color: var(--tone); background: var(--bg) }",
+            &ctx,
+        );
+        let span = map.get(&nid(5)).expect("span style");
+        assert_eq!(span.color, Color::from_rgba(7, 8, 9, 255));
+        assert_eq!(
+            span.background_color,
+            Color::from_rgba(0x22, 0x24, 0x2a, 255)
+        );
+
+        // A nearer ancestor's custom property wins for its subtree.
+        let (_dom, map) = resolve_sample(
+            "html { --tone: rgb(7, 8, 9) } div { --tone: rgb(1, 1, 1) } \
+             span { color: var(--tone) }",
+            &ctx,
+        );
+        assert_eq!(
+            map.get(&nid(5)).map(|style| style.color),
+            Some(Color::from_rgba(1, 1, 1, 255))
         );
     }
 

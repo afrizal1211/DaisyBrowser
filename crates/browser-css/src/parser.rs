@@ -703,6 +703,24 @@ mod tests {
     }
 
     #[test]
+    fn selector_list_rule_keeps_transparent_color() {
+        let sheet = parse_ok(
+            ".svBvU,.Lijvh{color:transparent;white-space:pre;position:absolute;pointer-events:none;scrollbar-width:none}",
+            &limits(),
+        );
+        assert_eq!(sheet.rule_count(), 2);
+        for rule in sheet.rules() {
+            assert!(
+                rule.declarations
+                    .iter()
+                    .any(|decl| decl.property == "color" && decl.value == "transparent"),
+                "rule {} lost its transparent color",
+                rule.selector
+            );
+        }
+    }
+
+    #[test]
     fn media_prefers_dark_condition() {
         let sheet = parse_ok(
             "@media (prefers-color-scheme: dark) { body { color: white } }",

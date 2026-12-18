@@ -1276,6 +1276,56 @@ mod tests {
     }
 
     #[test]
+    fn matchmedia_uses_configured_dark_and_viewport() {
+        let limits = JsLimits {
+            prefers_dark: true,
+            viewport_width_px: 900,
+            viewport_height_px: 700,
+            ..test_limits()
+        };
+        let Some(mut engine) = QuickJsEngine::new(limits).ok() else {
+            return;
+        };
+        let state = sample_state();
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "matchMedia('(prefers-color-scheme: dark)').matches"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "matchMedia('(prefers-color-scheme: light)').matches"
+            )
+            .ok(),
+            Some(JsValue::Bool(false))
+        );
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "matchMedia('(min-width: 800px) and (max-width: 1000px)').matches"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "matchMedia('(min-width: 1000px)').matches"
+            )
+            .ok(),
+            Some(JsValue::Bool(false))
+        );
+    }
+
+    #[test]
     fn compat_globals_exist() {
         let Some(mut engine) = make_engine() else {
             return;

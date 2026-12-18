@@ -483,6 +483,27 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// CSS `justify-items` value.
+    pub enum JustifyItems {
+        #[default]
+        /// `stretch` (initial behavior).
+        Stretch => "stretch",
+        /// `normal` (behaves as `stretch` here).
+        Normal => "normal",
+        /// `start`.
+        Start => "start",
+        /// `center`.
+        Center => "center",
+        /// `end`.
+        End => "end",
+        /// `flex-start`.
+        FlexStart => "flex-start",
+        /// `flex-end`.
+        FlexEnd => "flex-end",
+    }
+}
+
+keyword_enum! {
     /// CSS `box-sizing` value.
     pub enum BoxSizing {
         #[default]
@@ -719,6 +740,8 @@ pub struct ComputedStyle {
     pub justify_content: JustifyContent,
     /// `align-items`.
     pub align_items: AlignItems,
+    /// `justify-items`.
+    pub justify_items: JustifyItems,
     /// `box-sizing`.
     pub box_sizing: BoxSizing,
     /// `opacity`, expected range 0.0..=1.0.
@@ -733,6 +756,8 @@ pub struct ComputedStyle {
     pub flex_grow: f32,
     /// `flex-shrink` (Fase 3).
     pub flex_shrink: f32,
+    /// `flex-basis`.
+    pub flex_basis: LengthValue,
     /// `min-width` (Fase 3).
     pub min_width: LengthValue,
     /// `max-width` (Fase 3; `Auto` means none).
@@ -800,6 +825,7 @@ impl Default for ComputedStyle {
             flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::FlexStart,
             align_items: AlignItems::Stretch,
+            justify_items: JustifyItems::Stretch,
             box_sizing: BoxSizing::ContentBox,
             opacity: 1.0,
             border_width: LengthValue::ZERO,
@@ -807,6 +833,7 @@ impl Default for ComputedStyle {
             gap: LengthValue::ZERO,
             flex_grow: 0.0,
             flex_shrink: 1.0,
+            flex_basis: LengthValue::Auto,
             min_width: LengthValue::Auto,
             max_width: LengthValue::Auto,
             min_height: LengthValue::Auto,

@@ -15,8 +15,9 @@ use std::sync::Arc;
 use browser_core::{DomTree, NodeId, NodeKind, Rect, ResourceId, ResourceLimits, Size};
 use browser_css::{
     AlignItems as CssAlignItems, BoxSizing as CssBoxSizing, ComputedStyle, Display as CssDisplay,
-    FlexDirection as CssFlexDirection, GridTrack, JustifyContent as CssJustifyContent, LengthValue,
-    Overflow as CssOverflow, Position as CssPosition, StyleMap,
+    FlexDirection as CssFlexDirection, GridTrack, JustifyContent as CssJustifyContent,
+    JustifyItems as CssJustifyItems, LengthValue, Overflow as CssOverflow, Position as CssPosition,
+    StyleMap,
 };
 use taffy::style_helpers::{auto, fr, length as taffy_length, minmax, percent as taffy_percent};
 use taffy::{
@@ -278,6 +279,12 @@ fn build_taffy_style(style: &ComputedStyle, font_px: f32, viewport: Size) -> Taf
         CssJustifyContent::SpaceAround => TaffyJustifyContent::SPACE_AROUND,
         CssJustifyContent::SpaceEvenly => TaffyJustifyContent::SPACE_EVENLY,
     };
+    taffy_style.justify_items = match style.justify_items {
+        CssJustifyItems::Stretch | CssJustifyItems::Normal => TaffyAlignItems::STRETCH,
+        CssJustifyItems::Start | CssJustifyItems::FlexStart => TaffyAlignItems::FLEX_START,
+        CssJustifyItems::Center => TaffyAlignItems::CENTER,
+        CssJustifyItems::End | CssJustifyItems::FlexEnd => TaffyAlignItems::FLEX_END,
+    };
     taffy_style.align_items = match style.align_items {
         CssAlignItems::Stretch => TaffyAlignItems::STRETCH,
         CssAlignItems::FlexStart => TaffyAlignItems::FLEX_START,
@@ -290,6 +297,7 @@ fn build_taffy_style(style: &ComputedStyle, font_px: f32, viewport: Size) -> Taf
     } else {
         0.0
     };
+    taffy_style.flex_basis = dim_from_value(&style.flex_basis, font_px, viewport, true);
     taffy_style.flex_shrink = if style.flex_shrink.is_finite() && style.flex_shrink >= 0.0 {
         style.flex_shrink
     } else {
@@ -1531,6 +1539,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn body_background_propagates_to_canvas() {
+        let dom = tagged_dom(
+            &[
+                (1, None, NodeKind::Element, ""),
+                (2, Some(1), NodeKind::Element, ""),
+                (3, Some(2), NodeKind::Element, ""),
+            ],
+            &[(1, "html"), (2, "body"), (3, "div")],
+        );
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(nid(1), ComputedStyle::default());
+        styles.insert(
+            nid(2),
+            ComputedStyle {
+                display: CssDisplay::Block,
+                background_color: browser_core::Color::from_rgba(0x22, 0x24, 0x2a, 255),
+                ..ComputedStyle::default()
+            },
+        );
+        styles.insert(nid(3), style_block(None, Some(20.0)));
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let frame = engine.layout(&dom, &input).expect("layout should succeed");
+        let first = frame.display_list.commands().first();
+        assert!(
+            matches!(
+                first,
+                Some(browser_paint::DisplayCommand::RoundedRect { color, rect, .. })
+                    if *color == browser_core::Color::from_rgba(0x22, 0x24, 0x2a, 255)
+                        && rect.width == 800.0
+                        && rect.height == 600.0
+            ),
+            "first command was {first:?}"
+        );
+    }
+
+    #[test]
+    fn grid_justify_items_center_centers_child() {
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+        ]);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(
+            nid(1),
+            ComputedStyle {
+                display: CssDisplay::Grid,
+                width: LengthValue::Px(200.0),
+                justify_items: CssJustifyItems::Center,
+                ..ComputedStyle::default()
+            },
+        );
+        styles.insert(
+            nid(2),
+            ComputedStyle {
+                display: CssDisplay::Block,
+                width: LengthValue::Px(50.0),
+                height: LengthValue::Px(20.0),
+                ..ComputedStyle::default()
+            },
+        );
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input).expect("layout should succeed");
+        let rect = rect_of(&result, nid(2)).expect("child box should exist");
+        assert!(approx(rect.x, 75.0), "child x was {}", rect.x);
+        assert!(approx(rect.width, 50.0));
     }
 
     #[test]
