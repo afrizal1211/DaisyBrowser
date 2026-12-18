@@ -32,8 +32,8 @@ Branch aktif: `phase-8/web-compat-forms-gpu` (stacked di atas `phase-7/rquickjs-
 
 ## Instruksi next step bila sesi terputus
 
-1. `git status` harus bersih; HEAD `phase-7/rquickjs-sandbox`.
-2. Q4 sudah GO. Tinjau PR #2. **Jangan merge atau tag `v0.2.0` tanpa konfirmasi pagi.**
-3. Q5 siap dimulai sebagai branch stacked dari `phase-7/rquickjs-sandbox`; belum ada perubahan Q5.
+1. `git status` harus bersih; branch aktif `phase-8/web-compat-forms-gpu` @ `187714f`.
+2. Q4 sudah GO di PR #2. **Jangan merge atau tag `v0.2.0` tanpa konfirmasi pagi.**
+3. Q5 gate lokal sudah lulus di PR #3 (Draft): https://github.com/afrizal1211/browser/pull/3. CI belum terpicu saat checkpoint; push dokumen ini memicu `synchronize`. **Jangan merge atau tag `v0.3.0`.**
 4. Q6 sisa: `deny.toml`/`security.yml`.
 5. Sebelum berhenti: perbarui file ini + `docs/MORNING_REPORT.md` di branch terakhir yang dikerjakan.
