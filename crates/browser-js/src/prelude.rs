@@ -522,6 +522,71 @@ const COMPAT_JS: &str = r##"
     };
   };
 
+  globalThis.NodeFilter = { SHOW_ALL: 4294967295, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
+  if (typeof globalThis.queueMicrotask !== "function") {
+    globalThis.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
+  }
+  try { Object.defineProperty(globalThis, "scrollY", { get: function () { return 0; }, configurable: true }); } catch (e) {}
+  try { Object.defineProperty(globalThis, "pageYOffset", { get: function () { return 0; }, configurable: true }); } catch (e) {}
+  try { Object.defineProperty(globalThis, "innerWidth", { get: function () { return globalThis.__daisyMediaW > 0 ? globalThis.__daisyMediaW : 1280; }, configurable: true }); } catch (e) {}
+  try { Object.defineProperty(globalThis, "innerHeight", { get: function () { return globalThis.__daisyMediaH > 0 ? globalThis.__daisyMediaH : 800; }, configurable: true }); } catch (e) {}
+  globalThis.MessagePort = function () { this.onmessage = null; this.onmessageerror = null; };
+  globalThis.MessagePort.prototype.postMessage = function () {};
+  globalThis.MessagePort.prototype.start = function () {};
+  globalThis.MessagePort.prototype.close = function () {};
+  globalThis.MessagePort.prototype.addEventListener = function () {};
+  globalThis.MessagePort.prototype.removeEventListener = function () {};
+  globalThis.MessageChannel = function () {
+    this.port1 = new globalThis.MessagePort();
+    this.port2 = new globalThis.MessagePort();
+  };
+  globalThis.Headers = function (init) {
+    this._map = {};
+    if (init) {
+      var self = this;
+      try {
+        if (typeof init.forEach === "function") {
+          init.forEach(function (v, k) { self._map[String(k).toLowerCase()] = String(v); });
+        } else if (typeof init === "object") {
+          for (var k in init) { if (Object.prototype.hasOwnProperty.call(init, k)) this._map[k.toLowerCase()] = String(init[k]); }
+        }
+      } catch (e) {}
+    }
+  };
+  globalThis.Headers.prototype.append = function (n, v) { var k = String(n).toLowerCase(); this._map[k] = this._map[k] ? this._map[k] + ", " + String(v) : String(v); };
+  globalThis.Headers.prototype.get = function (n) { var v = this._map[String(n).toLowerCase()]; return v === undefined ? null : v; };
+  globalThis.Headers.prototype.has = function (n) { return Object.prototype.hasOwnProperty.call(this._map, String(n).toLowerCase()); };
+  globalThis.Headers.prototype.set = function (n, v) { this._map[String(n).toLowerCase()] = String(v); };
+  globalThis.Headers.prototype.delete = function (n) { delete this._map[String(n).toLowerCase()]; };
+  globalThis.Headers.prototype.forEach = function (cb) { var self = this; Object.keys(this._map).forEach(function (k) { cb(self._map[k], k, self); }); };
+  document.createTreeWalker = function (root, whatToShow, filter) {
+    return {
+      root: root || null, currentNode: root || null,
+      whatToShow: whatToShow === undefined ? 4294967295 : whatToShow,
+      filter: filter || null,
+      nextNode: function () { return null; },
+      previousNode: function () { return null; },
+      parentNode: function () { return null; },
+      firstChild: function () { return null; },
+      lastChild: function () { return null; },
+      nextSibling: function () { return null; },
+      previousSibling: function () { return null; }
+    };
+  };
+  document.implementation = {
+    hasFeature: function () { return false; },
+    createHTMLDocument: function (title) {
+      try {
+        return new DOMParser().parseFromString("<!doctype html><html><head><title>" + String(title || "") + "</title></head><body></body></html>", "text/html");
+      } catch (e) { return document; }
+    },
+    createDocument: function () { return document; }
+  };
+  try {
+    if (typeof navigator !== "undefined" && navigator && typeof navigator.sendBeacon !== "function") {
+      navigator.sendBeacon = function () { return false; };
+    }
+  } catch (e) {}
   globalThis.getComputedStyle = function (element) {
     return {
       cssText: "",
@@ -1496,6 +1561,18 @@ pub(crate) fn make_element<'js>(
         set_inner_html(&shared_html_set, handle, &html);
     };
     object.prop("innerHTML", Accessor::new(html_getter, html_setter))?;
+    // `src` reflects the attribute (empty string when absent) so
+    // script/image loaders doing `el.src.startsWith(...)` on script
+    // elements do not throw on a null/undefined property.
+    let shared_src = Rc::clone(shared);
+    let src_getter = move || -> String {
+        let guard = lock_shared(&shared_src);
+        match guard.shadow.as_ref() {
+            Some(shadow) => shadow.attribute(handle, "src").unwrap_or_default(),
+            None => String::new(),
+        }
+    };
+    object.prop("src", Accessor::new(src_getter, |_value: Value<'js>| {}))?;
 
     let shared_value = Rc::clone(shared);
     let value_getter = move || -> String {
@@ -2060,6 +2137,37 @@ fn make_document<'js>(
                 }
             },
         )?,
+    )?;
+    let shared_tag = Rc::clone(shared);
+    document.set(
+        "getElementsByTagName",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, tag: String| -> Result<Object<'js>, rquickjs::Error> {
+                let handles = if tag.is_empty() {
+                    Vec::new()
+                } else {
+                    let guard = lock_shared(&shared_tag);
+                    match guard.shadow.as_ref() {
+                        Some(shadow) => shadow.query_selector_all(&tag),
+                        None => Vec::new(),
+                    }
+                };
+                let array = Array::new(ctx.clone())?;
+                for (index, handle) in handles.into_iter().enumerate() {
+                    array.set(index, make_element(&ctx, &shared_tag, handle)?)?;
+                }
+                Ok(array.into_object())
+            },
+        )?,
+    )?;
+    document.prop(
+        "readyState",
+        Accessor::new(|| "complete".to_owned(), |_value: Value<'js>| {}),
+    )?;
+    document.prop(
+        "cookie",
+        Accessor::new(String::new, |_value: Value<'js>| {}),
     )?;
     let shared_active = Rc::clone(shared);
     document.prop(

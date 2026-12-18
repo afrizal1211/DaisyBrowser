@@ -235,11 +235,19 @@ fn zoomed(percent: u16, increase: bool) -> u16 {
 ///
 /// Address-bar and page hits are handled by the caller because they
 /// change focus or forward coordinates instead of dispatching.
-fn chrome_control_action(hit: ChromeHit, permission: Option<PermissionKind>) -> Option<UiAction> {
+fn chrome_control_action(
+    hit: ChromeHit,
+    permission: Option<PermissionKind>,
+    loading: bool,
+) -> Option<UiAction> {
     match hit {
         ChromeHit::Back => Some(UiAction::GoBack),
         ChromeHit::Forward => Some(UiAction::GoForward),
-        ChromeHit::Reload => Some(UiAction::Reload),
+        ChromeHit::Reload => Some(if loading {
+            UiAction::Stop
+        } else {
+            UiAction::Reload
+        }),
         ChromeHit::Tab(tab) => Some(UiAction::ActivateTab { tab }),
         ChromeHit::TabClose(tab) => Some(UiAction::CloseTab { tab }),
         ChromeHit::BlockerToggle => Some(UiAction::ToggleBlocker),
@@ -312,6 +320,7 @@ where
         modifiers: ModifiersState::default(),
         last_cursor: None,
         drag_tab: None,
+        window_title: "Daisy".to_owned(),
     };
     let event_loop = match EventLoop::<()>::new() {
         Ok(event_loop) => event_loop,
@@ -359,6 +368,8 @@ struct WindowHandler<P> {
     modifiers: ModifiersState,
     /// Last known cursor position in physical pixels.
     last_cursor: Option<(f64, f64)>,
+    /// Last OS window title pushed (avoids resetting it every frame).
+    window_title: String,
     /// Tab where the current left-button drag started.
     drag_tab: Option<TabId>,
 }
@@ -391,14 +402,23 @@ impl<P> WindowHandler<P> {
             return;
         }
         match &action {
-            UiAction::NewTab { url } => {
-                self.state.open_tab(url.clone());
+            UiAction::NewTab { tab, url } => {
+                // Caller already allocated + activated the tab via
+                // `open_tab`; just sync the address bar to it.
+                let _ = tab;
+                self.state.set_focus(ChromeFocus::AddressBar);
+                self.state.sync_address_bar_to_active();
+                let text = self.state.address_bar_text().to_owned();
+                self.editor.set_text(&text);
+                let _ = url;
             }
             UiAction::CloseTab { tab } => {
                 let _ = self.state.close_tab(*tab);
+                self.state.sync_address_bar_to_active();
             }
             UiAction::ActivateTab { tab } => {
                 let _ = self.state.activate_tab(*tab);
+                self.state.sync_address_bar_to_active();
             }
             UiAction::SetBackend { backend } => self.state.set_backend(*backend),
             UiAction::ToggleTheme => self.state.toggle_theme(),
@@ -422,6 +442,11 @@ impl<P> WindowHandler<P> {
                 self.state.set_focus(ChromeFocus::AddressBar);
                 let text = self.state.address_bar_text().to_owned();
                 self.editor.set_text(&text);
+                self.editor.select_all();
+            }
+            UiShortcut::NewTab => {
+                let tab = self.state.open_tab(None);
+                self.apply_action(UiAction::NewTab { tab, url: None });
             }
             UiShortcut::NextTab => {
                 if let Ok(tab) = cycle_tab(&mut self.state, true) {
@@ -557,7 +582,11 @@ impl<P> WindowHandler<P> {
                     .and_then(|text| omnibox_target(text, &template))
                     .map(|target| target.into_url())
                 {
-                    self.apply_action(UiAction::NewTab { url: Some(url) });
+                    let tab = self.state.open_tab(Some(url.clone()));
+                    self.apply_action(UiAction::NewTab {
+                        tab,
+                        url: Some(url),
+                    });
                 }
             }
             _ => {}
@@ -606,6 +635,20 @@ impl<P> WindowHandler<P> {
             return;
         }
 
+        if key_str == "Escape" && !ctrl && !alt {
+            if self.state.security().loading {
+                self.apply_action(UiAction::Stop);
+            }
+            if address_focused {
+                self.state.sync_address_bar_to_active();
+                let text = self.state.address_bar_text().to_owned();
+                self.editor.set_text(&text);
+                self.state.set_focus(ChromeFocus::Page);
+            }
+            self.request_redraw();
+            return;
+        }
+
         if self.state.focus() == ChromeFocus::AddressBar {
             match self.editor.handle_key(&key_str, ctrl, alt, shift) {
                 AddressBarKeyOutcome::Edited => {
@@ -642,6 +685,7 @@ impl<P> WindowHandler<P> {
                 self.state.set_focus(ChromeFocus::AddressBar);
                 let text = self.state.address_bar_text().to_owned();
                 self.editor.set_text(&text);
+                self.editor.select_all();
             }
             Some(ChromeHit::OmniboxSuggestion(index)) => {
                 let suggestion = self.state.daily().omnibox_suggestions.get(index).cloned();
@@ -655,12 +699,18 @@ impl<P> WindowHandler<P> {
                 self.apply_action(UiAction::ActivateTab { tab });
             }
             Some(ChromeHit::Page) => {
+                self.state.set_focus(ChromeFocus::Page);
                 self.delegate.content_click(&self.state, x as f32, y as f32);
             }
             Some(ChromeHit::SecurityStatus) => self.toggle_tls_info(),
+            Some(ChromeHit::TabBarEmpty) => {
+                let tab = self.state.open_tab(None);
+                self.apply_action(UiAction::NewTab { tab, url: None });
+            }
             Some(hit) => {
                 let permission = self.state.security().permission;
-                if let Some(action) = chrome_control_action(hit, permission) {
+                let loading = self.state.security().loading;
+                if let Some(action) = chrome_control_action(hit, permission, loading) {
                     self.apply_action(action);
                 }
             }
@@ -743,6 +793,21 @@ where
             }
             WindowEvent::RedrawRequested => {
                 self.delegate.tick(&mut self.state);
+                let title = match self
+                    .state
+                    .active_tab()
+                    .map(|tab| tab.title.trim())
+                    .filter(|title| !title.is_empty())
+                {
+                    Some(title) => format!("{title} - Daisy"),
+                    None => "Daisy".to_owned(),
+                };
+                if title != self.window_title {
+                    self.window_title = title.clone();
+                    if let Some(window) = &self.window {
+                        window.set_title(&title);
+                    }
+                }
                 let viewport = self.viewport_size();
                 let frame = self.delegate.build_frame(&self.state, viewport);
                 if let Some(presenter) = &self.presenter {
@@ -859,6 +924,7 @@ mod tests {
             modifiers: ModifiersState::default(),
             last_cursor: None,
             drag_tab: None,
+            window_title: "Daisy".to_owned(),
         };
         (handler, transport)
     }
@@ -933,70 +999,73 @@ mod tests {
     fn chrome_control_hits_map_to_phase9_actions() {
         let tab = TabId::new(5);
         assert_eq!(
-            chrome_control_action(ChromeHit::BlockerToggle, None),
+            chrome_control_action(ChromeHit::BlockerToggle, None, false),
             Some(UiAction::ToggleBlocker)
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::PrivateBadge, None),
+            chrome_control_action(ChromeHit::PrivateBadge, None, false),
             Some(UiAction::TogglePrivate)
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::CrashReload, None),
+            chrome_control_action(ChromeHit::CrashReload, None, false),
             Some(UiAction::ReloadCrashedTab)
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::Tab(tab), None),
+            chrome_control_action(ChromeHit::Tab(tab), None, false),
             Some(UiAction::ActivateTab { tab })
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::TabClose(tab), None),
+            chrome_control_action(ChromeHit::TabClose(tab), None, false),
             Some(UiAction::CloseTab { tab })
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::ErrorReload, None),
+            chrome_control_action(ChromeHit::ErrorReload, None, false),
             Some(UiAction::ReloadCrashedTab)
         );
 
         let kind = PermissionKind::ClipboardRead;
         assert_eq!(
-            chrome_control_action(ChromeHit::PermissionAllow, Some(kind)),
+            chrome_control_action(ChromeHit::PermissionAllow, Some(kind), false),
             Some(UiAction::PermissionDecision { kind, allow: true })
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::PermissionDeny, Some(kind)),
+            chrome_control_action(ChromeHit::PermissionDeny, Some(kind), false),
             Some(UiAction::PermissionDecision { kind, allow: false })
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::PermissionAllow, None),
+            chrome_control_action(ChromeHit::PermissionAllow, None, false),
             None
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::PermissionPanel, Some(kind)),
+            chrome_control_action(ChromeHit::PermissionPanel, Some(kind), false),
             None
         );
-        assert_eq!(chrome_control_action(ChromeHit::SecurityStatus, None), None);
         assert_eq!(
-            chrome_control_action(ChromeHit::ReaderToggle, None),
+            chrome_control_action(ChromeHit::SecurityStatus, None, false),
+            None
+        );
+        assert_eq!(
+            chrome_control_action(ChromeHit::ReaderToggle, None, false),
             Some(UiAction::ToggleReader)
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::FindNext, None),
+            chrome_control_action(ChromeHit::FindNext, None, false),
             Some(UiAction::FindNext)
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::FindPrevious, None),
+            chrome_control_action(ChromeHit::FindPrevious, None, false),
             Some(UiAction::FindPrevious)
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::FindClose, None),
+            chrome_control_action(ChromeHit::FindClose, None, false),
             Some(UiAction::FindClose)
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::BookmarkClose, None),
+            chrome_control_action(ChromeHit::BookmarkClose, None, false),
             Some(UiAction::ToggleBookmarks)
         );
         assert_eq!(
-            chrome_control_action(ChromeHit::HistoryClose, None),
+            chrome_control_action(ChromeHit::HistoryClose, None, false),
             Some(UiAction::ToggleHistory)
         );
     }
@@ -1182,7 +1251,7 @@ mod tests {
         assert_eq!(handler.state.tab_count(), 2);
         assert!(matches!(
             transport.actions().as_slice(),
-            [UiAction::NewTab { url: Some(_) }]
+            [UiAction::NewTab { url: Some(_), .. }]
         ));
     }
 
@@ -1278,7 +1347,7 @@ mod tests {
     #[test]
     fn chrome_control_hits_map_to_devtools_actions() {
         assert_eq!(
-            chrome_control_action(ChromeHit::DevToolsClose, None),
+            chrome_control_action(ChromeHit::DevToolsClose, None, false),
             Some(UiAction::ToggleDevTools)
         );
         for tab in [
@@ -1287,16 +1356,19 @@ mod tests {
             crate::DevToolsTab::Network,
         ] {
             assert_eq!(
-                chrome_control_action(ChromeHit::DevToolsTab(tab), None),
+                chrome_control_action(ChromeHit::DevToolsTab(tab), None, false),
                 Some(UiAction::DevToolsTab { tab })
             );
         }
         let node = browser_core::NodeId::new(7);
         assert_eq!(
-            chrome_control_action(ChromeHit::DevToolsNode(node), None),
+            chrome_control_action(ChromeHit::DevToolsNode(node), None, false),
             Some(UiAction::DevToolsSelectNode { node })
         );
-        assert_eq!(chrome_control_action(ChromeHit::DevToolsDrawer, None), None);
+        assert_eq!(
+            chrome_control_action(ChromeHit::DevToolsDrawer, None, false),
+            None
+        );
     }
 
     #[test]

@@ -39,15 +39,28 @@ use winit::window::Window;
 use super::{collect_img_resources_with, load_stylesheets_with, resolve_local_path, signature_of};
 
 enum WorkerCommand {
-    NavigateActive { url: Url },
-    NavigateTab { tab: TabId, url: Url },
+    NavigateActive {
+        url: Url,
+    },
+    NavigateTab {
+        tab: TabId,
+        url: Url,
+    },
     GoBackActive,
     GoForwardActive,
     ReloadActive,
     StopActive,
-    NewTab { url: Option<Url>, mode: TabMode },
-    CloseTab { tab: TabId },
-    ActivateTab { tab: TabId },
+    NewTab {
+        tab: TabId,
+        url: Option<Url>,
+        mode: TabMode,
+    },
+    CloseTab {
+        tab: TabId,
+    },
+    ActivateTab {
+        tab: TabId,
+    },
     Shutdown,
 }
 
@@ -685,6 +698,7 @@ struct Worker {
 
 impl Worker {
     fn register_tab(&mut self, tab: TabId) {
+        self.next_tab.observe(tab);
         self.tabs.entry(tab).or_insert(WorkerTab {
             history: Vec::new(),
             index: 0,
@@ -802,9 +816,9 @@ impl Worker {
         tab: TabId,
         token: &CancellationToken,
     ) -> Vec<(String, Url)> {
-        const MAX_SCRIPTS: usize = 32;
-        const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
-        const MAX_TOTAL_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_SCRIPTS: usize = 64;
+        const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_TOTAL_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
         let mut sources: Vec<(String, Url)> = Vec::new();
         let mut total_bytes: usize = 0;
         // Fase 9: CSP captured from the navigation response gates
@@ -1309,8 +1323,7 @@ fn worker_loop(
                     token.cancel();
                 }
             }
-            WorkerCommand::NewTab { url, mode } => {
-                let tab = worker.next_tab.next_id();
+            WorkerCommand::NewTab { tab, url, mode } => {
                 worker.register_tab(tab);
                 worker.client.open_tab(tab, mode);
                 worker.active = Some(tab);
@@ -1389,7 +1402,8 @@ impl NavTransport for ChannelNavTransport {
             UiAction::GoForward => self.send(WorkerCommand::GoForwardActive),
             UiAction::Reload => self.send(WorkerCommand::ReloadActive),
             UiAction::Stop => self.send(WorkerCommand::StopActive),
-            UiAction::NewTab { url } => self.send(WorkerCommand::NewTab {
+            UiAction::NewTab { tab, url } => self.send(WorkerCommand::NewTab {
+                tab: *tab,
                 url: url.clone(),
                 mode: if self.private_next.load(Ordering::Relaxed) {
                     TabMode::Private
@@ -2757,13 +2771,12 @@ impl WindowDelegate for AppDelegate {
             UiAction::NavigateTab { tab, .. } => {
                 self.worker_pending.insert(*tab);
             }
-            UiAction::NewTab { .. } => {
-                if let Some(tab) = state.active_tab_id() {
-                    self.worker_pending.insert(tab);
-                    if self.private_next.load(Ordering::Relaxed) {
-                        self.private_tabs.insert(tab);
-                    }
+            UiAction::NewTab { tab, .. } => {
+                self.worker_pending.insert(*tab);
+                if self.private_next.load(Ordering::Relaxed) {
+                    self.private_tabs.insert(*tab);
                 }
+                state.sync_address_bar_to_active();
             }
             UiAction::ToggleTheme => {
                 self.save_prefs(state);
@@ -2797,6 +2810,7 @@ impl WindowDelegate for AppDelegate {
                     self.js_client.set_blocker_tab_enabled(tab, !enabled);
                 }
                 state.security_mut().blocker_enabled = !enabled;
+                self.save_prefs(state);
             }
             UiAction::TogglePrivate => {
                 clear_devtools(state);
@@ -2842,13 +2856,20 @@ impl WindowDelegate for AppDelegate {
                 state.security_mut().tab_crashed = false;
                 state.security_mut().load_error = None;
                 state.security_mut().loading = true;
-                if let Some((tab, url)) = state
+                let crashed = state
                     .active_tab()
-                    .and_then(|tab| tab.url.clone().map(|url| (tab.id, url)))
-                {
-                    self.worker_pending.insert(tab);
-                    if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
-                        eprintln!("browser: crashed-tab reload failed: {err}");
+                    .and_then(|tab| tab.url.clone().map(|url| (tab.id, url)));
+                match crashed {
+                    Some((tab, url)) => {
+                        self.worker_pending.insert(tab);
+                        if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
+                            eprintln!("browser: crashed-tab reload failed: {err}");
+                        }
+                    }
+                    None => {
+                        if let Err(err) = self.transport.dispatch(&UiAction::Reload) {
+                            eprintln!("browser: crashed-tab reload failed: {err}");
+                        }
                     }
                 }
             }
@@ -2964,6 +2985,7 @@ impl WindowDelegate for AppDelegate {
         loop {
             match self.event_rx.try_recv() {
                 Ok(NavEvent::Committed { tab, url, .. }) => {
+                    state.set_tab_url(tab, url.clone());
                     state.security_mut().tab_crashed = false;
                     state.security_mut().tls_secure = url.scheme() == "https";
                     // Private navigations never persist to disk history.
@@ -2987,6 +3009,16 @@ impl WindowDelegate for AppDelegate {
                 Ok(NavEvent::TitleChanged { tab, title }) => {
                     if !title.is_empty() {
                         state.set_tab_title(tab, title.clone());
+                        if let Some(entry) =
+                            self.history.iter_mut().rev().find(|e| e.tab == Some(tab))
+                        {
+                            entry.title.clone_from(&title);
+                        }
+                        if let Some(store) = &self.storage {
+                            if let Err(err) = store.save_history(&self.history) {
+                                eprintln!("browser: cannot save history: {err}");
+                            }
+                        }
                     }
                     self.titles.insert(tab, title);
                 }
@@ -3044,6 +3076,7 @@ impl WindowDelegate for AppDelegate {
                 });
             }
             let _ = state.activate_tab(tab);
+            state.set_tab_url(tab, page.base_url.clone());
             self.current_tab = Some(tab);
             if self.js_client.tab_mode(tab) == TabMode::Private {
                 self.private_tabs.insert(tab);
@@ -3572,20 +3605,23 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
                 if let Some(url) = state.active_tab().and_then(|tab| tab.url.clone()) {
                     if let Some(tab) = state.active_tab_id() {
                         delegate.worker_pending.insert(tab);
-                    }
-                    if let Err(err) = transport.dispatch(&UiAction::Navigate { url }) {
-                        eprintln!("browser: session navigation dispatch failed: {err}");
+                        let action = UiAction::NavigateTab { tab, url };
+                        if let Err(err) = transport.dispatch(&action) {
+                            eprintln!("browser: session navigation dispatch failed: {err}");
+                        }
                     }
                 }
             }
         }
     }
     if let Some(url) = &options.url {
-        state.open_tab(Some(url.clone()));
-        if let Some(tab) = state.active_tab_id() {
-            delegate.worker_pending.insert(tab);
-        }
-        if let Err(err) = transport.dispatch(&UiAction::Navigate { url: url.clone() }) {
+        let tab = state.open_tab(Some(url.clone()));
+        delegate.worker_pending.insert(tab);
+        let action = UiAction::NavigateTab {
+            tab,
+            url: url.clone(),
+        };
+        if let Err(err) = transport.dispatch(&action) {
             eprintln!("browser: initial navigation dispatch failed: {err}");
         }
     }

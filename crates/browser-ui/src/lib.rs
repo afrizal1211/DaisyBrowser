@@ -445,8 +445,11 @@ pub enum UiAction {
     Reload,
     /// Stop loading active tab.
     Stop,
-    /// Open a new tab.
+    /// Open a new tab. The UI state allocates `tab` first so the
+    /// worker registers the exact same id (single allocator).
     NewTab {
+        /// New tab identifier, allocated by the caller.
+        tab: TabId,
         /// Optional initial URL.
         url: Option<Url>,
     },
@@ -651,6 +654,27 @@ impl UiState {
         } else {
             Err(UiError::TabNotFound(id))
         }
+    }
+
+    /// Records a tab's committed URL; the active tab's address-bar
+    /// text follows unless the user is editing it.
+    pub fn set_tab_url(&mut self, id: TabId, url: Url) {
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.url = Some(url.clone());
+        }
+        if self.active_tab == Some(id) && self.focus != ChromeFocus::AddressBar {
+            self.address_bar_text = url.to_string();
+        }
+    }
+
+    /// Syncs the address-bar text to the active tab's committed URL
+    /// (empty when the tab has none).
+    pub fn sync_address_bar_to_active(&mut self) {
+        self.address_bar_text = self
+            .active_tab()
+            .and_then(|tab| tab.url.as_ref())
+            .map(ToString::to_string)
+            .unwrap_or_default();
     }
 
     /// Updates one tab's title.
@@ -924,6 +948,29 @@ mod tests {
         assert_eq!(state.close_tab(first).ok().flatten(), Some(second));
         assert_eq!(state.active_tab_id(), Some(second));
         assert!(state.close_tab(TabId::new(999)).is_err());
+    }
+
+    #[test]
+    fn committed_url_syncs_tab_and_address_bar() {
+        let mut state = UiState::new();
+        let tab = state.open_tab(None);
+        let url = Url::parse("https://example.com/page").expect("valid url");
+        state.set_tab_url(tab, url.clone());
+        assert_eq!(state.active_tab().and_then(|t| t.url.as_ref()), Some(&url));
+        assert_eq!(state.address_bar_text(), "https://example.com/page");
+        // While editing the address bar, commits do not clobber typing.
+        state.set_focus(ChromeFocus::AddressBar);
+        state.set_address_bar_text("typed text");
+        let other = Url::parse("https://example.com/other").expect("valid url");
+        state.set_tab_url(tab, other.clone());
+        assert_eq!(state.address_bar_text(), "typed text");
+        assert_eq!(
+            state.active_tab().and_then(|t| t.url.as_ref()),
+            Some(&other)
+        );
+        state.set_focus(ChromeFocus::Page);
+        state.sync_address_bar_to_active();
+        assert_eq!(state.address_bar_text(), "https://example.com/other");
     }
 
     #[test]

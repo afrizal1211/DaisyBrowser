@@ -324,11 +324,13 @@ impl AddressBarEditor {
 ///
 /// `FocusAddressBar` returns `None` because the caller sets focus
 /// directly. `NextTab`/`PreviousTab` return `None` because the
-/// caller uses [`cycle_tab`] instead. `CloseTab` needs an active tab.
+/// caller uses [`cycle_tab`] instead. `NewTab` returns `None`
+/// because the caller allocates the tab id in UI state first.
+/// `CloseTab` needs an active tab.
 #[must_use]
 pub fn shortcut_action(shortcut: UiShortcut, active_tab: Option<TabId>) -> Option<UiAction> {
     match shortcut {
-        UiShortcut::NewTab => Some(UiAction::NewTab { url: None }),
+        UiShortcut::NewTab => None,
         UiShortcut::CloseTab => active_tab.map(|tab| UiAction::CloseTab { tab }),
         UiShortcut::Reload => Some(UiAction::Reload),
         UiShortcut::GoBack => Some(UiAction::GoBack),
@@ -677,10 +679,7 @@ mod tests {
     #[test]
     fn shortcut_action_mapping_and_dispatch() {
         let tab = TabId::new(3);
-        assert_eq!(
-            shortcut_action(UiShortcut::NewTab, None),
-            Some(UiAction::NewTab { url: None })
-        );
+        assert_eq!(shortcut_action(UiShortcut::NewTab, Some(tab)), None);
         assert_eq!(
             shortcut_action(UiShortcut::CloseTab, Some(tab)),
             Some(UiAction::CloseTab { tab })
