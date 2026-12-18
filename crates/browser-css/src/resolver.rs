@@ -829,7 +829,7 @@ impl CascadeResolver {
             fn visit(
                 &self,
                 node: NodeId,
-                ancestors: &[ElementSignature],
+                path: &mut Vec<ElementSignature>,
                 parent: Option<&ComputedStyle>,
                 map: &mut StyleMap,
                 depth: usize,
@@ -842,28 +842,22 @@ impl CascadeResolver {
                         let signature = (self.signature_of)(node).unwrap_or_default();
                         let computed = self.resolver.resolve_inheriting_budget(
                             &signature,
-                            ancestors,
+                            path.as_slice(),
                             parent,
                             self.stylesheets,
                             self.ctx,
                             self.budget,
                         );
                         map.insert(node, computed);
-                        let mut child_ancestors: Vec<ElementSignature> = ancestors.to_vec();
-                        child_ancestors.push(signature);
+                        path.push(signature);
                         for child in self.dom.child_ids(node) {
-                            self.visit(
-                                child,
-                                &child_ancestors,
-                                Some(&computed),
-                                map,
-                                depth.saturating_add(1),
-                            );
+                            self.visit(child, path, Some(&computed), map, depth.saturating_add(1));
                         }
+                        path.pop();
                     }
                     _ => {
                         for child in self.dom.child_ids(node) {
-                            self.visit(child, ancestors, parent, map, depth.saturating_add(1));
+                            self.visit(child, path, parent, map, depth.saturating_add(1));
                         }
                     }
                 }
@@ -884,7 +878,8 @@ impl CascadeResolver {
             },
         };
         let mut map = StyleMap::new();
-        walk.visit(dom.root_id(), &[], None, &mut map, 0);
+        let mut path = Vec::new();
+        walk.visit(dom.root_id(), &mut path, None, &mut map, 0);
         map
     }
 }
