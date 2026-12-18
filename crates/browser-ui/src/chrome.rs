@@ -33,7 +33,10 @@ const DEVTOOLS_TAB_WIDTH: f32 = 72.0;
 const DEVTOOLS_TAB_GAP: f32 = 4.0;
 
 /// Concrete chrome rectangles for one viewport size.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Not `Copy`: `tab_close_rects` owns a `Vec`. Clone when a snapshot
+/// must outlive the call.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChromeGeometry {
     /// Tab strip across the top.
     pub tab_bar: Rect,
@@ -97,6 +100,15 @@ pub struct ChromeGeometry {
     pub devtools_console_tab: Rect,
     /// Network panel tab.
     pub devtools_network_tab: Rect,
+    /// Progress accent bar under the toolbar (empty unless loading).
+    pub loading_bar: Rect,
+    /// Load-error panel (empty without a load error).
+    pub error_panel: Rect,
+    /// Reload control inside the load-error panel.
+    pub error_reload: Rect,
+    /// Per-tab close rects, right-aligned inside each tab rect wide
+    /// enough to hold one. Empty entries are omitted.
+    pub tab_close_rects: Vec<(TabId, Rect)>,
 }
 
 /// Returns `value` when it is finite and positive, else zero.
@@ -403,6 +415,55 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
         (Rect::default(), Rect::default())
     };
 
+    // Load-error panel: same centered geometry as the crash panel,
+    // taller to fit title, message, and the reload control.
+    let (error_panel, error_reload) = if security.load_error.is_some() {
+        let panel_w = (vw - 2.0 * pad).clamp(0.0, 360.0);
+        let panel_h = page_height.min(132.0);
+        let panel_x = ((vw - panel_w) / 2.0).max(0.0);
+        let panel_y = page_top + ((page_height - panel_h) / 2.0).max(0.0);
+        let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+        let inset = pad.min(panel_h / 2.0);
+        let reload_w = (panel_w - 2.0 * inset).clamp(0.0, 140.0);
+        let reload_h = 28.0_f32.min((panel_h - 2.0 * inset).max(0.0));
+        let reload = Rect::new(
+            panel.x + (panel_w - reload_w) / 2.0,
+            (panel.bottom() - inset - reload_h).max(panel.y),
+            reload_w,
+            reload_h,
+        );
+        (panel, reload)
+    } else {
+        (Rect::default(), Rect::default())
+    };
+
+    // Progress accent: fixed share of the width directly under the
+    // toolbar. No animation state; the app only toggles `loading`.
+    let loading = security.loading || state.active_tab().is_some_and(|tab| tab.loading);
+    let loading_bar = if loading {
+        let y = toolbar_y + toolbar_h;
+        let height = 3.0_f32.min((vh - y).max(0.0));
+        Rect::new(0.0, y, vw * 0.35, height)
+    } else {
+        Rect::default()
+    };
+
+    // Per-tab close rects: 20x20-ish, right-aligned and vertically
+    // centered inside each tab rect wide enough to hold one.
+    let tab_close_rects: Vec<(TabId, Rect)> = tab_rects(state, viewport)
+        .into_iter()
+        .filter_map(|(id, rect)| {
+            if rect.width < 48.0 || rect.height <= 0.0 {
+                return None;
+            }
+            let size = 20.0_f32.min(rect.height);
+            let x = rect.right() - size - 4.0;
+            let y = rect.y + ((rect.height - size) / 2.0).max(0.0);
+            Some((id, Rect::new(x, y, size, size)))
+        })
+        .collect();
+
     ChromeGeometry {
         tab_bar,
         toolbar,
@@ -435,6 +496,10 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
         devtools_elements_tab,
         devtools_console_tab,
         devtools_network_tab,
+        loading_bar,
+        error_panel,
+        error_reload,
+        tab_close_rects,
     }
 }
 
@@ -465,6 +530,8 @@ pub(crate) fn tab_rects(state: &UiState, viewport: Size) -> Vec<(TabId, Rect)> {
 pub enum ChromeHit {
     /// A specific tab (carries the tab id).
     Tab(TabId),
+    /// Close control of a specific tab (carries the tab id).
+    TabClose(TabId),
     /// Tab strip area not covered by any tab.
     TabBarEmpty,
     /// Address bar field.
@@ -489,6 +556,8 @@ pub enum ChromeHit {
     PermissionPanel,
     /// Reload control in the tab-crashed fallback.
     CrashReload,
+    /// Reload control in the load-error panel.
+    ErrorReload,
     /// Status bar strip.
     StatusBar,
     /// Toolbar area outside any control (not page content).
@@ -632,7 +701,8 @@ fn sanitize_network_line(line: &str) -> (String, bool) {
 ///
 /// Returns `None` for non-finite points, for points outside the
 /// viewport, and for every point when the viewport is empty.
-/// Check order: permission prompt controls, crashed-tab reload,
+/// Check order: tab close controls (before tab activation),
+/// permission prompt controls, crashed-tab and load-error reload,
 /// toolbar security controls, navigation buttons, address bar,
 /// status bar, tabs, empty tab strip, then the page.
 #[must_use]
@@ -650,6 +720,14 @@ pub fn hit_test_chrome(state: &UiState, viewport: Size, x: f32, y: f32) -> Optio
 
     let geometry = chrome_geometry(state, viewport);
 
+    // Tab close controls hit before the tab itself below, so the
+    // close corner never also activates the tab.
+    for (id, rect) in &geometry.tab_close_rects {
+        if hittable(*rect) && rect.contains(x, y) {
+            return Some(ChromeHit::TabClose(*id));
+        }
+    }
+
     // The permission prompt sits above everything else.
     if hittable(geometry.permission_allow) && geometry.permission_allow.contains(x, y) {
         return Some(ChromeHit::PermissionAllow);
@@ -662,6 +740,9 @@ pub fn hit_test_chrome(state: &UiState, viewport: Size, x: f32, y: f32) -> Optio
     }
     if hittable(geometry.crash_reload) && geometry.crash_reload.contains(x, y) {
         return Some(ChromeHit::CrashReload);
+    }
+    if hittable(geometry.error_reload) && geometry.error_reload.contains(x, y) {
+        return Some(ChromeHit::ErrorReload);
     }
 
     // DevTools paints above the other daily overlays, so it hits first.
@@ -937,14 +1018,19 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             push_rect(&mut list, rect, 0.0, raised);
         }
         if rect.width >= 16.0 {
-            let display = if !summary.title.is_empty() {
+            let display = if !summary.title.is_empty() && !summary.title.starts_with("http") {
                 summary.title.clone()
             } else if let Some(url) = &summary.url {
-                url.to_string()
+                // No page title yet: show the host, not the full URL.
+                url.host_str()
+                    .map_or_else(|| "New Tab".to_owned(), |host| host.to_owned())
             } else {
                 "New Tab".to_owned()
             };
-            let text = truncate_chars(&display, char_budget(rect.width, 16.0));
+            // Reserve the right corner for the close control when the
+            // tab is wide enough to have one.
+            let inset = if rect.width >= 48.0 { 32.0 } else { 16.0 };
+            let text = truncate_chars(&display, char_budget(rect.width, inset));
             push_text(
                 &mut list,
                 rect.x + 8.0,
@@ -954,6 +1040,23 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
                 13.0,
             );
         }
+    }
+
+    // Per-tab close glyphs, centered in their close rects.
+    for (id, rect) in &geometry.tab_close_rects {
+        let color = if Some(*id) == active_id {
+            text_color
+        } else {
+            muted
+        };
+        push_text(
+            &mut list,
+            rect.x + rect.width / 2.0 - 4.0,
+            rect.y + rect.height / 2.0 + 5.0,
+            "\u{00d7}".to_owned(),
+            color,
+            13.0,
+        );
     }
 
     // Toolbar background and bottom hairline.
@@ -967,6 +1070,14 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         );
         push_rect(&mut list, strip, 0.0, hairline);
     }
+
+    // Loading progress accent directly under the toolbar.
+    push_rect(
+        &mut list,
+        geometry.loading_bar,
+        0.0,
+        Color::from_rgba(80, 140, 255, 255),
+    );
 
     // Navigation buttons.
     let buttons = [
@@ -1498,6 +1609,43 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         }
     }
 
+    // Load-error fallback: title, truncated message, reload control.
+    if let Some(message) = &security.load_error {
+        if geometry.error_panel.width > 0.0 && geometry.error_panel.height > 0.0 {
+            let panel = geometry.error_panel;
+            push_rect(&mut list, panel, 12.0, overlay_fill);
+            push_text(
+                &mut list,
+                panel.x + 16.0,
+                panel.y + 28.0,
+                "Page failed to load".to_owned(),
+                text_color,
+                14.0,
+            );
+            let budget = char_budget(panel.width, 32.0);
+            push_text(
+                &mut list,
+                panel.x + 16.0,
+                panel.y + 48.0,
+                truncate_chars(message, budget),
+                muted,
+                12.0,
+            );
+            let reload = geometry.error_reload;
+            if reload.width > 0.0 && reload.height > 0.0 {
+                push_rect(&mut list, reload, reload.height / 2.0, accent_fill);
+                push_text(
+                    &mut list,
+                    reload.x + 12.0,
+                    reload.y + reload.height / 2.0 + 4.0,
+                    "Reload".to_owned(),
+                    accent_text,
+                    12.0,
+                );
+            }
+        }
+    }
+
     // Permission prompt: minimal glass panel with Allow/Deny.
     if let Some(kind) = security.permission {
         if geometry.permission_panel.width > 0.0 {
@@ -1567,7 +1715,7 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             }
         }
         let text = if let Some(tab) = state.active_tab() {
-            if tab.loading {
+            if tab.loading || security.loading {
                 "Loading\u{2026}".to_owned()
             } else if let Some(url) = &tab.url {
                 url.to_string()
@@ -1863,6 +2011,120 @@ mod tests {
     }
 
     #[test]
+    fn loading_bar_present_only_when_loading() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        let viewport = Size::new(800.0, 600.0);
+        assert_eq!(
+            chrome_geometry(&state, viewport).loading_bar,
+            Rect::default()
+        );
+
+        state.security_mut().loading = true;
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.loading_bar.width > 0.0);
+        assert!((geometry.loading_bar.width - 280.0).abs() < 0.001);
+        assert!((geometry.loading_bar.height - 3.0).abs() < 0.001);
+        assert!((geometry.loading_bar.y - geometry.toolbar.bottom()).abs() < 0.001);
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert_eq!(
+            rect_color(&list, geometry.loading_bar),
+            Some(Color::from_rgba(80, 140, 255, 255))
+        );
+        assert!(has_text(&list, "Loading\u{2026}"));
+    }
+
+    #[test]
+    fn load_error_panel_renders_and_hits() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        state.security_mut().load_error = Some(
+            "a very long failure message that will not fit inside this panel at all".to_owned(),
+        );
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        assert!(geometry.error_panel.width > 0.0);
+        assert!(geometry.error_panel.height > 0.0);
+        assert!(geometry.error_reload.width > 0.0);
+        assert!(geometry.error_reload.height > 0.0);
+
+        let (rx, ry) = rect_center(geometry.error_reload);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, rx, ry),
+            Some(ChromeHit::ErrorReload)
+        );
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "Page failed to load"));
+        assert!(has_text(&list, "Reload"));
+        let has_truncated_message = list.commands().iter().any(|command| match command {
+            DisplayCommand::TextRun { text, .. } => {
+                text.starts_with("a very long") && text.ends_with('\u{2026}')
+            }
+            _ => false,
+        });
+        assert!(has_truncated_message);
+    }
+
+    #[test]
+    fn load_error_tiny_viewport_stays_finite() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        {
+            let security = state.security_mut();
+            security.loading = true;
+            security.load_error = Some("failed".to_owned());
+        }
+        let geometry = chrome_geometry(&state, Size::new(40.0, 40.0));
+        for rect in [
+            geometry.loading_bar,
+            geometry.error_panel,
+            geometry.error_reload,
+        ] {
+            assert!(rect.x.is_finite() && rect.y.is_finite());
+            assert!(rect.width.is_finite() && rect.height.is_finite());
+            assert!(rect.width >= 0.0 && rect.height >= 0.0);
+        }
+        for (_, rect) in &geometry.tab_close_rects {
+            assert!(rect.x.is_finite() && rect.y.is_finite());
+            assert!(rect.width >= 0.0 && rect.height >= 0.0);
+        }
+    }
+
+    #[test]
+    fn tab_close_rect_inside_tab_and_hits_close() {
+        let (state, id) = state_with_one_tab(ChromeTheme::default());
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        let rects = tab_rects(&state, viewport);
+        let tab_rect = rects
+            .iter()
+            .find_map(|(tab_id, rect)| (*tab_id == id).then_some(*rect))
+            .unwrap_or_default();
+        let close = geometry
+            .tab_close_rects
+            .iter()
+            .find_map(|(tab_id, rect)| (*tab_id == id).then_some(*rect))
+            .unwrap_or_default();
+        assert!(close.width > 0.0 && close.height > 0.0);
+        assert!(close.x >= tab_rect.x);
+        assert!(close.right() <= tab_rect.right());
+        assert!(close.y >= tab_rect.y && close.bottom() <= tab_rect.bottom());
+
+        let (cx, cy) = rect_center(close);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, cx, cy),
+            Some(ChromeHit::TabClose(id))
+        );
+        // The rest of the tab still activates it.
+        assert_eq!(
+            hit_test_chrome(&state, viewport, tab_rect.x + 8.0, cy),
+            Some(ChromeHit::Tab(id))
+        );
+
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "\u{00d7}"));
+    }
+
+    #[test]
     fn security_status_contrast_tracks_theme() {
         let (mut dark_state, _dark_id) = state_with_one_tab(ChromeTheme::default());
         let (mut light_state, _light_id) = state_with_one_tab(ChromeTheme::light());
@@ -1923,6 +2185,9 @@ mod tests {
         assert_eq!(geometry.permission_deny, Rect::default());
         assert_eq!(geometry.crash_panel, Rect::default());
         assert_eq!(geometry.crash_reload, Rect::default());
+        assert_eq!(geometry.loading_bar, Rect::default());
+        assert_eq!(geometry.error_panel, Rect::default());
+        assert_eq!(geometry.error_reload, Rect::default());
     }
 
     #[test]
@@ -1933,6 +2198,8 @@ mod tests {
             security.private = true;
             security.permission = Some(PermissionKind::ExternalScheme);
             security.tab_crashed = true;
+            security.loading = true;
+            security.load_error = Some("failed".to_owned());
         }
         {
             let daily = state.daily_mut();
@@ -1961,6 +2228,9 @@ mod tests {
             geometry.permission_deny,
             geometry.crash_panel,
             geometry.crash_reload,
+            geometry.loading_bar,
+            geometry.error_panel,
+            geometry.error_reload,
             geometry.status_bar,
             geometry.bookmark_bar,
             geometry.bookmark_close,
@@ -1980,6 +2250,11 @@ mod tests {
             assert!(rect.height.is_finite());
             assert!(rect.width >= 0.0);
             assert!(rect.height >= 0.0);
+        }
+        for (_, rect) in &geometry.tab_close_rects {
+            assert!(rect.x.is_finite() && rect.y.is_finite());
+            assert!(rect.width.is_finite() && rect.height.is_finite());
+            assert!(rect.width >= 0.0 && rect.height >= 0.0);
         }
         let list = build_chrome_display_list(&state, viewport);
         for command in list.commands() {

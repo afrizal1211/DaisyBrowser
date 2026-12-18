@@ -25,6 +25,544 @@ pub(crate) type SavedFunction = Persistent<Function<'static>>;
 const MAX_LISTENERS_PER_TARGET: usize = 256;
 const MAX_RETAINED_FETCH_BYTES: usize = 64 * 1024 * 1024;
 
+/// Pure-JS compatibility globals with no host bridge behind them. Every
+/// entry here is a bounded, inert stub: construction and property access
+/// must never throw, but callbacks are never dispatched (observers,
+/// animation-frame listeners are the exception: they ride the real timer
+/// machinery via `setTimeout`), no network/DOM/geometry work happens, and
+/// stored data (`FormData`, `URLSearchParams`, `Blob` parts) lives only in
+/// the JS object. `TextEncoder`/`TextDecoder` are real for UTF-8 text.
+const COMPAT_JS: &str = r##"
+(function () {
+  function pctDecode(text) {
+    var value = String(text);
+    try { return decodeURIComponent(value.replace(/\+/g, " ")); } catch (e) { return value; }
+  }
+  function pctEncode(text) {
+    var value = String(text);
+    try { return encodeURIComponent(value).replace(/%20/g, "+"); } catch (e) { return value; }
+  }
+  function utf8ByteLength(text) {
+    var s = String(text);
+    var count = 0;
+    for (var i = 0; i < s.length; i++) {
+      var cp = s.codePointAt(i);
+      if (cp > 0xffff) i++;
+      if (cp < 0x80) count += 1;
+      else if (cp < 0x800) count += 2;
+      else if (cp < 0x10000) count += 3;
+      else count += 4;
+    }
+    return count;
+  }
+  function trim(text) { return String(text).replace(/^\s+|\s+$/g, ""); }
+
+  globalThis.Event = class Event {
+    constructor(type, options) {
+      var opts = options || {};
+      this.type = type === undefined ? "" : String(type);
+      this.bubbles = !!opts.bubbles;
+      this.cancelable = !!opts.cancelable;
+      this.composed = !!opts.composed;
+      this.defaultPrevented = false;
+      this.target = null;
+      this.currentTarget = null;
+      this.eventPhase = 0;
+    }
+    preventDefault() { this.defaultPrevented = true; }
+    stopPropagation() {}
+    stopImmediatePropagation() {}
+    composedPath() { return []; }
+  };
+
+  globalThis.CustomEvent = class CustomEvent extends Event {
+    constructor(type, options) {
+      super(type, options);
+      this.detail = options && options.detail !== undefined ? options.detail : null;
+    }
+  };
+
+  // Inert observers: the callback is stored but never invoked, because
+  // there is no host mutation/layout bridge to observe.
+  globalThis.MutationObserver = class MutationObserver {
+    constructor(callback) { this._callback = typeof callback === "function" ? callback : null; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  };
+
+  globalThis.IntersectionObserver = class IntersectionObserver {
+    constructor(callback, options) {
+      var opts = options || {};
+      this._callback = typeof callback === "function" ? callback : null;
+      this.root = opts.root !== undefined ? opts.root : null;
+      this.rootMargin = opts.rootMargin !== undefined ? String(opts.rootMargin) : "0px";
+      var threshold = opts.threshold !== undefined ? opts.threshold : [0];
+      this.thresholds = Array.isArray(threshold) ? threshold.slice() : [threshold];
+      this.threshold = this.thresholds.length > 0 ? this.thresholds[0] : 0;
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  };
+
+  globalThis.ResizeObserver = class ResizeObserver {
+    constructor(callback) { this._callback = typeof callback === "function" ? callback : null; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+
+  globalThis.AbortController = class AbortController {
+    constructor() {
+      this.signal = {
+        aborted: false,
+        reason: undefined,
+        onabort: null,
+        _listeners: [],
+        addEventListener: function (type, listener) {
+          if (typeof listener !== "function") return;
+          if (!this._listeners) this._listeners = [];
+          this._listeners.push({ type: String(type), listener: listener });
+        },
+        removeEventListener: function (type, listener) {
+          if (!this._listeners) return;
+          var wanted = String(type);
+          this._listeners = this._listeners.filter(function (entry) {
+            return entry.type !== wanted || entry.listener !== listener;
+          });
+        },
+        throwIfAborted: function () { if (this.aborted) throw this.reason; }
+      };
+    }
+    abort(reason) {
+      var signal = this.signal;
+      if (!signal || signal.aborted) return;
+      signal.aborted = true;
+      signal.reason = reason;
+      var event = { type: "abort", target: signal, currentTarget: signal };
+      var listeners = (signal._listeners || []).slice();
+      for (var i = 0; i < listeners.length; i++) {
+        if (listeners[i].type === "abort") {
+          try { listeners[i].listener.call(signal, event); } catch (e) {}
+        }
+      }
+      if (typeof signal.onabort === "function") {
+        try { signal.onabort.call(signal, event); } catch (e) {}
+      }
+    }
+  };
+
+  globalThis.TextEncoder = class TextEncoder {
+    constructor() { this.encoding = "utf-8"; }
+    encode(input) {
+      var s = input === undefined || input === null ? "" : String(input);
+      var bytes = [];
+      for (var i = 0; i < s.length; i++) {
+        var cp = s.codePointAt(i);
+        if (cp > 0xffff) i++;
+        if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+        if (cp < 0x80) bytes.push(cp);
+        else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 63));
+        else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+        else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+      }
+      if (typeof Uint8Array !== "undefined") return new Uint8Array(bytes);
+      return bytes;
+    }
+  };
+
+  globalThis.TextDecoder = class TextDecoder {
+    constructor(label) {
+      this.encoding = "utf-8";
+      this.fatal = false;
+      this.ignoreBOM = false;
+    }
+    decode(input) {
+      if (input === undefined || input === null) return "";
+      if (typeof input === "string") return input;
+      var bytes = input;
+      if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView && ArrayBuffer.isView(input)) {
+        bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      } else if (typeof ArrayBuffer !== "undefined" && input instanceof ArrayBuffer) {
+        bytes = new Uint8Array(input);
+      }
+      var length = bytes && typeof bytes.length === "number" ? bytes.length : 0;
+      var out = "";
+      var i = 0;
+      while (i < length) {
+        var first = bytes[i] & 255;
+        var cp = 0;
+        var extra = 0;
+        if (first < 0x80) { cp = first; extra = 0; }
+        else if (first >= 0xc2 && first < 0xe0) { cp = first & 31; extra = 1; }
+        else if (first >= 0xe0 && first < 0xf0) { cp = first & 15; extra = 2; }
+        else if (first >= 0xf0 && first < 0xf5) { cp = first & 7; extra = 3; }
+        else { out += "\ufffd"; i += 1; continue; }
+        var valid = true;
+        for (var j = 1; j <= extra; j++) {
+          if (i + j >= length || (bytes[i + j] & 192) !== 128) { valid = false; break; }
+          cp = (cp << 6) | (bytes[i + j] & 63);
+        }
+        if (!valid) { out += "\ufffd"; i += 1; continue; }
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) cp = 0xfffd;
+        out += String.fromCodePoint(cp);
+        i += extra + 1;
+      }
+      return out;
+    }
+  };
+
+  globalThis.Blob = class Blob {
+    constructor(parts, options) {
+      var opts = options || {};
+      var list = [];
+      if (parts !== undefined && parts !== null) {
+        if (Array.isArray(parts)) list = parts.slice();
+        else if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(parts)) {
+          list = [new Uint8Array(parts.buffer, parts.byteOffset, parts.byteLength)];
+        } else list = [parts];
+      }
+      this._parts = list;
+      var size = 0;
+      for (var i = 0; i < list.length; i++) {
+        var part = list[i];
+        if (typeof part === "string") size += utf8ByteLength(part);
+        else if (part instanceof Blob) size += part.size;
+        else if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(part)) size += part.byteLength;
+        else if (typeof ArrayBuffer !== "undefined" && part instanceof ArrayBuffer) size += part.byteLength;
+        else if (Array.isArray(part)) size += part.length;
+        else size += utf8ByteLength(String(part));
+      }
+      this.size = size;
+      this.type = opts.type !== undefined ? String(opts.type) : "";
+    }
+    slice(start, end, contentType) {
+      return new Blob([], { type: contentType ? String(contentType) : this.type });
+    }
+    text() {
+      var out = "";
+      for (var i = 0; i < this._parts.length; i++) {
+        var part = this._parts[i];
+        if (typeof part === "string") out += part;
+        else if (part instanceof Blob) { /* nested blobs stay inert */ }
+        else if (typeof TextDecoder !== "undefined") {
+          try { out += new TextDecoder().decode(part); } catch (e) {}
+        }
+      }
+      return Promise.resolve(out);
+    }
+    arrayBuffer() {
+      return this.text().then(function (text) {
+        if (typeof TextEncoder !== "undefined" && typeof ArrayBuffer !== "undefined") {
+          var bytes = new TextEncoder().encode(text);
+          if (bytes && bytes.buffer) return bytes.buffer;
+        }
+        return new ArrayBuffer(0);
+      });
+    }
+  };
+
+  globalThis.FormData = class FormData {
+    constructor(form) { this._entries = []; }
+    append(name, value) { this._entries.push([String(name), value]); }
+    set(name, value) {
+      var key = String(name);
+      var replaced = false;
+      var next = [];
+      for (var i = 0; i < this._entries.length; i++) {
+        var entry = this._entries[i];
+        if (entry[0] === key) {
+          if (!replaced) { next.push([key, value]); replaced = true; }
+        } else next.push(entry);
+      }
+      if (!replaced) next.push([key, value]);
+      this._entries = next;
+    }
+    get(name) {
+      var key = String(name);
+      for (var i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === key) return this._entries[i][1];
+      }
+      return null;
+    }
+    getAll(name) {
+      var key = String(name);
+      var out = [];
+      for (var i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === key) out.push(this._entries[i][1]);
+      }
+      return out;
+    }
+    has(name) {
+      var key = String(name);
+      for (var i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === key) return true;
+      }
+      return false;
+    }
+    delete(name) {
+      var key = String(name);
+      this._entries = this._entries.filter(function (entry) { return entry[0] !== key; });
+    }
+    entries() {
+      return this._entries.map(function (entry) { return [entry[0], entry[1]]; })[Symbol.iterator]();
+    }
+    keys() {
+      return this._entries.map(function (entry) { return entry[0]; })[Symbol.iterator]();
+    }
+    values() {
+      return this._entries.map(function (entry) { return entry[1]; })[Symbol.iterator]();
+    }
+    forEach(callback, thisArg) {
+      if (typeof callback !== "function") return;
+      var self = thisArg !== undefined ? thisArg : this;
+      for (var i = 0; i < this._entries.length; i++) {
+        callback.call(self, this._entries[i][1], this._entries[i][0], this);
+      }
+    }
+    [Symbol.iterator]() { return this.entries(); }
+  };
+
+  globalThis.URLSearchParams = class URLSearchParams {
+    constructor(init) {
+      this._pairs = [];
+      if (init === undefined || init === null) return;
+      if (typeof init === "string") {
+        var source = init;
+        if (source.charAt(0) === "?") source = source.slice(1);
+        if (source === "") return;
+        var parts = source.split("&");
+        for (var i = 0; i < parts.length; i++) {
+          if (parts[i] === "") continue;
+          var eq = parts[i].indexOf("=");
+          if (eq < 0) this._pairs.push([pctDecode(parts[i]), ""]);
+          else this._pairs.push([pctDecode(parts[i].slice(0, eq)), pctDecode(parts[i].slice(eq + 1))]);
+        }
+      } else if (Array.isArray(init)) {
+        for (var j = 0; j < init.length; j++) {
+          var pair = init[j];
+          if (pair && pair.length >= 2) this._pairs.push([String(pair[0]), String(pair[1])]);
+          else if (pair) this._pairs.push([String(pair[0]), ""]);
+        }
+      } else if (typeof init === "object") {
+        if (typeof init.entries === "function") {
+          var iterator = init.entries();
+          var step = iterator.next();
+          while (!step.done) {
+            this._pairs.push([String(step.value[0]), String(step.value[1])]);
+            step = iterator.next();
+          }
+        } else {
+          for (var key in init) {
+            if (Object.prototype.hasOwnProperty.call(init, key)) {
+              var value = init[key];
+              if (Array.isArray(value)) {
+                for (var k = 0; k < value.length; k++) this._pairs.push([String(key), String(value[k])]);
+              } else this._pairs.push([String(key), String(value)]);
+            }
+          }
+        }
+      }
+    }
+    get size() { return this._pairs.length; }
+    append(name, value) { this._pairs.push([String(name), String(value)]); }
+    set(name, value) {
+      var key = String(name);
+      var replaced = false;
+      var next = [];
+      for (var i = 0; i < this._pairs.length; i++) {
+        var pair = this._pairs[i];
+        if (pair[0] === key) {
+          if (!replaced) { next.push([key, String(value)]); replaced = true; }
+        } else next.push(pair);
+      }
+      if (!replaced) next.push([key, String(value)]);
+      this._pairs = next;
+    }
+    get(name) {
+      var key = String(name);
+      for (var i = 0; i < this._pairs.length; i++) {
+        if (this._pairs[i][0] === key) return this._pairs[i][1];
+      }
+      return null;
+    }
+    getAll(name) {
+      var key = String(name);
+      var out = [];
+      for (var i = 0; i < this._pairs.length; i++) {
+        if (this._pairs[i][0] === key) out.push(this._pairs[i][1]);
+      }
+      return out;
+    }
+    has(name) {
+      var key = String(name);
+      for (var i = 0; i < this._pairs.length; i++) {
+        if (this._pairs[i][0] === key) return true;
+      }
+      return false;
+    }
+    delete(name) {
+      var key = String(name);
+      this._pairs = this._pairs.filter(function (pair) { return pair[0] !== key; });
+    }
+    sort() {}
+    entries() {
+      return this._pairs.map(function (pair) { return [pair[0], pair[1]]; })[Symbol.iterator]();
+    }
+    keys() {
+      return this._pairs.map(function (pair) { return pair[0]; })[Symbol.iterator]();
+    }
+    values() {
+      return this._pairs.map(function (pair) { return pair[1]; })[Symbol.iterator]();
+    }
+    forEach(callback, thisArg) {
+      if (typeof callback !== "function") return;
+      var self = thisArg !== undefined ? thisArg : this;
+      for (var i = 0; i < this._pairs.length; i++) {
+        callback.call(self, this._pairs[i][1], this._pairs[i][0], this);
+      }
+    }
+    toString() {
+      var parts = [];
+      for (var i = 0; i < this._pairs.length; i++) {
+        parts.push(pctEncode(this._pairs[i][0]) + "=" + pctEncode(this._pairs[i][1]));
+      }
+      return parts.join("&");
+    }
+    [Symbol.iterator]() { return this.entries(); }
+  };
+
+  // Inert XHR: no network bridge exists yet, so `send()` never fires
+  // `onreadystatechange`/load events. Shells that wait on it stay empty
+  // rather than crashing on a missing constructor.
+  globalThis.XMLHttpRequest = class XMLHttpRequest {
+    constructor() {
+      this.readyState = 0;
+      this.status = 0;
+      this.statusText = "";
+      this.responseText = "";
+      this.response = "";
+      this.timeout = 0;
+      this.onreadystatechange = null;
+      this.onload = null;
+      this.onerror = null;
+      this.onabort = null;
+      this.ontimeout = null;
+      this._method = "";
+      this._url = "";
+      this._headers = {};
+    }
+    open(method, url) {
+      this._method = String(method);
+      this._url = String(url);
+      this.readyState = 1;
+    }
+    setRequestHeader(name, value) { this._headers[String(name)] = String(value); }
+    send(body) {}
+    abort() {}
+    addEventListener() {}
+    removeEventListener() {}
+    getResponseHeader(name) { return null; }
+    getAllResponseHeaders() { return ""; }
+    overrideMimeType(mimeType) {}
+  };
+  var xhrProto = globalThis.XMLHttpRequest.prototype;
+  globalThis.XMLHttpRequest.UNSENT = 0;
+  globalThis.XMLHttpRequest.OPENED = 1;
+  globalThis.XMLHttpRequest.HEADERS_RECEIVED = 2;
+  globalThis.XMLHttpRequest.LOADING = 3;
+  globalThis.XMLHttpRequest.DONE = 4;
+  xhrProto.UNSENT = 0;
+  xhrProto.OPENED = 1;
+  xhrProto.HEADERS_RECEIVED = 2;
+  xhrProto.LOADING = 3;
+  xhrProto.DONE = 4;
+
+  globalThis.matchMedia = function (query) {
+    var media = query === undefined || query === null ? "" : String(query);
+    var matches = true;
+    var parts = media.toLowerCase().split(/\s+and\s+/);
+    for (var i = 0; i < parts.length; i++) {
+      var part = trim(parts[i]);
+      if (part === "" || part === "all" || part === "screen") continue;
+      if (part.charAt(0) === "(" && part.charAt(part.length - 1) === ")") {
+        part = trim(part.slice(1, part.length - 1));
+      }
+      var colon = part.indexOf(":");
+      if (colon < 0) { matches = false; continue; }
+      var feature = trim(part.slice(0, colon));
+      var value = trim(part.slice(colon + 1));
+      var px = parseFloat(value);
+      if (feature === "prefers-color-scheme") { if (value !== "light") matches = false; }
+      else if (feature === "prefers-reduced-motion") { if (value !== "no-preference") matches = false; }
+      else if (feature === "min-width") { if (!(1280 >= px)) matches = false; }
+      else if (feature === "max-width") { if (!(1280 <= px)) matches = false; }
+      else if (feature === "min-height") { if (!(800 >= px)) matches = false; }
+      else if (feature === "max-height") { if (!(800 <= px)) matches = false; }
+      else if (feature === "width") { if (1280 !== px) matches = false; }
+      else if (feature === "height") { if (800 !== px) matches = false; }
+      else if (feature === "orientation") { if ((value === "landscape") !== true) matches = false; }
+      else matches = false;
+    }
+    return {
+      matches: matches,
+      media: media,
+      onchange: null,
+      addEventListener: function () {},
+      removeEventListener: function () {},
+      addListener: function () {},
+      removeListener: function () {},
+      dispatchEvent: function () { return true; }
+    };
+  };
+
+  globalThis.getComputedStyle = function (element) {
+    return {
+      cssText: "",
+      length: 0,
+      getPropertyValue: function (property) { return ""; },
+      getPropertyPriority: function (property) { return ""; },
+      item: function (index) { return ""; },
+      setProperty: function () {},
+      removeProperty: function () { return ""; }
+    };
+  };
+
+  // Timers only invoke zero-argument callbacks, so the timestamp is
+  // injected here while still riding the shared `setTimeout` machinery
+  // (16 ms frame budget, cancelable through `clearTimeout`).
+  globalThis.requestAnimationFrame = function (callback) {
+    if (typeof callback !== "function") return 0;
+    return globalThis.setTimeout(function () {
+      var timestamp = 0;
+      try {
+        if (globalThis.performance && typeof globalThis.performance.now === "function") {
+          timestamp = globalThis.performance.now();
+        }
+      } catch (e) {}
+      callback(timestamp);
+    }, 16);
+  };
+  globalThis.cancelAnimationFrame = function (id) {
+    if (typeof globalThis.clearTimeout === "function") globalThis.clearTimeout(id);
+  };
+
+  globalThis.addEventListener = function () {};
+  globalThis.removeEventListener = function () {};
+  globalThis.dispatchEvent = function () { return true; };
+})();
+globalThis.Node = class Node {};
+globalThis.Element = class Element extends Node {};
+globalThis.HTMLElement = class HTMLElement extends Element {};
+globalThis.HTMLInputElement = class HTMLInputElement extends HTMLElement {};
+globalThis.HTMLAnchorElement = class HTMLAnchorElement extends HTMLElement {};
+globalThis.HTMLImageElement = class HTMLImageElement extends HTMLElement {};
+globalThis.HTMLFormElement = class HTMLFormElement extends HTMLElement {};
+globalThis.SVGElement = class SVGElement extends Element {};
+"##;
+
 pub(crate) struct TimerEntry {
     pub(crate) id: u64,
     pub(crate) at_ms: u64,
@@ -332,6 +870,50 @@ pub(crate) fn make_fetch_response<'js>(
     Ok(object)
 }
 
+/// Reads the `class` attribute of one shadow node as tokens. The lock is
+/// released before any JS runs.
+fn class_tokens(shared: &Rc<Mutex<Shared>>, handle: Handle) -> Vec<String> {
+    let guard = lock_shared(shared);
+    match guard.shadow.as_ref() {
+        Some(shadow) => match shadow.attribute(handle, "class") {
+            Some(value) => value.split_whitespace().map(str::to_owned).collect(),
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
+fn store_class_tokens(shared: &Rc<Mutex<Shared>>, handle: Handle, tokens: &[String]) {
+    let value = tokens.join(" ");
+    let mut guard = lock_shared(shared);
+    if let Some(shadow) = guard.shadow.as_mut() {
+        let _stored = shadow.set_attribute(handle, "class", &value);
+    }
+}
+
+/// Maps a `data-*` attribute name to its `dataset` key (`data-foo-bar`
+/// becomes `fooBar`), or `None` for non-data attributes.
+fn dataset_key(attribute: &str) -> Option<String> {
+    let rest = attribute.strip_prefix("data-")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut key = String::new();
+    for (index, segment) in rest.split('-').enumerate() {
+        if index == 0 {
+            key.push_str(segment);
+        } else if let Some(first) = segment.chars().next() {
+            key.push(first.to_ascii_uppercase());
+            key.push_str(&segment[first.len_utf8()..]);
+        }
+    }
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
 fn element_handle(child: &Object<'_>) -> Result<Handle, rquickjs::Error> {
     // Stored as a decimal string: JS numbers are f64 and cannot exactly
     // represent temporary handles descending from u64::MAX.
@@ -561,6 +1143,178 @@ pub(crate) fn make_element<'js>(
                 }
             },
         )?,
+    )?;
+
+    // Compatibility extensions. Element proxies are rebuilt on every
+    // access, so `style`/`dataset` live on this JS object itself (they
+    // persist for the proxy's lifetime, not across re-queries), while
+    // `classList`/`className` are backed by the real `class` attribute
+    // in the shadow DOM. There is no geometry bridge, so layout reads
+    // are inert zeros and never throw.
+    let style = Object::new(ctx.clone())?;
+    style.set(
+        "setProperty",
+        Function::new(ctx.clone(), move |_args: Rest<Value<'js>>| {})?,
+    )?;
+    style.set(
+        "getPropertyValue",
+        Function::new(ctx.clone(), move |_args: Rest<Value<'js>>| -> String {
+            String::new()
+        })?,
+    )?;
+    style.set(
+        "removeProperty",
+        Function::new(ctx.clone(), move |_args: Rest<Value<'js>>| -> String {
+            String::new()
+        })?,
+    )?;
+    object.set("style", style)?;
+    let dataset = Object::new(ctx.clone())?;
+    let dataset_entries: Vec<(String, String)> = {
+        let guard = lock_shared(shared);
+        match guard.shadow.as_ref() {
+            Some(shadow) => match shadow.node(handle) {
+                Some(node) => node
+                    .attributes
+                    .iter()
+                    .filter_map(|(name, value)| dataset_key(name).map(|key| (key, value.clone())))
+                    .collect(),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    };
+    for (key, value) in dataset_entries {
+        dataset.set(key, value)?;
+    }
+    object.set("dataset", dataset)?;
+
+    let class_list = Object::new(ctx.clone())?;
+    let shared_class_add = Rc::clone(shared);
+    class_list.set(
+        "add",
+        Function::new(ctx.clone(), move |tokens: Rest<String>| {
+            if tokens.0.is_empty() {
+                return;
+            }
+            let mut current = class_tokens(&shared_class_add, handle);
+            for token in &tokens.0 {
+                if !token.is_empty() && !current.contains(token) {
+                    current.push(token.clone());
+                }
+            }
+            store_class_tokens(&shared_class_add, handle, &current);
+        })?,
+    )?;
+    let shared_class_remove = Rc::clone(shared);
+    class_list.set(
+        "remove",
+        Function::new(ctx.clone(), move |tokens: Rest<String>| {
+            if tokens.0.is_empty() {
+                return;
+            }
+            let mut current = class_tokens(&shared_class_remove, handle);
+            current.retain(|token| !tokens.0.contains(token));
+            store_class_tokens(&shared_class_remove, handle, &current);
+        })?,
+    )?;
+    let shared_class_contains = Rc::clone(shared);
+    class_list.set(
+        "contains",
+        Function::new(ctx.clone(), move |token: String| -> bool {
+            class_tokens(&shared_class_contains, handle).contains(&token)
+        })?,
+    )?;
+    let shared_class_toggle = Rc::clone(shared);
+    class_list.set(
+        "toggle",
+        Function::new(
+            ctx.clone(),
+            move |token: String, force: Opt<bool>| -> bool {
+                if token.is_empty() {
+                    return false;
+                }
+                let mut current = class_tokens(&shared_class_toggle, handle);
+                let present = current.contains(&token);
+                let wanted = force.0.unwrap_or(!present);
+                if wanted && !present {
+                    current.push(token.clone());
+                } else if !wanted && present {
+                    current.retain(|entry| entry.as_str() != token.as_str());
+                }
+                store_class_tokens(&shared_class_toggle, handle, &current);
+                wanted
+            },
+        )?,
+    )?;
+    let shared_class_length = Rc::clone(shared);
+    class_list.prop(
+        "length",
+        Accessor::from(move || -> usize { class_tokens(&shared_class_length, handle).len() }),
+    )?;
+    let shared_class_string = Rc::clone(shared);
+    class_list.set(
+        "toString",
+        Function::new(ctx.clone(), move || -> String {
+            class_tokens(&shared_class_string, handle).join(" ")
+        })?,
+    )?;
+    object.set("classList", class_list)?;
+
+    let shared_class_name = Rc::clone(shared);
+    let class_name_getter = move || -> String {
+        let guard = lock_shared(&shared_class_name);
+        match guard.shadow.as_ref() {
+            Some(shadow) => shadow.attribute(handle, "class").unwrap_or_default(),
+            None => String::new(),
+        }
+    };
+    let shared_class_name_set = Rc::clone(shared);
+    let class_name_setter = move |value: Value<'js>| {
+        let text = match value.as_string() {
+            Some(text) => text.to_string().unwrap_or_default(),
+            None => format_value(&value),
+        };
+        let mut guard = lock_shared(&shared_class_name_set);
+        if let Some(shadow) = guard.shadow.as_mut() {
+            let _stored = shadow.set_attribute(handle, "class", &text);
+        }
+    };
+    object.prop(
+        "className",
+        Accessor::new(class_name_getter, class_name_setter),
+    )?;
+
+    object.set(
+        "getBoundingClientRect",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>| -> Result<Object<'js>, rquickjs::Error> {
+                let rect = Object::new(ctx)?;
+                for name in [
+                    "x", "y", "width", "height", "top", "right", "bottom", "left",
+                ] {
+                    rect.set(name, 0.0)?;
+                }
+                Ok(rect)
+            },
+        )?,
+    )?;
+    object.set(
+        "scrollIntoView",
+        Function::new(ctx.clone(), move |_args: Rest<Value<'js>>| {})?,
+    )?;
+    let shared_blur = Rc::clone(shared);
+    object.set(
+        "blur",
+        Function::new(ctx.clone(), move || {
+            let mut guard = lock_shared(&shared_blur);
+            if let Some(host) = guard.host.as_mut() {
+                if host.focused_node() == Some(NodeId::new(handle)) {
+                    let _cleared = host.set_focused_node(None);
+                }
+            }
+        })?,
     )?;
     Ok(object)
 }
@@ -933,6 +1687,84 @@ fn schedule_timer<'js>(
     id
 }
 
+/// URL field values for the `location` object (empty when opaque).
+#[allow(clippy::too_many_arguments)]
+fn location_fields(
+    location_url: &Option<Url>,
+) -> (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+) {
+    match location_url {
+        Some(url) => {
+            let host_name = url.host_str().unwrap_or_default().to_owned();
+            let host_with_port = match url.port() {
+                Some(found) => format!("{host_name}:{found}"),
+                None => host_name.clone(),
+            };
+            let origin_value = format!("{}://{host_with_port}", url.scheme());
+            (
+                url.to_string(),
+                format!("{}:", url.scheme()),
+                host_with_port,
+                host_name,
+                url.port()
+                    .map_or_else(String::new, |found| found.to_string()),
+                url.path().to_owned(),
+                url.query()
+                    .map_or_else(String::new, |found| format!("?{found}")),
+                url.fragment()
+                    .map_or_else(String::new, |found| format!("#{found}")),
+                origin_value,
+            )
+        }
+        None => (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
+    }
+}
+
+/// Re-points the JS `location` object at the shared current origin.
+/// Called at the start of every engine turn because install runs
+/// once at engine creation, before any document origin is known.
+pub(crate) fn refresh_location(
+    ctx: &Ctx<'_>,
+    shared: &Rc<Mutex<Shared>>,
+) -> Result<(), rquickjs::Error> {
+    let location_url = {
+        let guard = lock_shared(shared);
+        guard.current_origin.clone()
+    };
+    let (href, protocol, host_value, hostname, port, pathname, search, hash, origin_text) =
+        location_fields(&location_url);
+    let location: Object<'_> = ctx.globals().get("location")?;
+    location.set("href", href)?;
+    location.set("protocol", protocol)?;
+    location.set("host", host_value)?;
+    location.set("hostname", hostname)?;
+    location.set("port", port)?;
+    location.set("pathname", pathname)?;
+    location.set("search", search)?;
+    location.set("hash", hash)?;
+    location.set("origin", origin_text)?;
+    Ok(())
+}
+
 fn install_inner<'js>(
     ctx: &Ctx<'js>,
     shared: Rc<Mutex<Shared>>,
@@ -941,6 +1773,102 @@ fn install_inner<'js>(
     let globals = ctx.globals();
     globals.set("console", make_console(ctx, &shared, limits)?)?;
     globals.set("document", make_document(ctx, &shared)?)?;
+    globals.set("window", globals.clone())?;
+    globals.set("self", globals.clone())?;
+    let navigator = Object::new(ctx.clone())?;
+    navigator.set(
+        "userAgent",
+        "Mozilla/5.0 (X11; Linux x86_64) Daisy/1.1.0 AppleWebKit/605.1.15",
+    )?;
+    navigator.set("platform", "Linux x86_64")?;
+    navigator.set("language", "en-US")?;
+    globals.set("navigator", navigator)?;
+    let performance = Object::new(ctx.clone())?;
+    performance.set("timeOrigin", 0.0)?;
+    let timing = Object::new(ctx.clone())?;
+    timing.set("navigationStart", 0.0)?;
+    timing.set("responseStart", 0.0)?;
+    performance.set("timing", timing)?;
+    let shared_perf = Rc::clone(&shared);
+    performance.set(
+        "now",
+        Function::new(ctx.clone(), move || -> f64 {
+            let guard = lock_shared(&shared_perf);
+            guard.host.as_ref().map_or(0.0, |host| {
+                #[allow(clippy::cast_precision_loss)]
+                let value = host.now_ms() as f64;
+                value
+            })
+        })?,
+    )?;
+    globals.set("performance", performance)?;
+
+    let location_url = {
+        let guard = lock_shared(&shared);
+        guard.current_origin.clone()
+    };
+    let location = Object::new(ctx.clone())?;
+    let (href, protocol, host_value, hostname, port, pathname, search, hash, origin_text) =
+        location_fields(&location_url);
+    location.set("href", href.clone())?;
+    location.set("protocol", protocol)?;
+    location.set("host", host_value)?;
+    location.set("hostname", hostname)?;
+    location.set("port", port)?;
+    location.set("pathname", pathname)?;
+    location.set("search", search)?;
+    location.set("hash", hash)?;
+    location.set("origin", origin_text)?;
+    for name in ["assign", "replace", "reload"] {
+        location.set(
+            name,
+            Function::new(ctx.clone(), move |_args: Rest<Value<'js>>| {})?,
+        )?;
+    }
+    let shared_loc_string = Rc::clone(&shared);
+    location.set(
+        "toString",
+        Function::new(ctx.clone(), move || -> String {
+            let guard = lock_shared(&shared_loc_string);
+            location_fields(&guard.current_origin).0
+        })?,
+    )?;
+    let shared_loc_value = Rc::clone(&shared);
+    location.set(
+        "valueOf",
+        Function::new(ctx.clone(), move || -> String {
+            let guard = lock_shared(&shared_loc_value);
+            location_fields(&guard.current_origin).0
+        })?,
+    )?;
+    globals.set("location", location)?;
+
+    let history = Object::new(ctx.clone())?;
+    history.set("length", 1usize)?;
+    history.set("state", Value::new_null(ctx.clone()))?;
+    for name in ["pushState", "replaceState", "back", "forward", "go"] {
+        history.set(
+            name,
+            Function::new(ctx.clone(), move |_args: Rest<Value<'js>>| {})?,
+        )?;
+    }
+    globals.set("history", history)?;
+
+    let screen = Object::new(ctx.clone())?;
+    screen.set("width", 1280usize)?;
+    screen.set("height", 800usize)?;
+    screen.set("availWidth", 1280usize)?;
+    screen.set("availHeight", 800usize)?;
+    screen.set("colorDepth", 24usize)?;
+    screen.set("pixelDepth", 24usize)?;
+    globals.set("screen", screen)?;
+
+    // Inert `Image` constructor: script-created image loads have no
+    // host bridge yet, but construction must not throw. Defined as a
+    // class so `new Image(w, h)` works like in browsers.
+    let _: () = ctx.eval(
+        "globalThis.Image = class Image { constructor(width = 0, height = 0) { this.width = width; this.height = height; this.src = \"\"; } };",
+    )?;
     globals.set(
         "localStorage",
         make_storage(ctx, &shared, StorageKind::Local)?,
@@ -1002,6 +1930,12 @@ fn install_inner<'js>(
             },
         )?,
     )?;
+    // Compatibility constructors/globals (Event, observers,
+    // AbortController, TextEncoder/TextDecoder, Blob, FormData,
+    // URLSearchParams, XMLHttpRequest, matchMedia, getComputedStyle,
+    // requestAnimationFrame, inert window listeners). Installed last so
+    // `requestAnimationFrame` can ride the timers registered above.
+    let _: () = ctx.eval(COMPAT_JS)?;
     Ok(())
 }
 

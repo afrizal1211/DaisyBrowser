@@ -5,7 +5,9 @@
 //! partitioned by `(ContainerId, Origin)` so multi-account containers never
 //! share cookies. Reads also consult parent-domain partitions, so an ordinary
 //! `Domain=example.com` cookie set on `example.com` still reaches
-//! `sub.example.com`.
+//! `sub.example.com`. `Domain`-scoped cookies are stored under their
+//! effective domain, so one set on `www.google.com` with
+//! `Domain=.google.com` also reaches `google.com` and siblings.
 //!
 //! `TabMode::Private` tabs use the same in-RAM structure; `TabbedNetClient`
 //! drops the whole tab entry on close, leaving nothing behind.
@@ -113,7 +115,7 @@ impl TabCookieJars {
             .lock()
             .map_err(|_| NetError::Transport("cookie lock poisoned".to_owned()))?;
         let partitions = guard.entry(tab).or_default();
-        let key = (container, origin);
+        let key = (container, partition_origin(&origin, header_value));
         if !partitions.contains_key(&key) && partitions.len() >= MAX_COOKIE_PARTITIONS_PER_TAB {
             return Err(NetError::Transport(
                 "cookie partition limit reached".to_owned(),
@@ -183,6 +185,47 @@ impl Default for TabCookieJars {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Partition a `Set-Cookie` value belongs in: the request origin for
+/// host-only cookies, or the effective `Domain` (leading dot stripped)
+/// when the attribute domain-matches the request host. Storing a
+/// `Domain=.google.com` cookie set on `www.google.com` under just the
+/// `www` origin made it invisible to `google.com` and to sibling
+/// subdomains such as `accounts.google.com`, even though the inner
+/// [`CookieJar`] domain-match would have allowed sending it there.
+/// A non-matching `Domain` keeps the request origin; the inner jar
+/// rejects such cookies, so no unrelated partition is created.
+fn partition_origin(origin: &Origin, header_value: &str) -> Origin {
+    let bare = origin.host.trim_start_matches('[').trim_end_matches(']');
+    let Some(domain) = header_value
+        .split(';')
+        .skip(1)
+        .filter_map(|attribute| attribute.split_once('='))
+        // Last `Domain` wins, matching `CookieJar::set_from_header`.
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case("domain"))
+        .last()
+        .map(|(_, value)| {
+            value
+                .trim()
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+    else {
+        return origin.clone();
+    };
+    if domain.is_empty() || domain == bare {
+        return origin.clone();
+    }
+    if bare.ends_with(&format!(".{domain}")) {
+        return Origin {
+            scheme: origin.scheme.clone(),
+            host: domain,
+            port: origin.port,
+        };
+    }
+    origin.clone()
 }
 
 /// Candidate lookup partitions for one origin: the exact origin first,
@@ -304,6 +347,43 @@ mod tests {
             .contains("shared=1"));
         // Another container never sees the parent partition.
         assert_eq!(jars.header_for_in(tab, ContainerId::WORK, &sub), "");
+    }
+
+    #[test]
+    fn leading_dot_domain_cookie_reaches_parent_and_sibling() {
+        let Some(www) = parse("https://www.google.com/") else {
+            return;
+        };
+        let Some(apex) = parse("https://google.com/") else {
+            return;
+        };
+        let Some(sibling) = parse("https://accounts.google.com/") else {
+            return;
+        };
+        let Some(other) = parse("https://www.google.evil.com/") else {
+            return;
+        };
+        let tab = TabId::new(5);
+        let jars = TabCookieJars::new();
+        assert!(jars
+            .set_from_header_in(
+                tab,
+                ContainerId::DEFAULT,
+                "sid=shared; Domain=.google.com; Path=/",
+                &www,
+            )
+            .is_ok());
+        assert!(jars
+            .header_for_in(tab, ContainerId::DEFAULT, &www)
+            .contains("sid=shared"));
+        assert!(jars
+            .header_for_in(tab, ContainerId::DEFAULT, &apex)
+            .contains("sid=shared"));
+        assert!(jars
+            .header_for_in(tab, ContainerId::DEFAULT, &sibling)
+            .contains("sid=shared"));
+        assert_eq!(jars.header_for_in(tab, ContainerId::DEFAULT, &other), "");
+        assert_eq!(jars.header_for_in(tab, ContainerId::WORK, &sibling), "");
     }
 
     #[test]

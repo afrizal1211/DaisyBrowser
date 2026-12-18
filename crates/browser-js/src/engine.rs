@@ -606,6 +606,9 @@ fn run_turn(
         guard.fetch_count_this_turn = 0;
         guard.console_bytes_this_turn = 0;
     }
+    context.with(|ctx| {
+        let _ignored = crate::prelude::refresh_location(&ctx, shared);
+    });
     let handler_shared = Rc::clone(shared);
     let timeout_ms = limits.execution_timeout_ms;
     runtime.set_interrupt_handler(Some(Box::new(move || {
@@ -1194,6 +1197,139 @@ mod tests {
             Some(handle) => guard.shadow.text_content(handle),
             None => String::new(),
         }
+    }
+
+    #[test]
+    fn window_self_and_stubs_exist() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "window === self && window === globalThis"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
+        assert_eq!(
+            eval_with(&mut engine, &state, "typeof navigator.userAgent").ok(),
+            Some(JsValue::String("string".to_owned()))
+        );
+        assert_eq!(
+            eval_with(&mut engine, &state, "typeof new Image(3, 4).width").ok(),
+            Some(JsValue::String("number".to_owned()))
+        );
+        assert_eq!(
+            eval_with(&mut engine, &state, "performance.timing.responseStart").ok(),
+            Some(JsValue::Number(0.0))
+        );
+    }
+
+    #[test]
+    fn compat_globals_exist() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        let cases: [(&str, bool); 14] = [
+            ("location.href.indexOf('example.com') >= 0", true),
+            ("location.protocol === 'https:'", true),
+            ("location.hostname === 'example.com'", true),
+            ("history.length === 1", true),
+            ("screen.width === 1280 && screen.height === 800", true),
+            ("matchMedia('(min-width: 1000px)').matches === true", true),
+            (
+                "matchMedia('(prefers-color-scheme: dark)').matches === false",
+                true,
+            ),
+            (
+                "matchMedia('(prefers-color-scheme: light)').matches === true",
+                true,
+            ),
+            ("typeof requestAnimationFrame === 'function'", true),
+            ("typeof cancelAnimationFrame === 'function'", true),
+            ("new Event('x').type === 'x'", true),
+            ("new AbortController().signal.aborted === false", true),
+            ("new TextEncoder().encode('ab').length === 2", true),
+            ("new URLSearchParams('a=1').get('a') === '1'", true),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                eval_with(&mut engine, &state, source).ok(),
+                Some(JsValue::Bool(expected)),
+                "compat case: {source}"
+            );
+        }
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "var c = new AbortController(); c.abort(); c.signal.aborted === true"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "var f = new FormData(); f.append('a', '1'); f.get('a') === '1'"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
+        assert_eq!(
+            eval_with(&mut engine, &state, "new XMLHttpRequest().readyState === 0").ok(),
+            Some(JsValue::Bool(true))
+        );
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "getComputedStyle({}).getPropertyValue('color') === ''"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "window.location === location && String(location) === location.href"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn element_extensions_do_not_throw() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        assert_eq!(
+            eval_with(
+                &mut engine,
+                &state,
+                "var d = document.createElement('div'); \
+                 d.style.color = 'red'; \
+                 d.classList.add('x'); \
+                 d.dataset.foo = '1'; \
+                 var rect = d.getBoundingClientRect(); \
+                 d.scrollIntoView(); \
+                 d.focus(); \
+                 d.blur(); \
+                 d.style.color === 'red' && d.classList.contains('x') \
+                 && d.dataset.foo === '1' && rect.width === 0 \
+                 && rect.height === 0"
+            )
+            .ok(),
+            Some(JsValue::Bool(true))
+        );
     }
 
     #[test]

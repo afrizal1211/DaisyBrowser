@@ -11,17 +11,20 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use browser_core::{DomTree, NodeId, ResourceId, ResourceIdGenerator, ResourceLimits, Size, Url};
+use browser_core::{
+    DecodedImage, DomTree, NodeId, ResourceId, ResourceIdGenerator, ResourceLimits, Size, Url,
+};
 use browser_css::{
     CascadeResolver, CssParser, ElementSignature, MediaContext, StandardCssParser, Stylesheet,
 };
 use browser_dom::{Document, Html5Parser, HtmlParser, NodePayload};
 use browser_layout::{LayoutEngine, LayoutInput, TaffyLayoutEngine};
+use browser_net::{ImageCrateDecoder, ImageDecoder};
 use browser_paint::DisplayList;
 use browser_ui::{BackendKind, GpuPreference, UiError, UiState};
 
 const USAGE: &str = "\
-Usage: browser [--url URL] [--backend cpu|gpu] [--gpu low|high-perf] [--headless-dump] [--scroll PX] [--viewport WxH]
+Usage: daisy [--url URL] [--backend cpu|gpu] [--gpu low|high-perf] [--headless-dump] [--scroll PX] [--viewport WxH]
 
 Options:
   --url URL          Initial page URL or local file path (headless-dump pipeline)
@@ -52,6 +55,9 @@ pub struct CliOptions {
     pub viewport_width: f32,
     /// Viewport height in pixels (headless dump).
     pub viewport_height: f32,
+    /// `--viewport` was explicitly supplied (window mode otherwise
+    /// starts at the larger desktop default below).
+    pub viewport_explicit: bool,
     /// User asked for `--help`.
     pub help: bool,
 }
@@ -67,6 +73,7 @@ impl Default for CliOptions {
             scroll_y: 0.0,
             viewport_width: 800.0,
             viewport_height: 600.0,
+            viewport_explicit: false,
             help: false,
         }
     }
@@ -149,6 +156,7 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 let (width, height) = parse_viewport(value)?;
                 options.viewport_width = width;
                 options.viewport_height = height;
+                options.viewport_explicit = true;
             }
             other if other.starts_with("--url=") => {
                 let value = &other["--url=".len()..];
@@ -163,6 +171,7 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 let (width, height) = parse_viewport(value)?;
                 options.viewport_width = width;
                 options.viewport_height = height;
+                options.viewport_explicit = true;
             }
             other if other.starts_with("--backend=") => {
                 let value = &other["--backend=".len()..];
@@ -340,17 +349,199 @@ fn signature_of(doc: &Document, id: NodeId) -> Option<ElementSignature> {
     })
 }
 
+/// Fetches one http(s) subresource (stylesheet or image) as raw bytes.
+/// Window mode supplies a client-backed implementation; headless mode
+/// passes `None` and keeps the legacy file-only behavior.
+pub(crate) type ResourceFetcher<'a> = &'a (dyn Fn(&Url) -> Option<Vec<u8>> + Send + Sync);
+
+/// Maximum number of http(s) stylesheets fetched for one document.
+const MAX_FETCHED_STYLESHEETS: usize = 16;
+
+/// Maximum number of images fetched/decoded for one document.
+const MAX_FETCHED_IMAGES: usize = 64;
+
+/// Decodes standard-alphabet base64 (padding optional on the final
+/// quantum, whitespace ignored), rejecting invalid input and any
+/// output longer than `cap` bytes. Returns `None` instead of panicking.
+fn decode_base64_bounded(input: &str, cap: usize) -> Option<Vec<u8>> {
+    const PAD: u8 = 64;
+    let mut out: Vec<u8> = Vec::new();
+    let mut quantum = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut saw_padding = false;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        let value: u8 = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => PAD,
+            _ => return None,
+        };
+        if saw_padding && value != PAD {
+            return None;
+        }
+        if qlen >= 4 {
+            return None;
+        }
+        quantum[qlen] = value;
+        qlen += 1;
+        if qlen < 4 {
+            continue;
+        }
+        let [a, b, c, d] = quantum;
+        if a == PAD || b == PAD || (c == PAD && d != PAD) {
+            return None;
+        }
+        let pads = usize::from(c == PAD) + usize::from(d == PAD);
+        out.push((a << 2) | (b >> 4));
+        if out.len() > cap {
+            return None;
+        }
+        if pads < 2 {
+            out.push(((b & 0x0f) << 4) | (c >> 2));
+            if out.len() > cap {
+                return None;
+            }
+        }
+        if pads < 1 {
+            out.push(((c & 0x03) << 6) | d);
+            if out.len() > cap {
+                return None;
+            }
+        }
+        if pads > 0 {
+            saw_padding = true;
+        }
+        quantum = [0u8; 4];
+        qlen = 0;
+    }
+    match qlen {
+        0 => Some(out),
+        2 | 3 => {
+            let [a, b, c, _] = quantum;
+            if a == PAD || b == PAD || (qlen == 3 && c == PAD) {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            if out.len() > cap {
+                return None;
+            }
+            if qlen == 3 {
+                out.push(((b & 0x0f) << 4) | (c >> 2));
+                if out.len() > cap {
+                    return None;
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Bytes of a `data:<mediatype>;base64,<payload>` URI, bounded by
+/// `cap`. Non-base64 data URIs yield `None`.
+fn decode_data_uri_bytes(src: &str, cap: usize) -> Option<Vec<u8>> {
+    let trimmed = src.trim();
+    let prefix = trimmed.get(..5)?;
+    if !prefix.eq_ignore_ascii_case("data:") {
+        return None;
+    }
+    let rest = trimmed.get(5..)?;
+    let comma = rest.find(',')?;
+    let metadata = rest.get(..comma)?;
+    if !metadata
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"))
+    {
+        return None;
+    }
+    let payload = rest.get(comma + 1..)?;
+    decode_base64_bounded(payload, cap)
+}
+
+/// Decodes image bytes through the shared image-crate decoder,
+/// enforcing the response-size and pixel caps first.
+fn decode_image_bytes(bytes: &[u8], limits: &ResourceLimits, label: &str) -> Option<DecodedImage> {
+    if bytes.len() > limits.max_response_bytes {
+        eprintln!(
+            "browser: image {label} exceeds the {} byte cap",
+            limits.max_response_bytes
+        );
+        return None;
+    }
+    match ImageCrateDecoder::new().decode(bytes, limits) {
+        Ok(image) => Some(image),
+        Err(err) => {
+            eprintln!("browser: failed to decode image {label}: {err}");
+            None
+        }
+    }
+}
+
+/// Result of [`collect_img_resources_with`]: the node-to-resource map
+/// layout needs, plus the decoded pixels (keyed by the same resource
+/// ids) for the paint layer to register. Ids are allocated for every
+/// `<img src>` in document order, exactly as before; `decoded` only
+/// holds entries whose fetch and decode succeeded.
+pub(crate) struct CollectedImageResources {
+    /// Node id -> resource id for layout/paint commands.
+    pub(crate) resources: BTreeMap<NodeId, ResourceId>,
+    /// Resource id -> decoded pixels, for renderer registration.
+    /// Read by the CPU presenter/export paths; retained for the GPU
+    /// presenter when only `backend-gpu` is compiled.
+    #[allow(dead_code)]
+    pub(crate) decoded: BTreeMap<ResourceId, DecodedImage>,
+}
+
 fn collect_img_resources(doc: &Document) -> BTreeMap<NodeId, ResourceId> {
+    collect_img_resources_with(doc, &ResourceLimits::default(), None).resources
+}
+
+fn collect_img_resources_with(
+    doc: &Document,
+    limits: &ResourceLimits,
+    fetcher: Option<ResourceFetcher>,
+) -> CollectedImageResources {
     let mut resources: BTreeMap<NodeId, ResourceId> = BTreeMap::new();
+    let mut decoded: BTreeMap<ResourceId, DecodedImage> = BTreeMap::new();
     let generator = ResourceIdGenerator::new();
+    let base_url = doc.document_url();
+    let mut fetched = 0usize;
+    let mut cap_logged = false;
     let mut stack: Vec<NodeId> = vec![doc.root_id()];
     while let Some(id) = stack.pop() {
         if let Some(node) = doc.node(id) {
             if let NodePayload::Element(data) = &node.payload {
                 let is_img = data.tag.eq_ignore_ascii_case("img");
-                let has_src = data.get_attribute("src").is_some_and(|src| !src.is_empty());
-                if is_img && has_src {
-                    resources.insert(id, generator.next_id());
+                let src = data.get_attribute("src").filter(|src| !src.is_empty());
+                if is_img {
+                    if let Some(src) = src {
+                        let resource = generator.next_id();
+                        resources.insert(id, resource);
+                        if let Some(fetch) = fetcher {
+                            if fetched >= MAX_FETCHED_IMAGES {
+                                if !cap_logged {
+                                    cap_logged = true;
+                                    eprintln!(
+                                        "browser: image fetch cap ({MAX_FETCHED_IMAGES}) reached; skipping remaining images"
+                                    );
+                                }
+                            } else {
+                                fetched += 1;
+                                let bytes = fetch_image_bytes(src, &base_url, limits, fetch);
+                                if let Some(bytes) = bytes {
+                                    if let Some(image) = decode_image_bytes(&bytes, limits, src) {
+                                        decoded.insert(resource, image);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -358,7 +549,75 @@ fn collect_img_resources(doc: &Document) -> BTreeMap<NodeId, ResourceId> {
         children.reverse();
         stack.extend(children);
     }
-    resources
+    CollectedImageResources { resources, decoded }
+}
+
+/// Resolves one `<img src>` to bounded bytes: base64 data URIs decode
+/// locally, http(s) goes through `fetch`, and file URLs read locally
+/// only for local documents (never for web content).
+fn fetch_image_bytes(
+    src: &str,
+    base_url: &Option<Url>,
+    limits: &ResourceLimits,
+    fetch: &(dyn Fn(&Url) -> Option<Vec<u8>> + Send + Sync),
+) -> Option<Vec<u8>> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        let bytes = decode_data_uri_bytes(trimmed, limits.max_response_bytes);
+        if bytes.is_none() {
+            eprintln!("browser: skipping image with invalid data URI: {trimmed:.80}");
+        }
+        return bytes;
+    }
+    let resolved = match base_url {
+        Some(base) => base.join(trimmed).ok(),
+        None => Url::parse(trimmed).ok(),
+    };
+    let Some(url) = resolved else {
+        eprintln!("browser: skipping image with invalid src {src:?}");
+        return None;
+    };
+    match url.scheme() {
+        "http" | "https" => {
+            let bytes = fetch(&url);
+            if bytes.is_none() {
+                eprintln!("browser: failed to fetch image {url}");
+            }
+            bytes
+        }
+        "file" => {
+            if base_url
+                .as_ref()
+                .is_some_and(|base| base.scheme() != "file")
+            {
+                eprintln!("browser: blocked file image from web content: {url}");
+                return None;
+            }
+            match resolve_local_path(&url) {
+                Ok(path) => match read_bounded_bytes(&path, limits.max_response_bytes) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        eprintln!("browser: skipping image {url}: {err}");
+                        None
+                    }
+                },
+                Err(err) => {
+                    eprintln!("browser: skipping image {url}: {err}");
+                    None
+                }
+            }
+        }
+        other => {
+            eprintln!("browser: skipping image with unsupported scheme {other}: {url}");
+            None
+        }
+    }
 }
 
 fn load_stylesheets(
@@ -366,25 +625,92 @@ fn load_stylesheets(
     base_url: &Url,
     limits: &ResourceLimits,
 ) -> Result<Vec<Stylesheet>, String> {
+    load_stylesheets_with(doc, base_url, limits, None)
+}
+
+fn load_stylesheets_with(
+    doc: &Document,
+    base_url: &Url,
+    limits: &ResourceLimits,
+    fetcher: Option<ResourceFetcher>,
+) -> Result<Vec<Stylesheet>, String> {
     let css_parser = StandardCssParser::new();
     let mut sheets: Vec<Stylesheet> = Vec::new();
     // Fase 3 approximation: external sheets first (link order), then
     // inline style blocks (document order). Interleaving between the
     // two groups is not preserved by the Document accessors.
+    let mut fetched = 0usize;
     for href in doc.stylesheet_links() {
-        let href_url = base_url
-            .join(href)
-            .map_err(|err| format!("invalid stylesheet href {href:?}: {err}"))?;
-        if href_url.scheme() == "file" && base_url.scheme() != "file" {
-            eprintln!("browser: blocked file stylesheet from web content: {href_url}");
+        let href_url = match base_url.join(href) {
+            Ok(url) => url,
+            Err(err) => {
+                if fetcher.is_none() {
+                    return Err(format!("invalid stylesheet href {href:?}: {err}"));
+                }
+                eprintln!("browser: skipping stylesheet {href:?}: invalid href: {err}");
+                continue;
+            }
+        };
+        let Some(fetch) = fetcher else {
+            // Legacy headless behavior: local files only, errors abort.
+            if href_url.scheme() == "file" && base_url.scheme() != "file" {
+                eprintln!("browser: blocked file stylesheet from web content: {href_url}");
+                continue;
+            }
+            let path = resolve_local_path(&href_url)?;
+            let css = read_bounded_text(&path, limits.max_css_bytes)?;
+            let sheet = css_parser
+                .parse(&css, limits)
+                .map_err(|err| format!("stylesheet {} failed to parse: {err}", path.display()))?;
+            sheets.push(sheet);
             continue;
+        };
+        match href_url.scheme() {
+            "http" | "https" => {
+                if fetched >= MAX_FETCHED_STYLESHEETS {
+                    eprintln!(
+                        "browser: stylesheet fetch cap ({MAX_FETCHED_STYLESHEETS}) reached; skipping {href_url}"
+                    );
+                    continue;
+                }
+                fetched += 1;
+                let Some(bytes) = fetch(&href_url) else {
+                    eprintln!("browser: failed to fetch stylesheet {href_url}");
+                    continue;
+                };
+                if bytes.len() > limits.max_css_bytes {
+                    eprintln!(
+                        "browser: stylesheet {href_url} exceeds the {} byte cap",
+                        limits.max_css_bytes
+                    );
+                    continue;
+                }
+                let css = String::from_utf8_lossy(&bytes).into_owned();
+                match css_parser.parse(&css, limits) {
+                    Ok(sheet) => sheets.push(sheet),
+                    Err(err) => {
+                        eprintln!("browser: stylesheet {href_url} failed to parse: {err}")
+                    }
+                }
+            }
+            "file" => {
+                if base_url.scheme() != "file" {
+                    eprintln!("browser: blocked file stylesheet from web content: {href_url}");
+                    continue;
+                }
+                let path = resolve_local_path(&href_url)?;
+                let css = read_bounded_text(&path, limits.max_css_bytes)?;
+                let sheet = css_parser.parse(&css, limits).map_err(|err| {
+                    format!("stylesheet {} failed to parse: {err}", path.display())
+                })?;
+                sheets.push(sheet);
+            }
+            other => {
+                eprintln!(
+                    "browser: skipping stylesheet with unsupported scheme {other}: {href_url}"
+                );
+            }
         }
-        let path = resolve_local_path(&href_url)?;
-        let css = read_bounded_text(&path, limits.max_css_bytes)?;
-        let sheet = css_parser
-            .parse(&css, limits)
-            .map_err(|err| format!("stylesheet {} failed to parse: {err}", path.display()))?;
-        sheets.push(sheet);
     }
     for block in doc.style_blocks() {
         let sheet = css_parser
@@ -569,5 +895,78 @@ mod tests {
         assert!(parse_args(&argv(&["--backend", "quantum"])).is_err());
         // A non-URL value is treated as a local file path (Fase 3).
         assert!(parse_args(&argv(&["--url", "not a url"])).is_ok());
+    }
+
+    #[test]
+    fn base64_decoder_accepts_valid_and_rejects_invalid_or_oversize() {
+        assert_eq!(
+            decode_base64_bounded("TWFu", 16).as_deref(),
+            Some(b"Man".as_slice())
+        );
+        assert_eq!(
+            decode_base64_bounded("TWE=", 16).as_deref(),
+            Some(b"Ma".as_slice())
+        );
+        assert_eq!(
+            decode_base64_bounded("TQ==", 16).as_deref(),
+            Some(b"M".as_slice())
+        );
+        assert_eq!(
+            decode_base64_bounded("T W\nE=", 16).as_deref(),
+            Some(b"Ma".as_slice())
+        );
+        assert!(decode_base64_bounded("TW!u", 16).is_none());
+        assert!(decode_base64_bounded("T", 16).is_none());
+        assert!(decode_base64_bounded("T===", 16).is_none());
+        assert!(decode_base64_bounded("TWFu", 2).is_none());
+        assert_eq!(
+            decode_data_uri_bytes("data:image/png;base64,TWFu", 16).as_deref(),
+            Some(b"Man".as_slice())
+        );
+        assert!(decode_data_uri_bytes("data:image/png,TWFu", 16).is_none());
+    }
+
+    #[test]
+    fn fetcher_is_consulted_for_http_stylesheet_and_image() {
+        use std::sync::Mutex;
+
+        let limits = ResourceLimits::default();
+        let base = Url::parse("https://example.com/page/index.html").expect("valid test url");
+        let html = "<html><head><link rel=\"stylesheet\" href=\"/a.css\"></head>\
+                    <body><img src=\"https://cdn.example.com/a.png\" alt=\"x\"></body></html>";
+        let doc = Html5Parser::new()
+            .parse(html, Some(base.clone()), &limits)
+            .expect("test document parses");
+        // Legacy headless path (no fetcher) still rejects http sheets.
+        assert!(load_stylesheets(&doc, &base, &limits).is_err());
+
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let fetch = |url: &Url| -> Option<Vec<u8>> {
+            if let Ok(mut guard) = seen.lock() {
+                guard.push(url.to_string());
+            }
+            if url.path() == "/a.css" {
+                Some(b"p { color: red; }".to_vec())
+            } else {
+                // Invalid image bytes on purpose: fetch is consulted,
+                // decode fails, and no decoded entry is produced.
+                Some(vec![0, 1, 2, 3])
+            }
+        };
+
+        let sheets =
+            load_stylesheets_with(&doc, &base, &limits, Some(&fetch)).expect("sheets load");
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].rule_count(), 1);
+
+        let images = collect_img_resources_with(&doc, &limits, Some(&fetch));
+        assert_eq!(images.resources.len(), 1);
+        assert!(images.decoded.is_empty());
+
+        let seen = seen.lock().expect("seen lock");
+        assert!(seen.iter().any(|url| url == "https://example.com/a.css"));
+        assert!(seen
+            .iter()
+            .any(|url| url == "https://cdn.example.com/a.png"));
     }
 }

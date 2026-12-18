@@ -1304,6 +1304,12 @@ impl GpuRenderer {
         }
     }
 
+    /// Whether `resource` already has an atlas texture bound.
+    #[must_use]
+    pub fn has_image(&self, resource: ResourceId) -> bool {
+        self.images.contains_key(&resource)
+    }
+
     /// Number of image resources bound for drawing.
     #[must_use]
     pub fn image_count(&self) -> usize {
@@ -1746,11 +1752,13 @@ impl GpuRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
+                        // Opaque white canvas (browser default); chrome
+                        // and page commands paint over it.
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
                     },

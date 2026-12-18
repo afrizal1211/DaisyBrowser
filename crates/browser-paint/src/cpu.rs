@@ -29,6 +29,9 @@ use std::collections::BTreeMap;
 /// System font candidates tried by [`CpuRenderer::load_system_font`],
 /// in order. Shared with the GPU backend's text staging.
 pub(crate) const FONT_CANDIDATES: &[&str] = &[
+    // Adwaita Sans first: broad symbol coverage (e.g. U+21BB reload
+    // glyph in chrome) that DejaVu/Liberation lack.
+    "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
     "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.otf",
@@ -340,6 +343,9 @@ impl CpuRenderer {
                 width: self.width,
                 height: self.height,
             })?;
+        // Canvas starts opaque white (browser default), so pages
+        // without an explicit background never show through black.
+        pixmap.fill(tiny_skia::Color::WHITE);
         self.render(list, &mut pixmap)?;
         Ok(pixmap)
     }

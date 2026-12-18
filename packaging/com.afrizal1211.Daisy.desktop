@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Daisy
+Comment=Daisy web browser
+Exec=daisy %u
+Icon=daisy
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=com.afrizal1211.Daisy
+StartupNotify=true

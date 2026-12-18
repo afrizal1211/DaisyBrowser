@@ -53,7 +53,7 @@ pub struct WindowConfig {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
-            title: "Browser".to_owned(),
+            title: "Daisy".to_owned(),
             width: 1280,
             height: 800,
             transparent: true,
@@ -63,7 +63,7 @@ impl Default for WindowConfig {
 
 /// Stable desktop application id for Wayland (`app_id`) and X11
 /// (`WM_CLASS`).
-pub const DESKTOP_APP_ID: &str = "com.afrizal1211.Browser";
+pub const DESKTOP_APP_ID: &str = "com.afrizal1211.Daisy";
 
 /// Applies the desktop application id to Linux window attributes.
 #[cfg(target_os = "linux")]
@@ -137,6 +137,7 @@ impl WindowDelegate for BasicDelegate {
             None => TabId::new(0),
         };
         PageSurfaceData {
+            images: std::collections::BTreeMap::new(),
             tab,
             display_list: build_chrome_display_list(state, viewport),
             scroll: ScrollState::new(0.0, vh, vh),
@@ -240,6 +241,7 @@ fn chrome_control_action(hit: ChromeHit, permission: Option<PermissionKind>) -> 
         ChromeHit::Forward => Some(UiAction::GoForward),
         ChromeHit::Reload => Some(UiAction::Reload),
         ChromeHit::Tab(tab) => Some(UiAction::ActivateTab { tab }),
+        ChromeHit::TabClose(tab) => Some(UiAction::CloseTab { tab }),
         ChromeHit::BlockerToggle => Some(UiAction::ToggleBlocker),
         ChromeHit::PrivateBadge => Some(UiAction::TogglePrivate),
         ChromeHit::PermissionAllow => {
@@ -249,6 +251,7 @@ fn chrome_control_action(hit: ChromeHit, permission: Option<PermissionKind>) -> 
             permission.map(|kind| UiAction::PermissionDecision { kind, allow: false })
         }
         ChromeHit::CrashReload => Some(UiAction::ReloadCrashedTab),
+        ChromeHit::ErrorReload => Some(UiAction::ReloadCrashedTab),
         ChromeHit::ReaderToggle => Some(UiAction::ToggleReader),
         ChromeHit::FindNext => Some(UiAction::FindNext),
         ChromeHit::FindPrevious => Some(UiAction::FindPrevious),
@@ -543,7 +546,9 @@ impl<P> WindowHandler<P> {
         };
         let viewport = self.viewport_size();
         match hit_test_chrome(&self.state, viewport, x as f32, y as f32) {
-            Some(ChromeHit::Tab(tab)) => self.apply_action(UiAction::CloseTab { tab }),
+            Some(ChromeHit::Tab(tab)) | Some(ChromeHit::TabClose(tab)) => {
+                self.apply_action(UiAction::CloseTab { tab })
+            }
             Some(ChromeHit::OmniboxSuggestion(index)) => {
                 let suggestion = self.state.daily().omnibox_suggestions.get(index).cloned();
                 let template = self.state.daily().search_engine_template.clone();
@@ -868,7 +873,7 @@ mod tests {
     #[test]
     fn config_defaults_to_transparent_glass() {
         let config = WindowConfig::default();
-        assert_eq!(config.title, "Browser");
+        assert_eq!(config.title, "Daisy");
         assert_eq!(config.width, 1280);
         assert_eq!(config.height, 800);
         assert!(config.transparent);
@@ -943,6 +948,14 @@ mod tests {
             chrome_control_action(ChromeHit::Tab(tab), None),
             Some(UiAction::ActivateTab { tab })
         );
+        assert_eq!(
+            chrome_control_action(ChromeHit::TabClose(tab), None),
+            Some(UiAction::CloseTab { tab })
+        );
+        assert_eq!(
+            chrome_control_action(ChromeHit::ErrorReload, None),
+            Some(UiAction::ReloadCrashedTab)
+        );
 
         let kind = PermissionKind::ClipboardRead;
         assert_eq!(
@@ -1015,6 +1028,39 @@ mod tests {
                     kind: PermissionKind::Download,
                     allow: true,
                 },
+                UiAction::ReloadCrashedTab,
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_close_and_error_reload_clicks_route_to_actions() {
+        let mut state = UiState::new();
+        let first = state.open_tab(None);
+        let second = state.open_tab(None);
+        let viewport = Size::new(800.0, 600.0);
+        let (mut handler, transport) = test_handler(state, 800, 600);
+
+        let geometry = chrome_geometry(&handler.state, viewport);
+        let first_close = geometry
+            .tab_close_rects
+            .iter()
+            .find_map(|(tab_id, rect)| (*tab_id == first).then_some(*rect))
+            .unwrap_or_default();
+        assert!(first_close.width > 0.0);
+        click_center(&mut handler, first_close);
+        // Closing the inactive tab must not activate it first.
+        assert_eq!(handler.state.active_tab_id(), Some(second));
+        assert_eq!(handler.state.tab_count(), 1);
+
+        handler.state.security_mut().load_error = Some("failed".to_owned());
+        let geometry = chrome_geometry(&handler.state, viewport);
+        click_center(&mut handler, geometry.error_reload);
+
+        assert_eq!(
+            transport.actions(),
+            vec![
+                UiAction::CloseTab { tab: first },
                 UiAction::ReloadCrashedTab,
             ]
         );

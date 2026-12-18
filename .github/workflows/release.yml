@@ -18,14 +18,14 @@ jobs:
         include:
           - os: ubuntu-latest
             target_name: linux-x86_64
-            artifact_base: browser-linux-x86_64
+            artifact_base: daisy-linux-x86_64
             archive_ext: tar.gz
-            binary_name: browser
+            binary_name: daisy
           - os: windows-latest
             target_name: windows-x86_64
-            artifact_base: browser-windows-x86_64
+            artifact_base: daisy-windows-x86_64
             archive_ext: zip
-            binary_name: browser.exe
+            binary_name: daisy.exe
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -51,6 +51,8 @@ jobs:
         run: |
           mkdir -p dist/${{ matrix.artifact_base }}
           cp target/release/${{ matrix.binary_name }} dist/${{ matrix.artifact_base }}/${{ matrix.binary_name }}
+          cp packaging/com.afrizal1211.Daisy.desktop dist/${{ matrix.artifact_base }}/
+          cp assets/daisy-logo.png dist/${{ matrix.artifact_base }}/
           tar -czf ${{ matrix.artifact_base }}.${{ matrix.archive_ext }} -C dist ${{ matrix.artifact_base }}
           sha256sum ${{ matrix.artifact_base }}.${{ matrix.archive_ext }} > ${{ matrix.artifact_base }}.${{ matrix.archive_ext }}.sha256
 
@@ -61,6 +63,7 @@ jobs:
           $dest = "dist/${{ matrix.artifact_base }}"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
           Copy-Item "target/release/${{ matrix.binary_name }}" "$dest/${{ matrix.binary_name }}"
+          Copy-Item "assets/daisy-logo.png" "$dest/daisy-logo.png"
           Compress-Archive -Path $dest -DestinationPath "${{ matrix.artifact_base }}.${{ matrix.archive_ext }}" -Force
           $hash = (Get-FileHash -Algorithm SHA256 "${{ matrix.artifact_base }}.${{ matrix.archive_ext }}").Hash.ToLower()
           $line = "$hash  ${{ matrix.artifact_base }}.${{ matrix.archive_ext }}"
