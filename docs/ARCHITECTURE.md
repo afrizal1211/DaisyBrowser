@@ -353,10 +353,9 @@ Phase 0 is contracts and stubs, not a working browser:
   277 MB vs boa 15s / 823 MB; `set_memory_limit`/`set_max_stack_size`
   and an interrupt handler), but `rquickjs` is NOT integrated pending
   a delta re-audit GO plus explicit user confirmation.
-  Still open: directory fsync after rename, the root-cache URL-keyed
-  limitation above, and the SSRF guard's DNS TOCTOU residual
-  (validation on resolved IPs, validated IP not pinned through
-  connect — see Security notes).
+  Still open: directory fsync after rename and the root-cache URL-keyed
+  limitation above. Page-initiated DNS answers are validated and then
+  pinned by the production transport (see Security notes).
 
 ## JavaScript sandbox (Fase 7)
 
@@ -500,9 +499,11 @@ documents process isolation as a separate stretch.
   and IPv4-mapped addresses are rejected — at every redirect hop.
   `UserInitiated` (address-bar/link-click top-level navigation) is
   unchanged, so user-intended loopback/private hosts stay allowed.
-  Residual: DNS TOCTOU — validation runs on resolved IPs, but the
-  validated IP is not pinned through connect, so a rebind between
-  validation and connect remains documented. The tabbed cache
+  DNS answers are validated and then passed to the transport as pinned
+  addresses (`fetch_pinned`/`fetch_stream_pinned`); the production
+  `ReqwestTransport` uses `resolve_to_addrs`, so a rebind between
+  validation and connect is closed for it. Custom transports that ignore
+  the pinned methods retain the old TOCTOU window. The tabbed cache
   (`TabbedNetClient` `ByteLruCache`) stores variants keyed by
   snapshots of the request headers named by `Vary` (max 8 variants
   per URL; `Vary: *` is never stored); the root `NetClient`

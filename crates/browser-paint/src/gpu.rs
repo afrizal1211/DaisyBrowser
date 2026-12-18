@@ -1345,6 +1345,7 @@ impl GpuRenderer {
         font_size: f32,
         scissor: ScissorRect,
         textures: &mut Vec<TextureInstance>,
+        max_textures: usize,
         segments: &mut Vec<Segment>,
         pending: &mut Option<Segment>,
     ) {
@@ -1416,6 +1417,9 @@ impl GpuRenderer {
             };
             if let Some(handle) = entry.handle {
                 if let Some(region) = glyph_atlas.region(handle.get()) {
+                    if textures.len() >= max_textures {
+                        return;
+                    }
                     let left = (cursor_x + entry.xmin as f32).round();
                     let top = (baseline_y - entry.ymin as f32 - entry.height as f32).round();
                     let start = textures.len();
@@ -1493,6 +1497,9 @@ impl GpuRenderer {
         // upload per list and per-segment slices stay consistent within
         // the single submit below. The vectors are reused across frames.
         for command in list.commands() {
+            if staged_instance_bytes(scratch) >= MAX_INSTANCE_BYTES {
+                return Ok(FrameStatus::Skipped);
+            }
             let clip = current_clip(&scratch.clip_stack);
             let scissor = scissor_rect(clip, self.width, self.height);
             match command {
@@ -1596,17 +1603,22 @@ impl GpuRenderer {
                     font_size,
                 } => {
                     #[cfg(feature = "backend-cpu")]
-                    self.stage_text_run(
-                        *x,
-                        *y,
-                        text,
-                        color,
-                        *font_size,
-                        scissor,
-                        &mut scratch.textures,
-                        &mut scratch.segments,
-                        &mut scratch.pending,
-                    );
+                    {
+                        let remaining =
+                            MAX_INSTANCE_BYTES.saturating_sub(staged_instance_bytes(scratch));
+                        self.stage_text_run(
+                            *x,
+                            *y,
+                            text,
+                            color,
+                            *font_size,
+                            scissor,
+                            &mut scratch.textures,
+                            remaining / TEXTURE_STRIDE as usize,
+                            &mut scratch.segments,
+                            &mut scratch.pending,
+                        );
+                    }
                     #[cfg(not(feature = "backend-cpu"))]
                     {
                         let _ = (x, y, text, color, font_size, clip);
@@ -1658,20 +1670,11 @@ impl GpuRenderer {
         }
         flush_segment(&mut scratch.pending, &mut scratch.segments);
 
-        let vertex_bytes = instance_bytes(scratch.quads.len(), QUAD_STRIDE)
-            .and_then(|total| {
-                instance_bytes(scratch.borders.len(), BORDER_STRIDE)
-                    .and_then(|border| total.checked_add(border))
-            })
-            .and_then(|total| {
-                instance_bytes(scratch.textures.len(), TEXTURE_STRIDE)
-                    .and_then(|texture| total.checked_add(texture))
-            })
-            .ok_or_else(|| PaintError::Resource("instance byte size overflow".to_string()))?;
+        let vertex_bytes = staged_instance_bytes(scratch);
         if vertex_bytes > MAX_INSTANCE_BYTES {
-            return Err(PaintError::Resource(format!(
-                "instance budget exceeded: {vertex_bytes} > {MAX_INSTANCE_BYTES}"
-            )));
+            // Page-controlled content must not turn a GPU budget miss into
+            // a fatal browser exit.
+            return Ok(FrameStatus::Skipped);
         }
 
         let mut encoder = self
@@ -1864,6 +1867,13 @@ impl GpuRenderer {
 /// Byte size of `count` instances with `stride`, or None on overflow.
 fn instance_bytes(count: usize, stride: u64) -> Option<usize> {
     usize::try_from(stride).ok()?.checked_mul(count)
+}
+
+fn staged_instance_bytes(scratch: &FrameScratch) -> usize {
+    let quads = instance_bytes(scratch.quads.len(), QUAD_STRIDE).unwrap_or(usize::MAX);
+    let borders = instance_bytes(scratch.borders.len(), BORDER_STRIDE).unwrap_or(usize::MAX);
+    let textures = instance_bytes(scratch.textures.len(), TEXTURE_STRIDE).unwrap_or(usize::MAX);
+    quads.saturating_add(borders).saturating_add(textures)
 }
 
 impl TextureRegistry for GpuRenderer {

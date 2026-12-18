@@ -547,39 +547,76 @@ fn devtools_node_id(line: &str) -> Option<NodeId> {
 /// Returns true for headers whose values must never be rendered.
 ///
 /// Any hyphenated prefix counts (`Set-Cookie`, `Proxy-Authorization`).
-fn is_sensitive_header(name: &str) -> bool {
-    name.trim()
-        .to_ascii_lowercase()
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|part| matches!(part, "authorization" | "cookie"))
+const SENSITIVE_NAMES: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api-key",
+    "api_key",
+    "access_token",
+    "token",
+    "password",
+    "pass",
+    "secret",
+    "key",
+];
+
+/// Finds `name` as a whole token followed by `:` or `=`.
+///
+/// Returns the byte index of the separator in the lower-cased line.
+fn sensitive_separator(lowered: &str, name: &str) -> Option<usize> {
+    let bytes = lowered.as_bytes();
+    let mut start = 0usize;
+    while let Some(offset) = lowered[start..].find(name) {
+        let index = start.saturating_add(offset);
+        let before_ok = index == 0
+            || !(bytes[index - 1].is_ascii_alphanumeric()
+                || matches!(bytes[index - 1], b'-' | b'_'));
+        let mut after = index.saturating_add(name.len());
+        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after = after.saturating_add(1);
+        }
+        if before_ok && matches!(bytes.get(after), Some(b':') | Some(b'=')) {
+            return Some(after);
+        }
+        start = index.saturating_add(name.len());
+    }
+    None
 }
 
-/// Redacts Authorization/Cookie/Set-Cookie values from one network line.
+/// Redacts credential-bearing header/parameter values from one line.
 ///
-/// Returns the display text and whether redaction happened (callers
-/// mark redacted rows). Header names stay readable; values never do.
+/// Returns the display text and whether redaction happened. The prefix
+/// through the separator stays readable; everything after it is hidden.
 fn sanitize_network_line(line: &str) -> (String, bool) {
-    if let Some((name, _value)) = line.split_once(':') {
-        if is_sensitive_header(name) {
-            return (format!("{}: [redacted]", name.trim_end()), true);
-        }
-    }
     let lowered = line.to_ascii_lowercase();
-    // Assignment form (`?authorization=...`) anywhere in the line.
-    for header in ["set-cookie=", "authorization=", "cookie="] {
-        if let Some(index) = lowered.find(header) {
-            let keep = line.get(..index + header.len()).unwrap_or(header);
-            return (format!("{keep}[redacted]"), true);
+    // URL userinfo password (`scheme://user:pass@host`). Over-redacting the
+    // remainder is intentional: the host is not a secret but the line is.
+    if let Some(scheme_end) = lowered.find("://") {
+        let authority_start = scheme_end.saturating_add(3);
+        if let Some(at) = lowered[authority_start..].find('@') {
+            let authority = &lowered[authority_start..authority_start.saturating_add(at)];
+            if let Some(colon) = authority.find(':') {
+                let separator = authority_start.saturating_add(colon);
+                let keep = line.get(..=separator).unwrap_or("");
+                return (format!("{keep} [redacted]"), true);
+            }
         }
     }
-    // Header without a colon: only a leading name is treated as one,
-    // so URLs that merely contain "cookie" stay readable.
+    for name in SENSITIVE_NAMES {
+        if let Some(separator) = sensitive_separator(&lowered, name) {
+            let keep = line.get(..=separator).unwrap_or("");
+            return (format!("{keep} [redacted]"), true);
+        }
+    }
     let trimmed = line.trim_start();
     let lowered_trimmed = trimmed.to_ascii_lowercase();
-    for header in ["set-cookie", "authorization", "cookie"] {
-        if lowered_trimmed.starts_with(header) {
-            let prefix = line.len() - trimmed.len();
-            let keep = line.get(..prefix + header.len()).unwrap_or(header);
+    for name in SENSITIVE_NAMES {
+        if lowered_trimmed.starts_with(name) {
+            let prefix = line.len().saturating_sub(trimmed.len());
+            let keep = line.get(..prefix.saturating_add(name.len())).unwrap_or("");
             return (format!("{keep} [redacted]"), true);
         }
     }
@@ -2343,6 +2380,24 @@ mod tests {
         assert!(redacted);
         assert!(!text.contains("Bearer"));
         assert!(!text.contains("tok"));
+
+        // Header after a URL, alternate header names, and parameter forms.
+        for line in [
+            "GET https://x/ Authorization: Bearer s",
+            "X-Api-Key: abc",
+            "Api-Key: abc",
+            "GET https://x/?api_key=abc",
+            "GET https://x/?token=abc",
+            "GET https://x/?access_token=abc",
+            "GET https://x/?password=abc",
+            "GET https://user:pass@example.com/ 200",
+        ] {
+            let (text, redacted) = sanitize_network_line(line);
+            assert!(redacted, "{line}");
+            assert!(!text.contains("Bearer"), "{line}");
+            assert!(!text.contains("abc"), "{line}");
+            assert!(!text.contains("pass@"), "{line}");
+        }
 
         // A host that merely contains the word stays readable.
         let line = "GET https://cookie.example/ 200";
