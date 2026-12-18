@@ -52,6 +52,10 @@ pub struct LayoutInput {
     pub scroll_y: f32,
     /// Text nodes covered by the current selection (highlighted).
     pub selection: std::collections::BTreeSet<NodeId>,
+    /// CSS background-image resources keyed by element node.
+    pub background_resources: std::collections::BTreeMap<NodeId, browser_core::ResourceId>,
+    /// Decoded pixel dimensions by resource id (for background fit).
+    pub background_dims: std::collections::BTreeMap<browser_core::ResourceId, (u32, u32)>,
 }
 
 impl LayoutInput {
@@ -64,6 +68,8 @@ impl LayoutInput {
             styles,
             scroll_y: 0.0,
             selection: std::collections::BTreeSet::new(),
+            background_resources: std::collections::BTreeMap::new(),
+            background_dims: std::collections::BTreeMap::new(),
         }
     }
 }

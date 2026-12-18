@@ -349,6 +349,38 @@ fn control_box_commands(
     commands
 }
 
+/// Fits a background image into its positioning area per
+/// `background-size`/`background-position` (contain/cover both fit
+/// preserving aspect; cover crops in real engines but painters
+/// here stretch, so both use contain semantics — documented).
+fn background_dest(
+    area: Rect,
+    img_w: f32,
+    img_h: f32,
+    image: &browser_css::BackgroundImage,
+) -> Rect {
+    use browser_css::{BackgroundPosition, BackgroundSize};
+    let (w, h) = match image.size {
+        BackgroundSize::Auto => (img_w.min(area.width), img_h.min(area.height)),
+        BackgroundSize::Contain | BackgroundSize::Cover => {
+            let scale = (area.width / img_w).min(area.height / img_h);
+            (img_w * scale, img_h * scale)
+        }
+    };
+    let offset = |area_len: f32, img_len: f32, pos: BackgroundPosition| -> f32 {
+        match pos {
+            BackgroundPosition::Percent(p) => (area_len - img_len) * (p / 100.0).clamp(0.0, 1.0),
+            BackgroundPosition::Length(px) => px,
+        }
+    };
+    Rect::new(
+        area.x + offset(area.width, w, image.pos_x),
+        area.y + offset(area.height, h, image.pos_y),
+        w.max(0.0),
+        h.max(0.0),
+    )
+}
+
 /// Opaque root/body background used as the canvas color, if any:
 /// the root element wins, then its `body` child.
 fn canvas_background(dom: &dyn DomTree, input: &LayoutInput) -> Option<browser_core::Color> {
@@ -483,7 +515,7 @@ fn emit(
             let Some(style_ref) = input.styles.get(&node) else {
                 return;
             };
-            let mut owned_style = *style_ref;
+            let mut owned_style = style_ref.clone();
             let own_opacity = if owned_style.opacity.is_finite() {
                 owned_style.opacity.clamp(0.0, 1.0)
             } else {
@@ -548,6 +580,32 @@ fn emit(
             }
 
             let (border_widths, border_colors) = effective_border(style, font_px, input.viewport);
+            // CSS background image layer (single layer, no repeat):
+            // first declared layer, fitted into the padding box.
+            if box_visible {
+                if let Some(image) = &style.background_image {
+                    if let Some(resource) = input.background_resources.get(&node) {
+                        if let Some(&(iw, ih)) = input.background_dims.get(resource) {
+                            if iw > 0 && ih > 0 {
+                                let area = Rect::new(
+                                    rect.x + border_widths[3],
+                                    rect.y + border_widths[0],
+                                    (rect.width - border_widths[1] - border_widths[3]).max(0.0),
+                                    (rect.height - border_widths[0] - border_widths[2]).max(0.0),
+                                );
+                                let dest = background_dest(area, iw as f32, ih as f32, image);
+                                if !dest.is_empty() {
+                                    out.push(DisplayCommand::Image {
+                                        dest,
+                                        resource: *resource,
+                                        opacity: effective_opacity,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if box_visible
                 && border_widths.iter().any(|width| *width > 0.0)
                 && border_colors.iter().any(|color| !color.is_transparent())

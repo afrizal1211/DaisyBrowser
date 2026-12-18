@@ -1316,7 +1316,13 @@ impl Worker {
             Arc::new(move |id| img_map.get(&id).copied()),
         );
         let viewport = Size::new(800.0, 600.0);
-        let input = browser_layout::LayoutInput::new(doc.root_id(), viewport, styles.clone());
+        let mut input = browser_layout::LayoutInput::new(doc.root_id(), viewport, styles.clone());
+        input.background_resources = collected.backgrounds.clone();
+        input.background_dims = collected
+            .decoded
+            .iter()
+            .map(|(id, image)| (*id, (image.width, image.height)))
+            .collect();
         if started.elapsed() > std::time::Duration::from_secs(60) {
             failed(
                 self,
@@ -2482,6 +2488,13 @@ impl AppDelegate {
                 browser_layout::LayoutInput::new(doc_guard.root_id(), viewport, styles.clone());
             input.scroll_y = self.scroller.offset();
             input.selection = self.selection.clone();
+            input.background_resources = page.images.backgrounds.clone();
+            input.background_dims = page
+                .images
+                .decoded
+                .iter()
+                .map(|(id, image)| (*id, (image.width, image.height)))
+                .collect();
             let frame = engine.layout(&*doc_guard, &input).ok()?;
             let content_height = frame
                 .tree

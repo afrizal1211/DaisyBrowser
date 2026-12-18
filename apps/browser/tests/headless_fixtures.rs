@@ -615,3 +615,60 @@ fn google_ai_pill_layers_crossfade_without_overlap() {
         "nested opacity:0 text must not paint"
     );
 }
+
+#[test]
+fn css_background_image_emits_image_command() {
+    let Some(html) = fixture("google_components.html") else {
+        return;
+    };
+    let url = Url::parse("file:///fixtures/google_components.html").expect("fixture url");
+    let limits = ResourceLimits::default();
+    let Ok(doc) = Html5Parser::new().parse(&html, Some(url), &limits) else {
+        return;
+    };
+    let parser = StandardCssParser::new();
+    let sheets: Vec<_> = doc
+        .style_blocks()
+        .iter()
+        .filter_map(|block| parser.parse(block, &limits).ok())
+        .collect();
+    let styles: StyleMap = CascadeResolver::new().resolve_tree(
+        &doc,
+        &|id| signature(&doc, id),
+        &sheets,
+        &MediaContext::new(800.0, 600.0),
+    );
+    let bg_nodes = find_by_class(&doc, "bgicon");
+    assert_eq!(bg_nodes.len(), 1);
+    let resource = browser_core::ResourceId::new(999);
+    let mut input = LayoutInput::new(doc.root_id(), Size::new(800.0, 600.0), styles);
+    input.background_resources.insert(bg_nodes[0], resource);
+    input.background_dims.insert(resource, (36, 36));
+    let engine = TaffyLayoutEngine::new();
+    let Ok(frame) = engine.layout(&doc, &input) else {
+        panic!("layout should succeed");
+    };
+    let span_rect = rect_of(&frame, bg_nodes[0]).expect("bgicon box");
+    let image = frame
+        .display_list
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            browser_paint::DisplayCommand::Image {
+                dest,
+                resource: rid,
+                ..
+            } if *rid == resource => Some(*dest),
+            _ => None,
+        })
+        .expect("background image command");
+    assert!(
+        image.x >= span_rect.x
+            && image.y >= span_rect.y
+            && image.right() <= span_rect.right() + 0.5
+            && image.bottom() <= span_rect.bottom() + 0.5
+            && image.width > 0.0
+            && image.width <= span_rect.width + 0.5,
+        "bg image dest {image:?} should fit inside span {span_rect:?}"
+    );
+}

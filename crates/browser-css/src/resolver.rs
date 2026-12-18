@@ -52,6 +52,121 @@ fn parse_svg_paint(value: &str) -> Option<SvgPaint> {
     crate::value::parse_color(trimmed).ok().map(SvgPaint::Color)
 }
 
+/// Extracts the first `url(...)` contents (unquoted) from a value.
+fn extract_url(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let start = lower.find("url(")? + 4;
+    let rest = &value[start..];
+    let close = rest.find(')')?;
+    let inner = rest[..close].trim();
+    let inner = inner
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(inner);
+    let inner = inner.trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_owned())
+    }
+}
+
+fn parse_background_size(value: &str) -> crate::BackgroundSize {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "cover" => crate::BackgroundSize::Cover,
+        "contain" => crate::BackgroundSize::Contain,
+        _ => crate::BackgroundSize::Auto,
+    }
+}
+
+fn parse_position_component(token: &str) -> Option<crate::BackgroundPosition> {
+    let lower = token.trim().to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "left" | "top" => crate::BackgroundPosition::Percent(0.0),
+        "center" => crate::BackgroundPosition::Percent(50.0),
+        "right" | "bottom" => crate::BackgroundPosition::Percent(100.0),
+        _ => {
+            if let Some(pct) = lower.strip_suffix('%') {
+                crate::BackgroundPosition::Percent(pct.trim().parse().ok()?)
+            } else if let Ok(parsed) = crate::value::parse_length_or_calc(token) {
+                match parsed {
+                    crate::LengthValue::Px(px) => crate::BackgroundPosition::Length(px),
+                    crate::LengthValue::Percent(pct) => crate::BackgroundPosition::Percent(pct),
+                    _ => return None,
+                }
+            } else {
+                return None;
+            }
+        }
+    })
+}
+
+fn parse_background_position(
+    value: &str,
+) -> (crate::BackgroundPosition, crate::BackgroundPosition) {
+    use crate::BackgroundPosition::Percent;
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    let parsed: Vec<crate::BackgroundPosition> = tokens
+        .iter()
+        .filter_map(|t| parse_position_component(t))
+        .collect();
+    match parsed.as_slice() {
+        [x] => (*x, Percent(50.0)),
+        [x, y, ..] => (*x, *y),
+        _ => (Percent(0.0), Percent(0.0)),
+    }
+}
+
+fn parse_background_image_value(value: &str) -> Option<crate::BackgroundImage> {
+    if value.trim().eq_ignore_ascii_case("none") {
+        return None;
+    }
+    Some(crate::BackgroundImage {
+        url: extract_url(value)?,
+        size: crate::BackgroundSize::Auto,
+        pos_x: crate::BackgroundPosition::Percent(0.0),
+        pos_y: crate::BackgroundPosition::Percent(0.0),
+    })
+}
+
+/// Parses a `background` shorthand into its (single) image layer:
+/// finds `url(...)`, then reads position/size tokens around it
+/// (`50%/contain`, bare `contain`, position keywords/percentages).
+/// Repeat/color tokens are ignored here (color handled by caller).
+fn parse_background_shorthand(value: &str) -> Option<crate::BackgroundImage> {
+    let url = extract_url(value)?;
+    let lower = value.to_ascii_lowercase();
+    let url_start = lower.find("url(")?;
+    let after = &value[url_start..];
+    let rest = after.split_once(')')?.1;
+    let mut image = crate::BackgroundImage {
+        url,
+        size: crate::BackgroundSize::Auto,
+        pos_x: crate::BackgroundPosition::Percent(0.0),
+        pos_y: crate::BackgroundPosition::Percent(0.0),
+    };
+    let mut position_tokens: Vec<String> = Vec::new();
+    for token in rest.split_whitespace() {
+        if let Some((pos, size)) = token.split_once('/') {
+            if !pos.is_empty() {
+                position_tokens.push(pos.to_owned());
+            }
+            image.size = parse_background_size(size);
+        } else if token.eq_ignore_ascii_case("contain") || token.eq_ignore_ascii_case("cover") {
+            image.size = parse_background_size(token);
+        } else if parse_position_component(token).is_some() {
+            position_tokens.push(token.to_owned());
+        }
+    }
+    if !position_tokens.is_empty() {
+        let (x, y) = parse_background_position(&position_tokens.join(" "));
+        image.pos_x = x;
+        image.pos_y = y;
+    }
+    Some(image)
+}
+
 fn contains_var_function(value: &str) -> bool {
     value
         .as_bytes()
@@ -401,6 +516,22 @@ impl CascadeResolver {
                     style.color = parsed;
                 }
             }
+            "background-image" => {
+                style.box_declared = true;
+                style.background_image = parse_background_image_value(value);
+            }
+            "background-size" => {
+                if let Some(image) = &mut style.background_image {
+                    image.size = parse_background_size(value);
+                }
+            }
+            "background-position" => {
+                if let Some(image) = &mut style.background_image {
+                    let (x, y) = parse_background_position(value);
+                    image.pos_x = x;
+                    image.pos_y = y;
+                }
+            }
             "background" => {
                 style.box_declared = true;
                 // Shorthand: take the first token that parses as a
@@ -413,6 +544,9 @@ impl CascadeResolver {
                 if let Some(color) = parsed {
                     style.background_color = color;
                 }
+                // Shorthand resets the image layer, then applies
+                // any url()/position/size tokens it carries.
+                style.background_image = parse_background_shorthand(value);
             }
             "background-color" => {
                 style.box_declared = true;
@@ -1033,7 +1167,7 @@ impl CascadeResolver {
                             self.ctx,
                             node_budget,
                         );
-                        map.insert(node, computed);
+                        map.insert(node, computed.clone());
                         path.push(signature);
                         for child in self.dom.child_ids(node) {
                             self.visit(
@@ -1579,6 +1713,37 @@ mod tests {
                 inset: false,
             })
         );
+    }
+
+    #[test]
+    fn background_shorthand_extracts_image_layer() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let (_dom, map) = resolve_sample(
+            "#main { background: url(/img/icon.png) 50% / contain no-repeat #123456 }",
+            &ctx,
+        );
+        let style = map.get(&nid(3)).expect("div style");
+        let image = style.background_image.as_ref().expect("background image");
+        assert_eq!(image.url, "/img/icon.png");
+        assert_eq!(image.size, crate::BackgroundSize::Contain);
+        assert_eq!(image.pos_x, crate::BackgroundPosition::Percent(50.0));
+        assert_eq!(
+            style.background_color,
+            Color::from_rgba(0x12, 0x34, 0x56, 255)
+        );
+        assert!(style.box_declared);
+
+        let (_dom, map) = resolve_sample(
+            "#main { background-image: url(/a.png); background-position: right bottom }",
+            &ctx,
+        );
+        let image = map
+            .get(&nid(3))
+            .and_then(|style| style.background_image.as_ref())
+            .expect("longhand image");
+        assert_eq!(image.url, "/a.png");
+        assert_eq!(image.pos_x, crate::BackgroundPosition::Percent(100.0));
+        assert_eq!(image.pos_y, crate::BackgroundPosition::Percent(100.0));
     }
 
     #[test]
