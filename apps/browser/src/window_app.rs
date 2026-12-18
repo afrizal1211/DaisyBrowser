@@ -1940,17 +1940,22 @@ impl WindowDelegate for AppDelegate {
                 mutated: Arc::clone(&mutated),
                 storage: self.storage_hub.for_tab(tab, self.js_client.tab_mode(tab)),
             };
-            if let Ok(mut engine) = engine_arc.lock() {
-                match engine.tick_timers(now_ms_pub(), Box::new(host)) {
-                    Ok(()) => {
-                        if mutated.load(Ordering::Relaxed) {
-                            if let Some(page) = self.pages.get_mut(&tab) {
-                                page.js_dirty = true;
-                            }
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Ok(mut engine) = engine_arc.lock() {
+                    return engine.tick_timers(now_ms_pub(), Box::new(host));
+                }
+                Ok(())
+            }));
+            match outcome {
+                Ok(Ok(())) => {
+                    if mutated.load(Ordering::Relaxed) {
+                        if let Some(page) = self.pages.get_mut(&tab) {
+                            page.js_dirty = true;
                         }
                     }
-                    Err(err) => eprintln!("browser: js tick error: {err}"),
                 }
+                Ok(Err(err)) => eprintln!("browser: js tick error: {err}"),
+                Err(_) => eprintln!("browser: js tick panic contained"),
             }
         }
     }

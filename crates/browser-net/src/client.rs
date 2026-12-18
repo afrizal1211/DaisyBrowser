@@ -351,8 +351,16 @@ impl TabbedNetClient {
     /// its own RAM-only [`ByteLruCache`] (never the shared cache), so
     /// closing it discards everything it fetched.
     pub fn open_tab(&self, tab: TabId, mode: TabMode) {
-        if let Ok(mut modes) = self.tab_modes.lock() {
-            modes.insert(tab, mode);
+        let previous = match self.tab_modes.lock() {
+            Ok(mut modes) => modes.insert(tab, mode).unwrap_or_default(),
+            Err(_) => TabMode::Normal,
+        };
+        // A mode switch must not carry cookies across the boundary:
+        // normal-mode cookies would otherwise be sent by a private
+        // tab (and vice versa), defeating the isolation. Unregistered
+        // tabs read as Normal, matching `tab_mode`.
+        if previous != mode {
+            let _removed = self.jars.remove_tab(tab);
         }
         match mode {
             TabMode::Private => {
@@ -1889,5 +1897,33 @@ mod tests {
             &result,
             Err(NetError::Transport(message)) if message.contains("connect-src")
         ));
+    }
+
+    #[tokio::test]
+    async fn mode_switch_clears_tab_cookies() {
+        let Some(set_cookie) = raw(
+            200,
+            vec![("Set-Cookie".to_owned(), "sid=secret; Path=/".to_owned())],
+            Vec::new(),
+            "https://example.com/set",
+        ) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![set_cookie]));
+        let client = TabbedNetClient::new(transport, ResourceLimits::default());
+        let tab = TabId::new(9);
+        let (Some(set_url), Some(page)) = (
+            parse_url("https://example.com/set"),
+            parse_url("https://example.com/page"),
+        ) else {
+            return;
+        };
+        assert!(client
+            .fetch_for_tab(tab, &FetchRequest::get(set_url))
+            .await
+            .is_ok());
+        assert!(client.jars.header_for(tab, &page).contains("sid=secret"));
+        client.open_tab(tab, TabMode::Private);
+        assert_eq!(client.jars.header_for(tab, &page), "");
     }
 }

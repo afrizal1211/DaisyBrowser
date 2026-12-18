@@ -364,12 +364,19 @@ fn host_source_matches(source: &HostSource<'_>, url: &Url) -> bool {
         }
     }
     if let Some(path) = source.path.filter(|path| !path.is_empty()) {
+        // `parse_host_source` splits at the first '/', so `path` has
+        // no leading slash; URL paths always start with one.
+        let expected = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
         let url_path = url.path();
-        if path.ends_with('/') {
-            if !url_path.starts_with(path) {
+        if expected.ends_with('/') {
+            if !url_path.starts_with(&expected) {
                 return false;
             }
-        } else if url_path != path {
+        } else if url_path != expected {
             return false;
         }
     }
@@ -621,5 +628,18 @@ mod tests {
         let policies = single("frame-ancestors https://parent.test");
         let checker = CspChecker::new(&policies, &doc);
         assert!(checker.allows_frame_ancestor(&parent));
+    }
+
+    #[test]
+    fn host_source_path_prefix_matches_with_leading_slash() {
+        let Some(origin) = origin("https://site.test") else {
+            return;
+        };
+        let policies = single("img-src https://example.com/images/");
+        let checker = CspChecker::new(&policies, &origin);
+        let inside = parse("https://example.com/images/cat.png");
+        let outside = parse("https://example.com/other/cat.png");
+        assert!(inside.is_some_and(|url| checker.allows_image(&url)));
+        assert!(outside.is_some_and(|url| !checker.allows_image(&url)));
     }
 }
