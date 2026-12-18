@@ -21,11 +21,11 @@ window = [
 browser-core = { path = "../../crates/browser-core" }
 browser-css = { path = "../../crates/browser-css" }
 browser-dom = { path = "../../crates/browser-dom" }
-browser-js = { version = "0.4.0", path = "../../crates/browser-js" }
-browser-layout = { version = "0.4.0", path = "../../crates/browser-layout" }
-browser-net = { version = "0.4.0", path = "../../crates/browser-net" }
+browser-js = { version = "1.0.0", path = "../../crates/browser-js" }
+browser-layout = { version = "1.0.0", path = "../../crates/browser-layout" }
+browser-net = { version = "1.0.0", path = "../../crates/browser-net" }
 browser-paint = { path = "../../crates/browser-paint", default-features = false }
-browser-storage = { version = "0.4.0", path = "../../crates/browser-storage" }
+browser-storage = { version = "1.0.0", path = "../../crates/browser-storage" }
 browser-ui = { path = "../../crates/browser-ui", default-features = false }
 raw-window-handle = { version = "0.6.2", optional = true }
 softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "x11", "wayland-dlopen", "x11-dlopen"], optional = true }
