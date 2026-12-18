@@ -487,6 +487,37 @@ fn google_components_paint_and_flow_invariants() {
         "AI content escapes button: icon {icon_rect:?} label {label_rect:?} in {ai_rect:?}"
     );
 
+    // Language line: space before the first anchor is preserved
+    // (trailing whitespace of the preceding text leaf).
+    let langs_id = langs[0];
+    let mut text_leaf_rect = None;
+    let mut stack = vec![langs_id];
+    while let Some(id) = stack.pop() {
+        if let Some(node) = doc.node(id) {
+            if let NodePayload::Text(text) = &node.payload {
+                if text.contains("bahasa") {
+                    text_leaf_rect = rect_of(&frame, id);
+                }
+            }
+        }
+        stack.extend(doc.child_ids(id));
+    }
+    let text_rect = text_leaf_rect.expect("language text leaf box");
+    // The text leaf box includes its trailing-space advance
+    // (trimmed text alone measures ~201.7px at 14px here), so the
+    // painted trimmed run ends before the box edge and the anchor
+    // starts right at that edge: adjacent boxes, no overlap, and
+    // the box is wider than the trimmed text alone.
+    assert!(
+        (english.x - text_rect.right()).abs() <= 0.6,
+        "first anchor must sit flush after the text leaf: text {text_rect:?} anchor {english:?}"
+    );
+    assert!(
+        text_rect.width >= 203.0,
+        "text leaf box {} should include trailing-space advance beyond trimmed ~201.7px",
+        text_rect.width
+    );
+
     // (f) flex-basis percentages honor the container width even
     // when item text is far wider than its basis (min-content is
     // the longest word, not the unwrapped line).
