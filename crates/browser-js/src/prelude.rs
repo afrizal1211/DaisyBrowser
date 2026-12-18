@@ -561,6 +561,92 @@ globalThis.HTMLAnchorElement = class HTMLAnchorElement extends HTMLElement {};
 globalThis.HTMLImageElement = class HTMLImageElement extends HTMLElement {};
 globalThis.HTMLFormElement = class HTMLFormElement extends HTMLElement {};
 globalThis.SVGElement = class SVGElement extends Element {};
+globalThis.fetch = function (input, init) {
+  init = init || {};
+  var headers = [];
+  var h = init.headers;
+  if (h) {
+    if (Array.isArray(h)) { for (var p of h) headers.push([String(p[0]), String(p[1])]); }
+    else if (typeof h.forEach === "function" && typeof h.get === "function") { h.forEach(function (v, k) { headers.push([k, v]); }); }
+    else { for (var k of Object.keys(h)) headers.push([k, String(h[k])]); }
+  }
+  var body = null;
+  if (init.body != null) {
+    if (typeof init.body === "string") body = init.body;
+    else if (typeof URLSearchParams !== "undefined" && init.body instanceof URLSearchParams) body = init.body.toString();
+    else if (typeof FormData !== "undefined" && init.body instanceof FormData) {
+      var usp = new URLSearchParams();
+      init.body.forEach(function (v, k) { usp.append(k, String(v)); });
+      body = usp.toString();
+    }
+  }
+  return __daisyFetch(String(input), String(init.method || "GET").toUpperCase(), headers, body);
+};
+globalThis.XMLHttpRequest = class XMLHttpRequest {
+  constructor() {
+    this.readyState = 0; this.status = 0; this.statusText = "";
+    this.responseText = ""; this.responseURL = ""; this.timeout = 0;
+    this.withCredentials = false; this.responseType = "";
+    this.onreadystatechange = null; this.onload = null;
+    this.onerror = null; this.onabort = null; this.onloadend = null;
+    this._method = "GET"; this._url = ""; this._headers = [];
+    this._respHeaders = null; this._aborted = false;
+    Object.defineProperty(this, "response", { get: function () {
+      if (this.responseType === "json") { try { return JSON.parse(this.responseText); } catch (e) { return null; } }
+      return this.responseText;
+    } });
+  }
+  _fire(name) { var fn = this[name]; if (typeof fn === "function") fn.call(this); }
+  open(method, url) {
+    this._method = String(method || "GET").toUpperCase(); this._url = String(url);
+    this._aborted = false; this.readyState = 1; this._fire("onreadystatechange");
+  }
+  setRequestHeader(name, value) { this._headers.push([String(name), String(value)]); }
+  getResponseHeader(name) {
+    if (!this._respHeaders) return null;
+    var v = this._respHeaders[String(name).toLowerCase()];
+    return v === undefined ? null : v;
+  }
+  getAllResponseHeaders() {
+    if (!this._respHeaders) return "";
+    var self = this;
+    return Object.keys(this._respHeaders).map(function (k) { return k + ": " + self._respHeaders[k]; }).join("\r\n");
+  }
+  abort() {
+    this._aborted = true; this.readyState = 4;
+    this._fire("onabort"); this._fire("onloadend");
+  }
+  send(body) {
+    var self = this;
+    var hdrs = {};
+    for (var p of this._headers) hdrs[p[0]] = p[1];
+    var init = { method: this._method, headers: hdrs };
+    if (body != null) init.body = typeof body === "string" ? body : String(body);
+    fetch(this._url, init).then(function (resp) {
+      return resp.text().then(function (text) {
+        if (self._aborted) return;
+        self.status = resp.status; self.responseURL = resp.url;
+        self._respHeaders = resp.headers;
+        self.responseText = text; self.readyState = 4;
+        self._fire("onreadystatechange");
+        self._fire("onload");
+        self._fire("onloadend");
+      });
+    }).catch(function () {
+      if (self._aborted) return;
+      self.readyState = 4;
+      self._fire("onreadystatechange");
+      self._fire("onerror");
+      self._fire("onloadend");
+    });
+  }
+};
+XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1;
+XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3;
+XMLHttpRequest.DONE = 4;
+XMLHttpRequest.prototype.UNSENT = 0; XMLHttpRequest.prototype.OPENED = 1;
+XMLHttpRequest.prototype.HEADERS_RECEIVED = 2; XMLHttpRequest.prototype.LOADING = 3;
+XMLHttpRequest.prototype.DONE = 4;
 "##;
 
 pub(crate) struct TimerEntry {
@@ -735,7 +821,27 @@ fn fetch_impl<'js>(
     shared: &Rc<Mutex<Shared>>,
     limits: JsLimits,
     raw_url: &str,
+    method: &str,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
 ) -> Result<Promise<'js>, rquickjs::Error> {
+    // Bound method/headers/body before any host work (script input).
+    let method_ok = !method.is_empty()
+        && method.len() <= 32
+        && method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!-#$%&'*+.^_`|~".contains(&b));
+    if !method_ok {
+        return rejected_promise(ctx, "invalid fetch method");
+    }
+    if body.as_ref().is_some_and(|bytes| bytes.len() > 1_048_576) {
+        return rejected_promise(ctx, "fetch body too large");
+    }
+    let headers: Vec<(String, String)> = headers
+        .into_iter()
+        .filter(|(name, value)| name.len() <= 128 && value.len() <= 8192)
+        .take(64)
+        .collect();
     let (id, origin, parsed) = {
         let mut guard = lock_shared(shared);
         if guard.fetch_count_this_turn >= limits.max_pending_fetches
@@ -779,7 +885,7 @@ fn fetch_impl<'js>(
             ),
         );
         match guard.host.as_mut() {
-            Some(host) => host.request_fetch(id, parsed, &origin),
+            Some(host) => host.request_fetch_full(id, parsed, &origin, method, headers, body),
             None => Err(JsHostError {
                 message: "no host".to_owned(),
             }),
@@ -1917,11 +2023,34 @@ fn install_inner<'js>(
     globals.set("clearInterval", clear)?;
     let shared_fetch = Rc::clone(&shared);
     globals.set(
-        "fetch",
+        "__daisyFetch",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, url: String| -> Result<Value<'js>, rquickjs::Error> {
-                match fetch_impl(&ctx, &shared_fetch, limits, &url) {
+            move |ctx: Ctx<'js>,
+                  url: String,
+                  method: String,
+                  headers: Vec<Vec<String>>,
+                  body: Opt<String>|
+                  -> Result<Value<'js>, rquickjs::Error> {
+                let pairs: Vec<(String, String)> = headers
+                    .into_iter()
+                    .filter_map(|pair| {
+                        let mut iter = pair.into_iter();
+                        match (iter.next(), iter.next()) {
+                            (Some(name), Some(value)) => Some((name, value)),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                match fetch_impl(
+                    &ctx,
+                    &shared_fetch,
+                    limits,
+                    &url,
+                    &method,
+                    pairs,
+                    body.0.map(String::into_bytes),
+                ) {
                     Ok(promise) => Ok(promise.into_value()),
                     Err(error) => Err(error),
                 }

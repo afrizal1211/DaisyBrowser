@@ -1639,6 +1639,28 @@ mod tests {
     }
 
     #[test]
+    fn xhr_loads_same_origin_text() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        match eval_with(
+            &mut engine,
+            &state,
+            "var x = new XMLHttpRequest(); \
+             x.open('GET', '/data'); \
+             x.onload = function() { \
+               document.querySelector('p').textContent = x.status + ':' + x.responseText; \
+             }; \
+             x.send();",
+        ) {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        assert_eq!(p_text(&state), "200:hello");
+    }
+
+    #[test]
     fn cross_origin_fetch_is_rejected_before_host() {
         let Some(mut engine) = make_engine() else {
             return;
