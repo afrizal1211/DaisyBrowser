@@ -21,7 +21,7 @@ use crate::{
 
 const MAX_CACHED_SELECTORS: usize = 4096;
 /// Rough selector-matching work allowed for one `resolve_tree` call.
-const MATCH_WORK_BUDGET: usize = 50_000_000;
+const MATCH_WORK_BUDGET: usize = 500_000_000;
 
 /// Cascade rank for one declaration; higher wins.
 ///
@@ -589,28 +589,49 @@ impl CascadeResolver {
                 if budget.get() == 0 {
                     break;
                 }
-                let cost = rule.selector.len().saturating_add(ancestors.len()).max(1);
-                budget.set(budget.get().saturating_sub(cost));
                 let rule_order = counter;
                 counter = counter.saturating_add(1);
                 if !rule.media.matches(ctx) {
                     continue;
                 }
-                let matched = if rule.selector.contains(',') {
-                    crate::selector::matches_selector(&rule.selector, element, ancestors)
+                let complex = if rule.selector.contains(',') {
+                    None
                 } else {
-                    match self.cached_complex(&rule.selector) {
-                        Some(complex) => {
-                            crate::selector::matches_complex(&complex, element, ancestors)
-                        }
-                        None => {
-                            crate::selector::matches_selector(&rule.selector, element, ancestors)
-                        }
-                    }
+                    self.cached_complex(&rule.selector)
+                };
+                let compounds = match &complex {
+                    Some(complex) => complex.compound_count(),
+                    None => rule
+                        .selector
+                        .split(',')
+                        .map(|part| part.split_whitespace().count().max(1))
+                        .sum::<usize>()
+                        .max(1),
+                };
+                let match_cost = compounds
+                    .saturating_mul(ancestors.len().saturating_add(1))
+                    .max(1);
+                if budget.get() < match_cost {
+                    break;
+                }
+                budget.set(budget.get() - match_cost);
+                let matched = match complex {
+                    Some(complex) => crate::selector::matches_complex(&complex, element, ancestors),
+                    None => crate::selector::matches_selector(&rule.selector, element, ancestors),
                 };
                 if !matched {
                     continue;
                 }
+                let declaration_cost = rule.declarations.iter().fold(0usize, |total, decl| {
+                    total
+                        .saturating_add(decl.property.len())
+                        .saturating_add(decl.value.len())
+                        .saturating_add(8)
+                });
+                if budget.get() < declaration_cost {
+                    break;
+                }
+                budget.set(budget.get() - declaration_cost);
                 for declaration in &rule.declarations {
                     for expanded in crate::value::expand_declaration(declaration) {
                         let (value, important) = crate::value::split_important(&expanded.value);

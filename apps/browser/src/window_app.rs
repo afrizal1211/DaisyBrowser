@@ -56,6 +56,12 @@ struct WorkerTab {
     index: usize,
 }
 
+type JsQueues = (
+    Arc<Mutex<VecDeque<JsFetchResult>>>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<String>>>,
+);
+
 struct HibernatedTab {
     url: Url,
     title: String,
@@ -844,10 +850,9 @@ impl Worker {
         base: &Url,
         tab: TabId,
         token: &CancellationToken,
-        pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
-        devtools_console: Arc<Mutex<Vec<String>>>,
-        devtools_network: Arc<Mutex<Vec<String>>>,
+        queues: JsQueues,
     ) -> Option<Arc<Mutex<QuickJsEngine>>> {
+        let (pending, devtools_console, devtools_network) = queues;
         let scripts = {
             let doc = match doc_arc.lock() {
                 Ok(guard) => guard,
@@ -980,9 +985,11 @@ impl Worker {
             &final_url,
             tab,
             &script_token,
-            Arc::clone(&js_pending),
-            Arc::clone(&devtools_console),
-            Arc::clone(&devtools_network),
+            (
+                Arc::clone(&js_pending),
+                Arc::clone(&devtools_console),
+                Arc::clone(&devtools_network),
+            ),
         );
         self.current_cancel = None;
         let doc = match Arc::try_unwrap(doc_arc) {
@@ -2396,13 +2403,6 @@ impl WindowDelegate for AppDelegate {
                     self.current_tab = None;
                 }
                 self.sync_security_from_active_tab(state);
-            }
-            UiAction::NewTab { .. } => {
-                if self.private_next.load(Ordering::Relaxed) {
-                    if let Some(tab) = state.active_tab_id() {
-                        self.private_tabs.insert(tab);
-                    }
-                }
             }
             UiAction::ToggleBlocker => {
                 let enabled = state.security().blocker_enabled;
