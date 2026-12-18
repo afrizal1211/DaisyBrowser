@@ -61,6 +61,15 @@ enum WorkerCommand {
     ActivateTab {
         tab: TabId,
     },
+    Download {
+        url: Url,
+        filename: Option<String>,
+    },
+    DownloadConfirmed {
+        tab: TabId,
+        url: Url,
+        filename: String,
+    },
     Shutdown,
 }
 
@@ -123,6 +132,84 @@ fn now_ms_pub() -> u64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(elapsed) => u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         Err(_) => 0,
+    }
+}
+
+/// Forwards download lifecycle events to the UI thread as
+/// status-bar lines. `try_send` keeps the observer non-blocking
+/// (the net engine requires cheap sinks); a full channel drops
+/// progress ticks, never the completion line if it fits later.
+struct DownloadForwarder {
+    tx: BoundedSender<NavEvent>,
+    tab: TabId,
+}
+
+impl browser_core::DownloadObserver for DownloadForwarder {
+    fn on_event(&mut self, event: &browser_core::DownloadEvent) {
+        use browser_core::DownloadEvent;
+        let send = |message: String| {
+            let _ = self.tx.try_send(NavEvent::DownloadProgress {
+                tab: self.tab,
+                message,
+            });
+        };
+        match event {
+            DownloadEvent::Started { path, .. } => {
+                send(format!("Downloading {}", file_name_of(path)));
+            }
+            DownloadEvent::Progress(progress) => {
+                send(format_download_progress(
+                    progress.downloaded,
+                    progress.total,
+                ));
+            }
+            DownloadEvent::Completed { path, .. } => {
+                let _ = self.tx.try_send(NavEvent::DownloadFinished {
+                    tab: self.tab,
+                    message: format!("Downloaded to {path}"),
+                });
+            }
+            DownloadEvent::Cancelled { .. } => {
+                let _ = self.tx.try_send(NavEvent::DownloadFinished {
+                    tab: self.tab,
+                    message: "Download cancelled".to_owned(),
+                });
+            }
+            DownloadEvent::Failed { message, .. } => {
+                let _ = self.tx.try_send(NavEvent::DownloadFinished {
+                    tab: self.tab,
+                    message: format!("Download failed: {message}"),
+                });
+            }
+        }
+    }
+}
+
+fn file_name_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+fn format_download_progress(downloaded: u64, total: Option<u64>) -> String {
+    match total {
+        Some(total) if total > 0 => {
+            format!("Downloading {} / {} bytes", downloaded, total)
+        }
+        _ => format!("Downloading {} bytes", downloaded),
+    }
+}
+
+/// `~/Downloads` (created by the download engine on demand);
+/// falls back to the working directory without a HOME.
+fn download_directory() -> String {
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => std::path::Path::new(&home)
+            .join("Downloads")
+            .to_string_lossy()
+            .into_owned(),
+        _ => ".".to_owned(),
     }
 }
 
@@ -679,6 +766,9 @@ impl JsHost for AppJsHost {
     }
 }
 
+/// Fetched document: body, final URL, status, response headers.
+type FetchedPage = Result<(Vec<u8>, Url, u16, Vec<(String, String)>), String>;
+
 struct Worker {
     tabs: BTreeMap<TabId, WorkerTab>,
     active: Option<TabId>,
@@ -709,11 +799,43 @@ impl Worker {
         let _ = self.event_tx.blocking_send(event);
     }
 
-    fn fetch_url(&self, tab: TabId, url: &Url) -> Result<(Vec<u8>, Url, u16), String> {
+    /// Runs an approved download on the worker runtime, forwarding
+    /// throttled progress to the UI thread as status-bar lines.
+    fn run_download(&mut self, tab: TabId, url: &Url, filename: &str) {
+        if url.scheme() != "http" && url.scheme() != "https" {
+            self.send_event(NavEvent::DownloadFinished {
+                tab,
+                message: format!("Download failed: unsupported URL scheme: {}", url.scheme()),
+            });
+            return;
+        }
+        let directory = download_directory();
+        let request = browser_core::DownloadRequest {
+            url: url.clone(),
+            suggested_name: browser_core::sanitize_download_filename(filename),
+            directory,
+        };
+        let token = CancellationToken::new();
+        self.current_cancel = Some((tab, token.clone()));
+        let mut observer = DownloadForwarder {
+            tx: self.event_tx.clone(),
+            tab,
+        };
+        let client = Arc::clone(&self.client);
+        let result =
+            self.runtime
+                .block_on(client.download_for_tab(tab, &request, &mut observer, &token));
+        self.current_cancel = None;
+        // download_loop emits Completed itself on success; errors are
+        // emitted by download_for_tab_ctx. Nothing else to forward.
+        let _ = result;
+    }
+
+    fn fetch_url(&self, tab: TabId, url: &Url) -> FetchedPage {
         if url.scheme() == "file" {
             let path = resolve_local_path(url)?;
             let bytes = super::read_bounded_bytes(&path, self.limits.max_response_bytes)?;
-            return Ok((bytes, url.clone(), 200));
+            return Ok((bytes, url.clone(), 200, Vec::new()));
         }
         if url.scheme() == "http" || url.scheme() == "https" {
             let request = browser_core::FetchRequest::get(url.clone());
@@ -721,7 +843,12 @@ impl Worker {
                 .runtime
                 .block_on(self.client.fetch_for_tab(tab, &request))
                 .map_err(|err| err.to_string())?;
-            return Ok((response.body, response.final_url, response.status));
+            return Ok((
+                response.body,
+                response.final_url,
+                response.status,
+                response.headers,
+            ));
         }
         Err(format!("unsupported URL scheme: {}", url.scheme()))
     }
@@ -760,11 +887,7 @@ impl Worker {
     /// every 10ms so a queued `StopActive` cancels the token and aborts
     /// the task; other commands received mid-flight are stashed in
     /// `pending` and processed after this navigation settles.
-    fn fetch_remote_cancellable(
-        &mut self,
-        tab: TabId,
-        url: &Url,
-    ) -> Result<(Vec<u8>, Url, u16), String> {
+    fn fetch_remote_cancellable(&mut self, tab: TabId, url: &Url) -> FetchedPage {
         let token = CancellationToken::new();
         self.current_cancel = Some((tab, token.clone()));
         let client = Arc::clone(&self.client);
@@ -786,7 +909,12 @@ impl Worker {
                 self.current_cancel = None;
                 let joined = self.runtime.block_on(handle);
                 return match joined {
-                    Ok(Ok(response)) => Ok((response.body, response.final_url, response.status)),
+                    Ok(Ok(response)) => Ok((
+                        response.body,
+                        response.final_url,
+                        response.status,
+                        response.headers,
+                    )),
                     Ok(Err(err)) => Err(err.to_string()),
                     Err(join_err) => Err(format!("fetch task ended: {join_err}")),
                 };
@@ -1047,7 +1175,7 @@ impl Worker {
         } else {
             self.fetch_url(tab, &url)
         };
-        let (bytes, final_url, status) = match fetched {
+        let (bytes, final_url, status, headers) = match fetched {
             Ok(fetched) => fetched,
             Err(message) => {
                 failed(self, message);
@@ -1060,6 +1188,31 @@ impl Worker {
                 "navigation deadline exceeded before parsing".to_owned(),
             );
             return;
+        }
+        // Downloadable response (attachment disposition or a
+        // non-HTML content type): ask permission instead of
+        // parsing binary garbage as markup. The current page and
+        // history stay untouched; Finished clears the spinner.
+        {
+            let content_type = header_value(&headers, "content-type");
+            let disposition = header_value(&headers, "content-disposition");
+            if is_download_response(content_type.as_deref(), disposition.as_deref()) {
+                let filename = disposition
+                    .as_deref()
+                    .and_then(disposition_filename)
+                    .or_else(|| url_last_segment(&final_url))
+                    .unwrap_or_else(|| "download".to_owned());
+                self.send_event(NavEvent::DownloadRequested {
+                    tab,
+                    url: final_url.clone(),
+                    filename,
+                });
+                self.send_event(NavEvent::Finished {
+                    tab,
+                    url: final_url,
+                });
+                return;
+            }
         }
         let html = String::from_utf8_lossy(&bytes).into_owned();
         let doc = match browser_dom::Html5Parser::new().parse(
@@ -1362,6 +1515,21 @@ fn worker_loop(
                 worker.register_tab(tab);
                 worker.active = Some(tab);
             }
+            WorkerCommand::Download { url, filename } => {
+                let tab = worker.active_tab();
+                let name = filename
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| url_last_segment(&url))
+                    .unwrap_or_else(|| "download".to_owned());
+                worker.send_event(NavEvent::DownloadRequested {
+                    tab,
+                    url,
+                    filename: name,
+                });
+            }
+            WorkerCommand::DownloadConfirmed { tab, url, filename } => {
+                worker.run_download(tab, &url, &filename);
+            }
         }));
         if outcome.is_err() {
             if let Some((_, token)) = &worker.current_cancel {
@@ -1415,6 +1583,17 @@ impl NavTransport for ChannelNavTransport {
             UiAction::GoBack => self.send(WorkerCommand::GoBackActive),
             UiAction::GoForward => self.send(WorkerCommand::GoForwardActive),
             UiAction::Reload => self.send(WorkerCommand::ReloadActive),
+            UiAction::Download { url, filename } => self.send(WorkerCommand::Download {
+                url: url.clone(),
+                filename: filename.clone(),
+            }),
+            UiAction::DownloadConfirmed { tab, url, filename } => {
+                self.send(WorkerCommand::DownloadConfirmed {
+                    tab: *tab,
+                    url: url.clone(),
+                    filename: filename.clone(),
+                })
+            }
             UiAction::Stop => self.send(WorkerCommand::StopActive),
             UiAction::NewTab { tab, url } => self.send(WorkerCommand::NewTab {
                 tab: *tab,
@@ -1734,6 +1913,146 @@ fn file_navigation_allowed(document_url: &Url, target: &Url) -> bool {
     target.scheme() != "file" || document_url.scheme() == "file"
 }
 
+/// First value of a response header, matched case-insensitively.
+fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+}
+
+/// True when a document response should download instead of
+/// rendering: an `attachment` disposition, or a content type that
+/// is not HTML/text and not absent (absent keeps legacy parsing).
+fn is_download_response(content_type: Option<&str>, disposition: Option<&str>) -> bool {
+    if let Some(disposition) = disposition {
+        let kind = disposition
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "attachment" {
+            return true;
+        }
+    }
+    let Some(content_type) = content_type else {
+        return false;
+    };
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if essence.is_empty() {
+        return false;
+    }
+    !matches!(
+        essence.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "text/plain"
+            | "application/xml"
+            | "text/xml"
+            | "application/json"
+            | "text/json"
+            | "application/javascript"
+            | "text/javascript"
+            | "application/ecmascript"
+            | "text/css"
+    )
+}
+
+/// Extracts `filename=`/`filename*=` (quoted or bare) from a
+/// Content-Disposition value. Bounded to 200 chars, unquoted;
+/// RFC 5987 charset prefix dropped and percent-decoding applied.
+fn disposition_filename(disposition: &str) -> Option<String> {
+    let lowered = disposition.to_ascii_lowercase();
+    let (start, starred) = match lowered.find("filename*=") {
+        Some(start) => (start, true),
+        None => (lowered.find("filename=")?, false),
+    };
+    let rest = disposition[start..]
+        .split_once('=')
+        .map(|(_, v)| v)
+        .unwrap_or("")
+        .trim();
+    let value = if let Some(quoted) = rest.strip_prefix('"') {
+        quoted.split('"').next().unwrap_or("").to_owned()
+    } else {
+        rest.split(';').next().unwrap_or("").trim().to_owned()
+    };
+    let value = if starred {
+        let tail = value.rsplit('\'').next().unwrap_or(&value).to_owned();
+        percent_decode_bounded(&tail)
+    } else {
+        value
+    };
+    let bounded: String = value.chars().take(200).collect();
+    let bounded = bounded.trim().to_owned();
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(bounded)
+    }
+}
+
+/// Percent-decodes `%XX` sequences (invalid sequences stay literal).
+fn percent_decode_bounded(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let decoded = if bytes[index] == b'%' && index + 2 < bytes.len() {
+            std::str::from_utf8(&bytes[index + 1..index + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        } else {
+            None
+        };
+        match decoded {
+            Some(byte) => {
+                out.push(byte);
+                index += 3;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Last non-empty path segment of a URL (raw, still encoded).
+fn url_last_segment(url: &Url) -> Option<String> {
+    url.path_segments()?
+        .rev()
+        .find(|segment| !segment.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Suggested name from an `<a download>` ancestor, when present:
+/// the attribute value (possibly empty) for any anchor in the
+/// click's ancestor chain carrying a `download` attribute.
+fn resolve_download_attr(doc: &browser_dom::Document, node: NodeId) -> Option<String> {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if let Some(found) = doc.node(id) {
+            if let browser_dom::NodePayload::Element(data) = &found.payload {
+                if data.tag.eq_ignore_ascii_case("a") {
+                    if let Some(value) = data.get_attribute("download") {
+                        return Some(value.to_owned());
+                    }
+                }
+            }
+        }
+        current = doc.parent_id(id);
+    }
+    None
+}
+
 fn resolve_href(doc: &browser_dom::Document, node: NodeId, base: &Url) -> Option<Url> {
     let mut current = Some(node);
     while let Some(id) = current {
@@ -1780,6 +2099,7 @@ struct AppDelegate {
     hibernated: BTreeMap<TabId, HibernatedTab>,
     pending_restore_scroll: Option<(TabId, Url, f32)>,
     pending_handoff: Option<Url>,
+    pending_download: Option<(TabId, Url, String)>,
     handoff_policy: HandoffPolicy,
     site_prefs: BTreeMap<Origin, SitePrefs>,
     worker_pending: BTreeSet<TabId>,
@@ -1829,6 +2149,7 @@ impl AppDelegate {
             hibernated: BTreeMap::new(),
             pending_restore_scroll: None,
             pending_handoff: None,
+            pending_download: None,
             handoff_policy: HandoffPolicy::default(),
             site_prefs: BTreeMap::new(),
             worker_pending: BTreeSet::new(),
@@ -2649,6 +2970,24 @@ impl WindowDelegate for AppDelegate {
         if !file_navigation_allowed(&base_url, &url) {
             return;
         }
+        // `<a download>` (click not prevented above): download
+        // instead of navigating. Suggested name from the attribute.
+        if !click_prevented {
+            if let Some(suggested) = resolve_download_attr(&doc_guard, node) {
+                let filename = if suggested.is_empty() {
+                    None
+                } else {
+                    Some(suggested)
+                };
+                if let Err(err) = self.transport.dispatch(&UiAction::Download {
+                    url: url.clone(),
+                    filename,
+                }) {
+                    eprintln!("browser: download dispatch failed: {err}");
+                }
+                return;
+            }
+        }
         let handoff_scheme = self
             .handoff_policy
             .allowed_schemes
@@ -2922,6 +3261,17 @@ impl WindowDelegate for AppDelegate {
                         }
                     }
                 }
+                if *kind == PermissionKind::Download {
+                    let pending = self.pending_download.take();
+                    if *allow {
+                        if let Some((tab, url, filename)) = pending {
+                            let action = UiAction::DownloadConfirmed { tab, url, filename };
+                            if let Err(err) = self.transport.dispatch(&action) {
+                                eprintln!("browser: download dispatch failed: {err}");
+                            }
+                        }
+                    }
+                }
             }
             UiAction::ReloadCrashedTab => {
                 state.security_mut().tab_crashed = false;
@@ -3163,6 +3513,22 @@ impl WindowDelegate for AppDelegate {
                         state.security_mut().tab_crashed = false;
                     } else {
                         state.security_mut().tab_crashed = true;
+                    }
+                }
+                Ok(NavEvent::DownloadRequested { tab, url, filename }) => {
+                    self.pending_download = Some((tab, url, filename));
+                    if state.security().permission.is_none() {
+                        state.security_mut().permission = Some(PermissionKind::Download);
+                    }
+                }
+                Ok(NavEvent::DownloadProgress { tab, message }) => {
+                    if self.current_tab == Some(tab) {
+                        state.daily_mut().download_status = Some(message);
+                    }
+                }
+                Ok(NavEvent::DownloadFinished { tab, message }) => {
+                    if self.current_tab == Some(tab) {
+                        state.daily_mut().download_status = Some(message);
                     }
                 }
                 Ok(_) => {}
@@ -4213,6 +4579,47 @@ mod stop_regression_tests {
         };
         assert!(is_media_url(&video));
         assert!(!is_media_url(&page));
+    }
+
+    #[test]
+    fn download_response_detection_and_filename_parsing() {
+        assert!(is_download_response(Some("application/pdf"), None));
+        assert!(is_download_response(
+            Some("text/html"),
+            Some("attachment; filename=\"x.zip\"")
+        ));
+        assert!(is_download_response(Some("application/octet-stream"), None));
+        assert!(!is_download_response(
+            Some("text/html; charset=utf-8"),
+            None
+        ));
+        assert!(!is_download_response(Some("text/plain"), None));
+        assert!(!is_download_response(None, None));
+        assert!(!is_download_response(Some(""), Some("inline")));
+
+        assert_eq!(
+            disposition_filename("attachment; filename=\"report 2026.pdf\""),
+            Some("report 2026.pdf".to_owned())
+        );
+        assert_eq!(
+            disposition_filename("attachment; filename=data.bin"),
+            Some("data.bin".to_owned())
+        );
+        assert_eq!(
+            disposition_filename("attachment; filename*=UTF-8''evil.exe"),
+            Some("evil.exe".to_owned())
+        );
+        assert_eq!(disposition_filename("attachment"), None);
+        assert_eq!(disposition_filename("attachment; filename=\"\""), None);
+
+        let Ok(url) = Url::parse("https://example.com/a/b/file.zip?x=1") else {
+            return;
+        };
+        assert_eq!(url_last_segment(&url), Some("file.zip".to_owned()));
+        let Ok(root) = Url::parse("https://example.com/") else {
+            return;
+        };
+        assert_eq!(url_last_segment(&root), None);
     }
 
     #[test]
