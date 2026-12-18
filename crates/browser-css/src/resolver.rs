@@ -4,15 +4,18 @@
 //! author `!important` (2), inline `!important` (3). Within a rank,
 //! higher specificity wins, then later source order wins.
 //!
-//! `border` has no fields on `ComputedStyle` in Fase 2, so border
-//! declarations are parsed by `value::parse_border` but not applied.
+//! Custom properties (`--name`) cascade per element and are expanded in
+//! `var()` references before a value is applied. They are not inherited
+//! because `ComputedStyle` carries no custom-property map.
+
+use std::collections::BTreeMap;
 
 use browser_core::{Color, DomTree, NodeId, NodeKind};
 
 use crate::{
-    AlignItems, BoxSizing, ComputedStyle, Display, ElementSignature, FlexDirection, FontWeight,
-    JustifyContent, LengthValue, MediaContext, Position, Specificity, StyleMap, StyleResolver,
-    Stylesheet, TextAlign,
+    AlignItems, BoxSizing, ComputedStyle, Cursor, Display, ElementSignature, FlexDirection,
+    FontWeight, JustifyContent, LengthValue, MediaContext, Overflow, Position, Specificity,
+    StyleMap, StyleResolver, Stylesheet, TextAlign, TextDecoration, WhiteSpace,
 };
 
 const MAX_CACHED_SELECTORS: usize = 4096;
@@ -181,77 +184,77 @@ impl CascadeResolver {
                 }
             }
             "width" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.width = parsed;
                 }
             }
             "height" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.height = parsed;
                 }
             }
             "top" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.top = parsed;
                 }
             }
             "right" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.right = parsed;
                 }
             }
             "bottom" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.bottom = parsed;
                 }
             }
             "left" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.left = parsed;
                 }
             }
             "font-size" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.font_size = parsed;
                 }
             }
             "margin-top" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.margin[0] = parsed;
                 }
             }
             "margin-right" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.margin[1] = parsed;
                 }
             }
             "margin-bottom" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.margin[2] = parsed;
                 }
             }
             "margin-left" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.margin[3] = parsed;
                 }
             }
             "padding-top" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.padding[0] = parsed;
                 }
             }
             "padding-right" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.padding[1] = parsed;
                 }
             }
             "padding-bottom" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.padding[2] = parsed;
                 }
             }
             "padding-left" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.padding[3] = parsed;
                 }
             }
@@ -270,28 +273,21 @@ impl CascadeResolver {
                     style.opacity = parsed;
                 }
             }
-            "border-width" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
-                    style.border_width = parsed;
-                }
-            }
-            "border-color" => {
-                if let Ok(parsed) = crate::value::parse_color(value) {
-                    style.border_color = parsed;
-                }
-            }
             "border" => {
                 if let Ok(parsed) = crate::value::parse_border(value) {
-                    if parsed.style == "none" || parsed.style == "hidden" {
-                        style.border_width = LengthValue::ZERO;
+                    let width = if parsed.style == "none" || parsed.style == "hidden" {
+                        LengthValue::ZERO
                     } else {
-                        style.border_width = parsed.width;
-                    }
+                        parsed.width
+                    };
+                    style.border_width = width;
                     style.border_color = parsed.color;
+                    style.border_width_sides = [width; 4];
+                    style.border_color_sides = [parsed.color; 4];
                 }
             }
             "gap" | "row-gap" | "column-gap" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.gap = parsed;
                 }
             }
@@ -310,27 +306,205 @@ impl CascadeResolver {
                 }
             }
             "min-width" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.min_width = parsed;
                 }
             }
             "max-width" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.max_width = parsed;
                 }
             }
             "min-height" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.min_height = parsed;
                 }
             }
             "max-height" => {
-                if let Ok(parsed) = LengthValue::parse_length(value) {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
                     style.max_height = parsed;
                 }
             }
-            "overflow" | "overflow-x" | "overflow-y" => {
-                style.overflow_hidden = value.trim().eq_ignore_ascii_case("hidden");
+            "overflow" => {
+                // Two-value syntax keeps the first parseable keyword;
+                // ComputedStyle stores one overflow value for both axes.
+                for token in value.split_whitespace() {
+                    if let Ok(parsed) = Overflow::parse_keyword(token) {
+                        style.overflow = parsed;
+                        style.overflow_hidden = parsed == Overflow::Hidden;
+                        break;
+                    }
+                }
+            }
+            "overflow-x" | "overflow-y" => {
+                for token in value.split_whitespace() {
+                    if let Ok(parsed) = Overflow::parse_keyword(token) {
+                        style.overflow_hidden = parsed == Overflow::Hidden;
+                        if parsed == Overflow::Hidden {
+                            style.overflow = Overflow::Hidden;
+                        }
+                        break;
+                    }
+                }
+            }
+            "z-index" => {
+                let token = value.trim();
+                if token.eq_ignore_ascii_case("auto") {
+                    style.z_index = 0;
+                } else if let Ok(parsed) = token.parse::<i32>() {
+                    style.z_index = parsed;
+                }
+            }
+            "border-width" => {
+                if let Some(sides) = crate::value::expand_four_sides(value) {
+                    for (slot, text) in style.border_width_sides.iter_mut().zip(sides.iter()) {
+                        if let Ok(parsed) = crate::value::parse_length_or_calc(text) {
+                            *slot = parsed;
+                        }
+                    }
+                    style.border_width = style.border_width_sides[0];
+                }
+            }
+            "border-color" => {
+                if let Some(sides) = crate::value::expand_four_sides(value) {
+                    for (slot, text) in style.border_color_sides.iter_mut().zip(sides.iter()) {
+                        if let Ok(parsed) = crate::value::parse_color(text) {
+                            *slot = parsed;
+                        }
+                    }
+                    style.border_color = style.border_color_sides[0];
+                }
+            }
+            "border-top-width" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.border_width_sides[0] = parsed;
+                }
+            }
+            "border-right-width" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.border_width_sides[1] = parsed;
+                }
+            }
+            "border-bottom-width" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.border_width_sides[2] = parsed;
+                }
+            }
+            "border-left-width" => {
+                if let Ok(parsed) = crate::value::parse_length_or_calc(value) {
+                    style.border_width_sides[3] = parsed;
+                }
+            }
+            "border-top-color" => {
+                if let Ok(parsed) = crate::value::parse_color(value) {
+                    style.border_color_sides[0] = parsed;
+                }
+            }
+            "border-right-color" => {
+                if let Ok(parsed) = crate::value::parse_color(value) {
+                    style.border_color_sides[1] = parsed;
+                }
+            }
+            "border-bottom-color" => {
+                if let Ok(parsed) = crate::value::parse_color(value) {
+                    style.border_color_sides[2] = parsed;
+                }
+            }
+            "border-left-color" => {
+                if let Ok(parsed) = crate::value::parse_color(value) {
+                    style.border_color_sides[3] = parsed;
+                }
+            }
+            "border-top" | "border-right" | "border-bottom" | "border-left" => {
+                if let Ok(parsed) = crate::value::parse_border(value) {
+                    let index = match lowered.as_str() {
+                        "border-top" => 0,
+                        "border-right" => 1,
+                        "border-bottom" => 2,
+                        _ => 3,
+                    };
+                    let width = if parsed.style == "none" || parsed.style == "hidden" {
+                        LengthValue::ZERO
+                    } else {
+                        parsed.width
+                    };
+                    style.border_width_sides[index] = width;
+                    style.border_color_sides[index] = parsed.color;
+                }
+            }
+            "border-radius" => {
+                if let Some(corners) = crate::value::parse_border_radius(value) {
+                    style.border_radius = corners;
+                }
+            }
+            "border-top-left-radius" => {
+                if let Some(corners) = crate::value::parse_border_radius(value) {
+                    style.border_radius[0] = corners[0];
+                }
+            }
+            "border-top-right-radius" => {
+                if let Some(corners) = crate::value::parse_border_radius(value) {
+                    style.border_radius[1] = corners[0];
+                }
+            }
+            "border-bottom-right-radius" => {
+                if let Some(corners) = crate::value::parse_border_radius(value) {
+                    style.border_radius[2] = corners[0];
+                }
+            }
+            "border-bottom-left-radius" => {
+                if let Some(corners) = crate::value::parse_border_radius(value) {
+                    style.border_radius[3] = corners[0];
+                }
+            }
+            "box-shadow" => {
+                if value.trim().eq_ignore_ascii_case("none") {
+                    style.box_shadow = None;
+                } else if let Some(parsed) = crate::value::parse_box_shadow(value) {
+                    style.box_shadow = Some(parsed);
+                }
+            }
+            "grid-template-columns" => {
+                if let Some(tracks) = crate::value::parse_grid_template(value) {
+                    let count = tracks.len().min(crate::MAX_GRID_TRACKS);
+                    let mut slots = [crate::GridTrack::Auto; crate::MAX_GRID_TRACKS];
+                    for (slot, track) in slots.iter_mut().zip(tracks.iter().take(count)) {
+                        *slot = *track;
+                    }
+                    style.grid_template_columns = slots;
+                    style.grid_template_column_count = u8::try_from(count).unwrap_or(u8::MAX);
+                }
+            }
+            "grid-template-rows" => {
+                if let Some(tracks) = crate::value::parse_grid_template(value) {
+                    let count = tracks.len().min(crate::MAX_GRID_TRACKS);
+                    let mut slots = [crate::GridTrack::Auto; crate::MAX_GRID_TRACKS];
+                    for (slot, track) in slots.iter_mut().zip(tracks.iter().take(count)) {
+                        *slot = *track;
+                    }
+                    style.grid_template_rows = slots;
+                    style.grid_template_row_count = u8::try_from(count).unwrap_or(u8::MAX);
+                }
+            }
+            "text-decoration" | "text-decoration-line" => {
+                for token in value.split_whitespace() {
+                    if let Ok(parsed) = TextDecoration::parse_keyword(token) {
+                        style.text_decoration = parsed;
+                        break;
+                    }
+                }
+            }
+            "cursor" => {
+                for token in value.split_whitespace() {
+                    if let Ok(parsed) = Cursor::parse_keyword(token) {
+                        style.cursor = parsed;
+                    }
+                }
+            }
+            "white-space" => {
+                if let Ok(parsed) = WhiteSpace::parse_keyword(value) {
+                    style.white_space = parsed;
+                }
             }
             _ => {}
         }
@@ -415,8 +589,24 @@ impl CascadeResolver {
                 .then_with(|| left.order.cmp(&right.order))
                 .then_with(|| left.sequence.cmp(&right.sequence))
         });
+        // Custom properties cascade like normal declarations but are
+        // kept out of ComputedStyle: they are expanded into var()
+        // references below. BTreeMap keeps expansion deterministic.
+        let mut custom: BTreeMap<String, String> = BTreeMap::new();
         for candidate in &candidates {
-            Self::apply_property(style, &candidate.property, &candidate.value);
+            if candidate.property.starts_with("--") {
+                custom.insert(candidate.property.clone(), candidate.value.clone());
+            }
+        }
+        for candidate in &candidates {
+            if candidate.property.starts_with("--") {
+                continue;
+            }
+            let value = match crate::value::substitute_variables(&candidate.value, &custom) {
+                Some(value) => value,
+                None => continue,
+            };
+            Self::apply_property(style, &candidate.property, &value);
         }
     }
 
@@ -590,6 +780,7 @@ mod tests {
                 classes: node.classes.clone(),
                 attributes: node.attributes.clone(),
                 inline_declarations,
+                ..ElementSignature::default()
             })
         }
     }
@@ -903,5 +1094,133 @@ mod tests {
             Err(_) => false,
         };
         assert!(!malformed_cached);
+    }
+
+    fn resolve_style(css: &str) -> ComputedStyle {
+        let element = ElementSignature {
+            tag: "div".to_owned(),
+            ..ElementSignature::default()
+        };
+        let sheets = vec![parse(css)];
+        CascadeResolver::new().resolve_with_ancestors(
+            &element,
+            &[],
+            &sheets,
+            &MediaContext::new(800.0, 600.0),
+        )
+    }
+
+    #[test]
+    fn fase8_properties_apply() {
+        let style = resolve_style(
+            "div { display: grid; overflow: hidden; z-index: 7; \
+             text-decoration: underline; cursor: pointer; white-space: pre-wrap }",
+        );
+        assert_eq!(style.display, Display::Grid);
+        assert_eq!(style.overflow, Overflow::Hidden);
+        assert!(style.overflow_hidden);
+        assert_eq!(style.z_index, 7);
+        assert_eq!(style.text_decoration, TextDecoration::Underline);
+        assert_eq!(style.cursor, Cursor::Pointer);
+        assert_eq!(style.white_space, WhiteSpace::PreWrap);
+    }
+
+    #[test]
+    fn border_sides_radius_and_shadow_apply() {
+        let style = resolve_style(
+            "div { border: 2px solid red; border-left-width: 5px; \
+             border-top-color: blue; border-radius: 4px 8px; \
+             box-shadow: 1px 2px 3px 4px black }",
+        );
+        assert_eq!(
+            style.border_width_sides,
+            [
+                LengthValue::Px(2.0),
+                LengthValue::Px(2.0),
+                LengthValue::Px(2.0),
+                LengthValue::Px(5.0)
+            ]
+        );
+        assert_eq!(
+            style.border_color_sides,
+            [
+                Color::from_rgba(0, 0, 255, 255),
+                Color::from_rgba(255, 0, 0, 255),
+                Color::from_rgba(255, 0, 0, 255),
+                Color::from_rgba(255, 0, 0, 255)
+            ]
+        );
+        assert_eq!(
+            style.border_radius,
+            [
+                LengthValue::Px(4.0),
+                LengthValue::Px(8.0),
+                LengthValue::Px(4.0),
+                LengthValue::Px(8.0)
+            ]
+        );
+        assert_eq!(
+            style.box_shadow,
+            Some(crate::BoxShadow {
+                offset_x: LengthValue::Px(1.0),
+                offset_y: LengthValue::Px(2.0),
+                blur: LengthValue::Px(3.0),
+                spread: LengthValue::Px(4.0),
+                color: Color::from_rgba(0, 0, 0, 255),
+                inset: false,
+            })
+        );
+    }
+
+    #[test]
+    fn custom_properties_expand_in_values() {
+        let style = resolve_style(
+            "div { --base: 4px; --double: calc(var(--base) * 2); \
+             width: var(--double); height: var(--missing, 12px); \
+             --a: var(--b); --b: var(--a); margin-top: var(--a) }",
+        );
+        assert_eq!(style.width, LengthValue::Px(8.0));
+        assert_eq!(style.height, LengthValue::Px(12.0));
+        assert_eq!(style.margin[0], LengthValue::ZERO);
+    }
+
+    #[test]
+    fn calc_and_relative_units_in_declarations() {
+        let style = resolve_style(
+            "div { width: calc(2 * 10px); height: calc(50% + 25%); \
+             font-size: 2rem; top: 3em; left: 10vw; right: 5vh; \
+             padding-left: calc((10px + 2px) / 3) }",
+        );
+        assert_eq!(style.width, LengthValue::Px(20.0));
+        assert_eq!(style.height, LengthValue::Percent(75.0));
+        assert_eq!(style.font_size, LengthValue::Rem(2.0));
+        assert_eq!(style.top, LengthValue::Em(3.0));
+        assert_eq!(style.left, LengthValue::Vw(10.0));
+        assert_eq!(style.right, LengthValue::Vh(5.0));
+        assert_eq!(style.padding[3], LengthValue::Px(4.0));
+        let mixed = resolve_style("div { width: calc(100% - 20px) }");
+        assert_eq!(mixed.width, LengthValue::Auto);
+    }
+
+    #[test]
+    fn pseudo_class_selectors_affect_cascade() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let mut element = ElementSignature {
+            tag: "div".to_owned(),
+            ..ElementSignature::default()
+        };
+        let sheets = vec![parse(
+            "div { color: blue } div:hover { color: red } div:nth-child(2) { color: green }",
+        )];
+        let plain = CascadeResolver::new().resolve_with_ancestors(&element, &[], &sheets, &ctx);
+        assert_eq!(plain.color, Color::from_rgba(0, 0, 255, 255));
+        element.pseudo.hovered = true;
+        element.sibling_index = 1;
+        element.sibling_count = 3;
+        let interactive =
+            CascadeResolver::new().resolve_with_ancestors(&element, &[], &sheets, &ctx);
+        // :nth-child is more specific than :hover? Both are (0,1,1);
+        // later source order wins, so green.
+        assert_eq!(interactive.color, Color::from_rgba(0, 128, 0, 255));
     }
 }

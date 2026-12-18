@@ -382,6 +382,49 @@ are the explicit methods on `JsHost`.
 - Timers, listeners, pending fetches, and console output are capped and
   cleared by `cancel_all`; `reset` reuses the engine after cancellation.
 
+## Advanced layout, modern CSS, and interactive forms (Fase 8)
+
+- CSS (`browser-css`): interactive pseudo-classes (`:hover`, `:focus`,
+  `:active`) match against a host-supplied `PseudoClassState`; structural
+  pseudo-classes (`:first-child`, `:last-child`, `:nth-child(an+b)`) use
+  element-sibling position from `ElementSignature`. Custom properties
+  expand `var()` with cycle detection plus depth and output-size caps;
+  `calc()` supports a bounded `+ - * /` subset with unit checks.
+  `ComputedStyle` gained per-side border widths/colors, per-corner radii,
+  a single `box_shadow`, `overflow`, `z_index`, `text_decoration`,
+  `cursor`, `white_space`, and `grid_template_columns/rows` (fixed
+  16-track arrays so `ComputedStyle` stays `Copy`).
+- Layout (`browser-layout`): taffy Grid honors declared
+  `grid-template-*` tracks (length, percentage, `fr`, `auto`); positioned
+  boxes, stacking/`z-index` paint order, and overflow clipping are
+  emitted into the display list. Basic tables are approximated through
+  UA layout defaults (table as grid, rows as flex, cells grow) since
+  there is no native table algorithm yet. Text controls render their
+  current `FormState` value inside their box; password values are
+  masked with bullets and never enter the display list in clear text.
+- Paint (`browser-paint`): new display commands `RoundedRectRadii`,
+  `BorderSides`, and `BoxShadow` keep `DisplayCommand`
+  `#[non_exhaustive]`. The CPU backend rasterizes them with
+  `tiny-skia` paths and an SDF shadow falloff; the GPU backend draws
+  per-corner radii in the SDF shader, decomposes borders/shadows into
+  instanced geometry, and uploads glyph/image payloads into
+  fixed-size atlases (1024² glyph + 2048² image, 32 MiB total budget;
+  instance buffers capped at 64 MiB). A `TextureRegistry` trait lets
+  backends upload/release images and glyphs without changing the
+  display-list resource ids. Scissor clips remain clamped to the
+  surface on GPU and mask-clipped on CPU.
+- Forms (`browser-core` `FormState`, `browser-dom`, `browser-ui`, app):
+  per-document control state (text value, checked, selected index,
+  focused node) is shared by the JS bridge and layout. The window app
+  supports click-to-focus, Tab/Shift+Tab traversal, text editing,
+  checkbox/radio toggling, textarea, select, and buttons, dispatching
+  `input`/`change`/`submit` events to script listeners. Clipboard
+  copy/cut out of password fields is blocked; password values are not
+  written to history, logs, or the console.
+- SVG rendering is deferred: no SVG rasterizer is linked in this
+  phase, so `<svg>` content does not paint yet. Adding one later must
+  keep strict XML/entity-expansion and output-size caps.
+
 ## Security notes
 
 - `browser-net::validate_http_url` accepts only `http` and `https` URLs with

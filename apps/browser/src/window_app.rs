@@ -21,7 +21,8 @@ use browser_core::{
 use browser_css::{MediaContext, StyleMap};
 use browser_dom::HtmlParser as _;
 use browser_js::{
-    JsEngine, JsError, JsFetchResponse, JsFetchResult, JsHost, JsHostError, JsLimits, QuickJsEngine,
+    ControlSnapshot, JsEngine, JsError, JsFetchResponse, JsFetchResult, JsHost, JsHostError,
+    JsLimits, QuickJsEngine,
 };
 use browser_layout::LayoutEngine as _;
 #[cfg(feature = "backend-cpu")]
@@ -176,6 +177,40 @@ impl JsHost for AppJsHost {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    fn control(&self, node: NodeId) -> Option<ControlSnapshot> {
+        let document = self.lock_doc().ok()?;
+        let state = document.form_state().control(node);
+        Some(ControlSnapshot {
+            input_value: state.input_value,
+            checked: state.checked,
+            selected_index: state.selected_index,
+        })
+    }
+
+    fn set_control(&mut self, node: NodeId, state: ControlSnapshot) -> Result<(), JsError> {
+        let mut document = self.lock_doc()?;
+        document.form_state_mut().set_control(
+            node,
+            browser_core::FormControlState {
+                input_value: state.input_value,
+                checked: state.checked,
+                selected_index: state.selected_index,
+            },
+        );
+        Ok(())
+    }
+
+    fn focused_node(&self) -> Option<NodeId> {
+        self.lock_doc()
+            .ok()
+            .and_then(|document| document.form_state().focused_node)
+    }
+
+    fn set_focused_node(&mut self, node: Option<NodeId>) -> Result<(), JsError> {
+        self.lock_doc()?.form_state_mut().set_focused(node);
+        Ok(())
     }
 
     fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {
@@ -947,6 +982,55 @@ fn translate_commands(commands: &[DisplayCommand], dy: f32) -> Vec<DisplayComman
         .collect()
 }
 
+fn element_tag(doc: &browser_dom::Document, node: NodeId) -> Option<String> {
+    match doc.node(node).map(|found| &found.payload) {
+        Some(browser_dom::NodePayload::Element(data)) => Some(data.tag.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn element_attribute(doc: &browser_dom::Document, node: NodeId, name: &str) -> Option<String> {
+    match doc.node(node).map(|found| &found.payload) {
+        Some(browser_dom::NodePayload::Element(data)) => {
+            data.get_attribute(name).map(ToOwned::to_owned)
+        }
+        _ => None,
+    }
+}
+
+fn form_controls(doc: &browser_dom::Document) -> Vec<NodeId> {
+    let mut controls = Vec::new();
+    let mut stack = vec![doc.root_id()];
+    while let Some(id) = stack.pop() {
+        if matches!(
+            element_tag(doc, id).as_deref(),
+            Some("input" | "textarea" | "button" | "select")
+        ) {
+            controls.push(id);
+        }
+        let mut children = doc.child_ids(id);
+        children.reverse();
+        stack.extend(children);
+    }
+    controls
+}
+
+fn form_ancestor(doc: &browser_dom::Document, node: NodeId) -> Option<NodeId> {
+    let mut current = Some(node);
+    let mut hops = 0usize;
+    while let Some(id) = current {
+        if element_tag(doc, id).as_deref() == Some("form") {
+            return Some(id);
+        }
+        hops = hops.saturating_add(1);
+        if hops > doc.node_count() {
+            return None;
+        }
+        current = doc.parent_id(id);
+    }
+    None
+}
+
 fn resolve_href(doc: &browser_dom::Document, node: NodeId, base: &Url) -> Option<Url> {
     let mut current = Some(node);
     while let Some(id) = current {
@@ -980,6 +1064,7 @@ struct AppDelegate {
     history: Vec<HistoryEntry>,
     #[allow(dead_code)]
     bookmarks: Vec<Bookmark>,
+    clipboard: String,
 }
 
 impl AppDelegate {
@@ -1006,12 +1091,71 @@ impl AppDelegate {
             storage,
             history: Vec::new(),
             bookmarks: Vec::new(),
+            clipboard: String::new(),
         }
     }
 
     fn current_page(&self) -> Option<&LoadedPage> {
         let tab = self.current_tab?;
         self.pages.get(&tab)
+    }
+
+    fn commit_control(
+        &mut self,
+        tab: TabId,
+        node: NodeId,
+        control: browser_core::FormControlState,
+        events: &[&str],
+    ) {
+        let Some(page) = self.pages.get(&tab) else {
+            return;
+        };
+        let document = Arc::clone(&page.document);
+        if let Ok(mut doc) = document.lock() {
+            doc.form_state_mut().set_control(node, control);
+        }
+        if let Some(page) = self.pages.get_mut(&tab) {
+            page.js_dirty = true;
+        }
+        for event in events {
+            self.dispatch_js_event(tab, node, event);
+        }
+    }
+
+    fn dispatch_js_event(&mut self, tab: TabId, node: NodeId, event_type: &str) {
+        let Some(page) = self.pages.get(&tab) else {
+            return;
+        };
+        let Some(engine_arc) = page.engine.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let document = Arc::clone(&page.document);
+        let token = page.js_token.clone();
+        let base_url = page.base_url.clone();
+        let pending = Arc::clone(&page.js_pending);
+        let mutated = Arc::new(AtomicBool::new(false));
+        let host = AppJsHost {
+            client: Arc::clone(&self.js_client),
+            tab,
+            token,
+            runtime: self.js_runtime.clone(),
+            doc: document,
+            origin: base_url,
+            pending,
+            mutated: Arc::clone(&mutated),
+        };
+        if let Ok(mut engine) = engine_arc.lock() {
+            match engine.dispatch_event(node, event_type, Box::new(host)) {
+                Ok(()) => {
+                    if mutated.load(Ordering::Relaxed) {
+                        if let Some(page) = self.pages.get_mut(&tab) {
+                            page.js_dirty = true;
+                        }
+                    }
+                }
+                Err(err) => eprintln!("browser: script {event_type} dispatch error: {err}"),
+            }
+        };
     }
 
     fn relayout_loaded(&mut self, viewport: Size) {
@@ -1130,53 +1274,63 @@ impl WindowDelegate for AppDelegate {
     }
 
     fn content_click(&mut self, state: &UiState, x: f32, y: f32) {
-        let page_snapshot = self.current_page().map(|page| {
-            (
-                page.engine.clone(),
-                Arc::clone(&page.document),
-                page.js_token.clone(),
-                Arc::clone(&page.js_pending),
-                page.base_url.clone(),
-                page.surface.tab,
-                page.layout_tree.clone(),
-            )
-        });
-        let Some((engine_arc, doc_arc, token, pending, base_url, tab, layout_tree)) = page_snapshot
-        else {
+        let Some(tab) = self.current_tab else {
             return;
         };
-        let doc_x = x;
+        let Some(page) = self.pages.get(&tab) else {
+            return;
+        };
+        let doc_arc = Arc::clone(&page.document);
+        let base_url = page.base_url.clone();
+        let layout_tree = page.layout_tree.clone();
         // Window coords include the chrome strip at top; page content
         // is translated down by the chrome height in build_frame.
         let doc_y = y - state.layout().total_height() + self.scroller.offset();
-        let Some(node) = layout_tree.hit_test(doc_x, doc_y) else {
+        let Some(node) = layout_tree.hit_test(x, doc_y) else {
             return;
         };
-        // Run script click listeners first (they may mutate the DOM),
-        // then resolve the anchor href against the current document.
-        if let Some(engine_arc) = engine_arc {
-            let mutated = Arc::new(AtomicBool::new(false));
-            let host = AppJsHost {
-                client: Arc::clone(&self.js_client),
-                tab,
-                token,
-                runtime: self.js_runtime.clone(),
-                doc: Arc::clone(&doc_arc),
-                origin: base_url.clone(),
-                pending: Arc::clone(&pending),
-                mutated: Arc::clone(&mutated),
-            };
-            if let Ok(mut engine) = engine_arc.lock() {
-                match engine.dispatch_event(node, "click", Box::new(host)) {
-                    Ok(()) => {
-                        if mutated.load(Ordering::Relaxed) {
-                            if let Some(page) = self.pages.get_mut(&tab) {
-                                page.js_dirty = true;
-                            }
-                        }
+        let (tag, input_type) = match doc_arc.lock() {
+            Ok(doc) => (
+                element_tag(&doc, node),
+                element_attribute(&doc, node, "type"),
+            ),
+            Err(poison) => {
+                let doc = poison.into_inner();
+                (
+                    element_tag(&doc, node),
+                    element_attribute(&doc, node, "type"),
+                )
+            }
+        };
+        let is_control = matches!(
+            tag.as_deref(),
+            Some("input" | "textarea" | "button" | "select")
+        );
+        if is_control {
+            if let Ok(mut doc) = doc_arc.lock() {
+                doc.form_state_mut().set_focused(Some(node));
+            }
+            if let Some(page) = self.pages.get_mut(&tab) {
+                page.js_dirty = true;
+            }
+        }
+        // Script listeners run first; they may mutate the DOM or control
+        // state. Form value changes then dispatch input/change.
+        self.dispatch_js_event(tab, node, "click");
+        if tag.as_deref() == Some("input") {
+            let kind = input_type.unwrap_or_else(|| "text".to_owned());
+            if kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio") {
+                if let Ok(mut doc) = doc_arc.lock() {
+                    let mut control = doc.form_state().control(node);
+                    if kind.eq_ignore_ascii_case("checkbox") {
+                        control.checked = !control.checked;
+                    } else {
+                        control.checked = true;
                     }
-                    Err(err) => eprintln!("browser: script click dispatch error: {err}"),
+                    doc.form_state_mut().set_control(node, control);
                 }
+                self.dispatch_js_event(tab, node, "input");
+                self.dispatch_js_event(tab, node, "change");
             }
         }
         let doc_guard = match doc_arc.lock() {
@@ -1188,6 +1342,163 @@ impl WindowDelegate for AppDelegate {
         };
         if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
             eprintln!("browser: navigation dispatch failed: {err}");
+        }
+    }
+
+    fn content_key(
+        &mut self,
+        _state: &UiState,
+        key: &str,
+        ctrl: bool,
+        alt: bool,
+        _shift: bool,
+    ) -> bool {
+        let Some(tab) = self.current_tab else {
+            return false;
+        };
+        let Some(page) = self.pages.get(&tab) else {
+            return false;
+        };
+        let doc_arc = Arc::clone(&page.document);
+        let focused = match doc_arc.lock() {
+            Ok(doc) => doc.form_state().focused_node,
+            Err(poison) => poison.into_inner().form_state().focused_node,
+        };
+
+        if key.eq_ignore_ascii_case("tab") {
+            let controls = match doc_arc.lock() {
+                Ok(doc) => form_controls(&doc),
+                Err(poison) => form_controls(&poison.into_inner()),
+            };
+            if controls.is_empty() {
+                return false;
+            }
+            let index =
+                focused.and_then(|node| controls.iter().position(|candidate| *candidate == node));
+            let next = match index {
+                Some(index) if _shift => (index + controls.len() - 1) % controls.len(),
+                Some(index) => (index + 1) % controls.len(),
+                None => 0,
+            };
+            if let Some(node) = controls.get(next).copied() {
+                if let Ok(mut doc) = doc_arc.lock() {
+                    doc.form_state_mut().set_focused(Some(node));
+                }
+                if let Some(page) = self.pages.get_mut(&tab) {
+                    page.js_dirty = true;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        let Some(node) = focused else {
+            return false;
+        };
+        let (tag, input_type, mut control) = match doc_arc.lock() {
+            Ok(doc) => (
+                element_tag(&doc, node),
+                element_attribute(&doc, node, "type"),
+                doc.form_state().control(node),
+            ),
+            Err(poison) => {
+                let doc = poison.into_inner();
+                (
+                    element_tag(&doc, node),
+                    element_attribute(&doc, node, "type"),
+                    doc.form_state().control(node),
+                )
+            }
+        };
+        let is_text = matches!(tag.as_deref(), Some("input" | "textarea"))
+            && !matches!(
+                input_type.as_deref(),
+                Some("checkbox" | "radio" | "button" | "submit")
+            );
+
+        if ctrl {
+            match key.to_ascii_lowercase().as_str() {
+                "a" => {
+                    // No selection model yet: keep the value and report the
+                    // key as handled so it does not leak into the page.
+                    return true;
+                }
+                "c" => {
+                    // Never copy a password value out of its field.
+                    if input_type
+                        .as_deref()
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
+                    {
+                        return true;
+                    }
+                    self.clipboard = control.input_value.clone();
+                    return true;
+                }
+                "x" => {
+                    if input_type
+                        .as_deref()
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
+                    {
+                        return true;
+                    }
+                    self.clipboard = std::mem::take(&mut control.input_value);
+                    self.commit_control(tab, node, control, &["input", "change"]);
+                    return true;
+                }
+                "v" => {
+                    control.input_value.push_str(&self.clipboard);
+                    self.commit_control(tab, node, control, &["input"]);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        if alt {
+            return false;
+        }
+        match key {
+            "Backspace" if is_text => {
+                control.input_value.pop();
+                self.commit_control(tab, node, control, &["input"]);
+                true
+            }
+            "Enter" if is_text => {
+                if tag.as_deref() == Some("textarea") {
+                    control.input_value.push('\n');
+                    self.commit_control(tab, node, control, &["input"]);
+                } else {
+                    let form = match doc_arc.lock() {
+                        Ok(doc) => form_ancestor(&doc, node),
+                        Err(poison) => form_ancestor(&poison.into_inner(), node),
+                    };
+                    if let Some(form) = form {
+                        self.dispatch_js_event(tab, form, "submit");
+                    }
+                }
+                true
+            }
+            " " if matches!(tag.as_deref(), Some("input")) => {
+                if input_type.as_deref() == Some("checkbox") {
+                    control.checked = !control.checked;
+                } else if input_type.as_deref() == Some("radio") {
+                    control.checked = true;
+                } else {
+                    control.input_value.push(' ');
+                }
+                self.commit_control(tab, node, control, &["input", "change"]);
+                true
+            }
+            _ if !ctrl && !alt && key.chars().count() == 1 => {
+                if let Some(ch) = key.chars().next() {
+                    if is_text {
+                        control.input_value.push(ch);
+                        self.commit_control(tab, node, control, &["input"]);
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
         }
     }
 

@@ -15,20 +15,21 @@ use std::sync::Arc;
 use browser_core::{DomTree, NodeId, NodeKind, Rect, ResourceId, ResourceLimits, Size};
 use browser_css::{
     AlignItems as CssAlignItems, BoxSizing as CssBoxSizing, ComputedStyle, Display as CssDisplay,
-    FlexDirection as CssFlexDirection, JustifyContent as CssJustifyContent, LengthValue,
-    Position as CssPosition, StyleMap,
+    FlexDirection as CssFlexDirection, GridTrack, JustifyContent as CssJustifyContent, LengthValue,
+    Overflow as CssOverflow, Position as CssPosition, StyleMap,
 };
+use taffy::style_helpers::{auto, fr, length as taffy_length, minmax, percent as taffy_percent};
 use taffy::{
     AlignItems as TaffyAlignItems, AvailableSpace, BoxSizing as TaffyBoxSizing,
     Dimension as TaffyDimension, Display as TaffyDisplay, FlexDirection as TaffyFlexDirection,
-    JustifyContent as TaffyJustifyContent, LengthPercentage as TaffyLengthPercentage,
-    LengthPercentageAuto as TaffyLengthPercentageAuto, Overflow as TaffyOverflow,
-    Point as TaffyPoint, Position as TaffyPosition, Rect as TaffyRect, Size as TaffySize,
-    Style as TaffyStyle, TaffyTree,
+    GridTemplateComponent, JustifyContent as TaffyJustifyContent,
+    LengthPercentage as TaffyLengthPercentage, LengthPercentageAuto as TaffyLengthPercentageAuto,
+    Overflow as TaffyOverflow, Point as TaffyPoint, Position as TaffyPosition, Rect as TaffyRect,
+    Size as TaffySize, Style as TaffyStyle, TaffyTree,
 };
 
-use super::display_list::{build_display_list, resolve_fixed_px, resolve_font_px};
-use super::text_shaper::TextShaper;
+use super::display_list::{build_display_list, effective_border, resolve_font_px, stacking_z};
+use super::text_shaper::{TextShaper, LINE_HEIGHT_FACTOR};
 use super::{LayoutBox, LayoutEngine, LayoutError, LayoutFrame, LayoutInput, LayoutTree};
 
 /// Per-node measure context stored in the taffy tree. `Element`
@@ -132,15 +133,77 @@ fn lp_from_value(value: &LengthValue, font_px: f32, viewport: Size) -> TaffyLeng
     }
 }
 
+fn taffy_overflow(value: CssOverflow) -> TaffyOverflow {
+    match value {
+        CssOverflow::Visible => TaffyOverflow::Visible,
+        CssOverflow::Hidden => TaffyOverflow::Hidden,
+        CssOverflow::Scroll => TaffyOverflow::Scroll,
+        // taffy has no `auto`; `hidden` is the closest scroll
+        // container that does not reserve scrollbar space.
+        CssOverflow::Auto => TaffyOverflow::Hidden,
+    }
+}
+
+/// Maps CSS `grid-template-*` tracks to taffy components (Fase 8).
+/// Lengths resolve to pixels (percentages stay relative); invalid
+/// values clamp to zero through the shared cleaners.
+fn grid_tracks_to_taffy<S: taffy::style::CheapCloneStr>(
+    tracks: &[GridTrack],
+    font_px: f32,
+    viewport: Size,
+) -> Vec<GridTemplateComponent<S>> {
+    tracks
+        .iter()
+        .map(|track| {
+            let sizing = match track {
+                GridTrack::Auto => auto(),
+                GridTrack::Fr(flex) => fr(f64::from(*flex)),
+                GridTrack::Length(LengthValue::Percent(percent)) => {
+                    taffy_percent(clean_percent(*percent / 100.0, true))
+                }
+                GridTrack::Length(value) => {
+                    taffy_length(clean_length(resolved_px(value, font_px, viewport), true))
+                }
+            };
+            GridTemplateComponent::Single(sizing)
+        })
+        .collect()
+}
+
 fn build_taffy_style(style: &ComputedStyle, font_px: f32, viewport: Size) -> TaffyStyle {
     let mut taffy_style = TaffyStyle {
         display: match style.display {
             CssDisplay::Flex => TaffyDisplay::Flex,
+            CssDisplay::Grid => TaffyDisplay::Grid,
             CssDisplay::None => TaffyDisplay::None,
             CssDisplay::Block | CssDisplay::Inline | CssDisplay::InlineBlock => TaffyDisplay::Block,
         },
         ..TaffyStyle::default()
     };
+    if matches!(style.display, CssDisplay::Grid) {
+        // Fase 8: honor grid-template-* tracks when declared; otherwise
+        // fall back to one flexible column with implicit auto rows,
+        // which also approximates a basic table.
+        let column_count =
+            (style.grid_template_column_count as usize).min(style.grid_template_columns.len());
+        let columns = grid_tracks_to_taffy(
+            &style.grid_template_columns[..column_count],
+            font_px,
+            viewport,
+        );
+        if columns.is_empty() {
+            taffy_style.grid_template_columns =
+                vec![GridTemplateComponent::Single(minmax(auto(), fr(1.0)))];
+        } else {
+            taffy_style.grid_template_columns = columns;
+        }
+        let row_count =
+            (style.grid_template_row_count as usize).min(style.grid_template_rows.len());
+        let rows = grid_tracks_to_taffy(&style.grid_template_rows[..row_count], font_px, viewport);
+        if !rows.is_empty() {
+            taffy_style.grid_template_rows = rows;
+        }
+    }
     taffy_style.position = match style.position {
         CssPosition::Static => TaffyPosition::Static,
         CssPosition::Relative => TaffyPosition::Relative,
@@ -164,6 +227,16 @@ fn build_taffy_style(style: &ComputedStyle, font_px: f32, viewport: Size) -> Taf
         width: lpa_from_value(&style.min_width, font_px, viewport, true),
         height: lpa_from_value(&style.min_height, font_px, viewport, true),
     };
+    if matches!(style.display, CssDisplay::InlineBlock)
+        && matches!(style.height, LengthValue::Auto)
+        && matches!(style.min_height, LengthValue::Auto)
+    {
+        // Form controls (input/button/select) are inline-block leaves in
+        // UA styles; without a UA stylesheet, give them one line of
+        // height so empty controls stay visible and hit-testable.
+        taffy_style.min_size.height =
+            TaffyLengthPercentageAuto::length(clean_length(font_px * LINE_HEIGHT_FACTOR, true));
+    }
     taffy_style.max_size = TaffySize {
         width: lpa_from_value(&style.max_width, font_px, viewport, true),
         height: lpa_from_value(&style.max_height, font_px, viewport, true),
@@ -180,12 +253,12 @@ fn build_taffy_style(style: &ComputedStyle, font_px: f32, viewport: Size) -> Taf
         bottom: lp_from_value(&style.padding[2], font_px, viewport),
         left: lp_from_value(&style.padding[3], font_px, viewport),
     };
-    let border = lp_from_value(&style.border_width, font_px, viewport);
+    let (border_widths, _) = effective_border(style, font_px, viewport);
     taffy_style.border = TaffyRect {
-        top: border,
-        right: border,
-        bottom: border,
-        left: border,
+        top: TaffyLengthPercentage::length(border_widths[0]),
+        right: TaffyLengthPercentage::length(border_widths[1]),
+        bottom: TaffyLengthPercentage::length(border_widths[2]),
+        left: TaffyLengthPercentage::length(border_widths[3]),
     };
     taffy_style.box_sizing = match style.box_sizing {
         CssBoxSizing::ContentBox => TaffyBoxSizing::ContentBox,
@@ -227,13 +300,141 @@ fn build_taffy_style(style: &ComputedStyle, font_px: f32, viewport: Size) -> Taf
         width: gap,
         height: gap,
     };
-    if style.overflow_hidden {
-        taffy_style.overflow = TaffyPoint {
+    let mapped = taffy_overflow(style.overflow);
+    let mut overflow = TaffyPoint {
+        x: mapped,
+        y: mapped,
+    };
+    if style.overflow_hidden && matches!(style.overflow, CssOverflow::Visible) {
+        // Legacy flag: `overflow: hidden` on either axis.
+        overflow = TaffyPoint {
             x: TaffyOverflow::Hidden,
             y: TaffyOverflow::Hidden,
         };
     }
+    taffy_style.overflow = overflow;
     taffy_style
+}
+
+/// Tag-driven UA layout approximations. There is no UA stylesheet and
+/// `browser-css` carries no table display keywords, so table and
+/// form-control defaults live here. Author-declared display and size
+/// values win over every default.
+fn apply_ua_layout_defaults(
+    dom: &dyn DomTree,
+    node: NodeId,
+    style: &ComputedStyle,
+    font_px: f32,
+    taffy_style: &mut TaffyStyle,
+) {
+    let Some(tag) = dom.element_tag_name(node) else {
+        return;
+    };
+    let line_height = clean_length(font_px * LINE_HEIGHT_FACTOR, true);
+    match tag.to_ascii_lowercase().as_str() {
+        // No native table layout: approximate a table as a one-column
+        // grid, rows as flex rows, and cells as equal-width items.
+        "table" => {
+            if matches!(taffy_style.display, TaffyDisplay::Block) {
+                taffy_style.display = TaffyDisplay::Grid;
+                if taffy_style.grid_template_columns.is_empty() {
+                    taffy_style.grid_template_columns =
+                        vec![GridTemplateComponent::Single(minmax(auto(), fr(1.0)))];
+                }
+            }
+        }
+        "tr" => {
+            if matches!(taffy_style.display, TaffyDisplay::Block) {
+                taffy_style.display = TaffyDisplay::Flex;
+                taffy_style.flex_direction = TaffyFlexDirection::Row;
+            }
+        }
+        "td" | "th" => {
+            if taffy_style.display != TaffyDisplay::None {
+                if taffy_style.flex_grow <= 0.0 {
+                    taffy_style.flex_grow = 1.0;
+                }
+                if taffy_style.flex_basis.is_auto() {
+                    taffy_style.flex_basis = TaffyDimension::length(0.0);
+                }
+            }
+        }
+        // Form controls: intrinsic defaults for an inline-block-ish box.
+        // Widths shrink-wrap (fit-content) instead of filling the parent.
+        "input" => {
+            let kind = dom
+                .element_attribute(node, "type")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if kind == "checkbox" || kind == "radio" {
+                if matches!(style.width, LengthValue::Auto) {
+                    taffy_style.size.width = TaffyDimension::fit_content();
+                    if matches!(style.min_width, LengthValue::Auto) {
+                        taffy_style.min_size.width = TaffyLengthPercentageAuto::length(13.0);
+                    }
+                }
+                if matches!(style.height, LengthValue::Auto) {
+                    taffy_style.size.height = TaffyDimension::fit_content();
+                    if matches!(style.min_height, LengthValue::Auto) {
+                        taffy_style.min_size.height = TaffyLengthPercentageAuto::length(13.0);
+                    }
+                }
+            } else {
+                if matches!(style.width, LengthValue::Auto) {
+                    taffy_style.size.width = TaffyDimension::fit_content();
+                    if matches!(style.min_width, LengthValue::Auto) {
+                        taffy_style.min_size.width =
+                            TaffyLengthPercentageAuto::length(clean_length(font_px * 10.0, true));
+                    }
+                }
+                if matches!(style.height, LengthValue::Auto)
+                    && matches!(style.min_height, LengthValue::Auto)
+                {
+                    taffy_style.min_size.height = TaffyLengthPercentageAuto::length(line_height);
+                }
+            }
+        }
+        "textarea" => {
+            if matches!(style.width, LengthValue::Auto) {
+                taffy_style.size.width = TaffyDimension::fit_content();
+                if matches!(style.min_width, LengthValue::Auto) {
+                    taffy_style.min_size.width =
+                        TaffyLengthPercentageAuto::length(clean_length(font_px * 10.0, true));
+                }
+            }
+            if matches!(style.height, LengthValue::Auto)
+                && matches!(style.min_height, LengthValue::Auto)
+            {
+                taffy_style.min_size.height =
+                    TaffyLengthPercentageAuto::length(clean_length(line_height * 2.0, true));
+            }
+        }
+        "button" => {
+            if matches!(style.width, LengthValue::Auto) {
+                taffy_style.size.width = TaffyDimension::fit_content();
+            }
+            if matches!(style.height, LengthValue::Auto)
+                && matches!(style.min_height, LengthValue::Auto)
+            {
+                taffy_style.min_size.height = TaffyLengthPercentageAuto::length(line_height);
+            }
+        }
+        "select" => {
+            if matches!(style.width, LengthValue::Auto) {
+                taffy_style.size.width = TaffyDimension::fit_content();
+                if matches!(style.min_width, LengthValue::Auto) {
+                    taffy_style.min_size.width =
+                        TaffyLengthPercentageAuto::length(clean_length(font_px * 5.0, true));
+                }
+            }
+            if matches!(style.height, LengthValue::Auto)
+                && matches!(style.min_height, LengthValue::Auto)
+            {
+                taffy_style.min_size.height = TaffyLengthPercentageAuto::length(line_height);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collapsed_text(raw: &str) -> String {
@@ -376,7 +577,8 @@ impl TaffyLayoutEngine {
                         child_ids.push(child_taffy);
                     }
                 }
-                let taffy_style = build_taffy_style(style, font_px, viewport);
+                let mut taffy_style = build_taffy_style(style, font_px, viewport);
+                apply_ua_layout_defaults(dom, node, style, font_px, &mut taffy_style);
                 let created = if child_ids.is_empty() {
                     tree.new_leaf_with_context(taffy_style, MeasureCtx::Element)
                 } else {
@@ -482,7 +684,7 @@ impl TaffyLayoutEngine {
             Some(NodeKind::Element) => {
                 if let Some(style) = styles.get(&node) {
                     font_px = resolve_font_px(style, parent_font_px, viewport);
-                    let border_px = resolve_fixed_px(style.border_width, font_px, viewport);
+                    let (border_widths, _) = effective_border(style, font_px, viewport);
                     // Percent padding resolves against own width (taffy
                     // already applied real containing-block percentages
                     // to the box size; content inset is approximate).
@@ -497,10 +699,12 @@ impl TaffyLayoutEngine {
                     let pad_bottom = resolve_pad(&style.padding[2]);
                     let pad_left = resolve_pad(&style.padding[3]);
                     let content_rect = Rect::new(
-                        rect.x + border_px + pad_left,
-                        rect.y + border_px + pad_top,
-                        (width - 2.0 * border_px - pad_left - pad_right).max(0.0),
-                        (height - 2.0 * border_px - pad_top - pad_bottom).max(0.0),
+                        rect.x + border_widths[3] + pad_left,
+                        rect.y + border_widths[0] + pad_top,
+                        (width - border_widths[1] - border_widths[3] - pad_left - pad_right)
+                            .max(0.0),
+                        (height - border_widths[0] - border_widths[2] - pad_top - pad_bottom)
+                            .max(0.0),
                     );
                     boxes.insert(
                         node,
@@ -548,11 +752,26 @@ impl TaffyLayoutEngine {
         } else {
             (doc_x, doc_y)
         };
-        for (dom_child, taffy_child) in dom_children.iter().zip(taffy_children.iter()) {
+        // Pair DOM and taffy children before reordering: taffy children
+        // are in document order, and paint order only changes the walk
+        // order, not the pairing. `sort_by_key` is stable, so equal
+        // z-index keeps document order.
+        let mut pairs: Vec<(NodeId, taffy::NodeId)> = dom_children
+            .iter()
+            .copied()
+            .zip(taffy_children.iter().copied())
+            .collect();
+        let parent_is_flex_or_grid = styles
+            .get(&node)
+            .is_some_and(|style| matches!(style.display, CssDisplay::Flex | CssDisplay::Grid));
+        pairs.sort_by_key(|(dom_child, _)| {
+            stacking_z(styles.get(dom_child), parent_is_flex_or_grid)
+        });
+        for (dom_child, taffy_child) in pairs {
             Self::collect(
                 dom,
-                *dom_child,
-                *taffy_child,
+                dom_child,
+                taffy_child,
                 font_px,
                 doc_x,
                 doc_y,
@@ -713,6 +932,8 @@ mod tests {
         parent: Option<NodeId>,
         children: Vec<NodeId>,
         text: String,
+        tag: Option<String>,
+        attrs: BTreeMap<String, String>,
     }
 
     struct MockDom {
@@ -761,6 +982,16 @@ mod tests {
         fn document_url(&self) -> Option<browser_core::Url> {
             None
         }
+
+        fn element_tag_name(&self, node: NodeId) -> Option<String> {
+            self.nodes.get(&node).and_then(|found| found.tag.clone())
+        }
+
+        fn element_attribute(&self, node: NodeId, name: &str) -> Option<String> {
+            self.nodes
+                .get(&node)
+                .and_then(|found| found.attrs.get(name).cloned())
+        }
     }
 
     fn nid(value: u64) -> NodeId {
@@ -783,6 +1014,8 @@ mod tests {
                     parent: parent.map(nid),
                     children: Vec::new(),
                     text: (*text).to_owned(),
+                    tag: None,
+                    attrs: BTreeMap::new(),
                 },
             );
         }
@@ -794,6 +1027,23 @@ mod tests {
             }
         }
         MockDom { root, nodes }
+    }
+
+    fn tagged_dom(specs: &[(u64, Option<u64>, NodeKind, &str)], tags: &[(u64, &str)]) -> MockDom {
+        let mut dom = mock_dom(specs);
+        for (id, tag) in tags {
+            if let Some(node) = dom.nodes.get_mut(&nid(*id)) {
+                node.tag = Some((*tag).to_owned());
+            }
+        }
+        dom
+    }
+
+    fn attr_node(mut dom: MockDom, id: u64, name: &str, value: &str) -> MockDom {
+        if let Some(node) = dom.nodes.get_mut(&nid(id)) {
+            node.attrs.insert(name.to_owned(), value.to_owned());
+        }
+        dom
     }
 
     fn style_block(width: Option<f32>, height: Option<f32>) -> ComputedStyle {
@@ -1184,6 +1434,621 @@ mod tests {
                     _ => None,
                 });
             assert!(approx(run_font.unwrap_or(-1.0), 32.0));
+        }
+    }
+
+    #[test]
+    fn grid_display_stacks_single_column() {
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+            (3, Some(1), NodeKind::Element, ""),
+            (4, Some(1), NodeKind::Element, ""),
+        ]);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(
+            nid(1),
+            ComputedStyle {
+                display: CssDisplay::Grid,
+                width: LengthValue::Px(200.0),
+                ..ComputedStyle::default()
+            },
+        );
+        for id in [2, 3, 4] {
+            styles.insert(nid(id), style_block(None, Some(20.0)));
+        }
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            for (id, expected_y) in [(2u64, 0.0f32), (3, 20.0), (4, 40.0)] {
+                assert!(rect_of(&frame, nid(id)).is_some());
+                if let Some(rect) = rect_of(&frame, nid(id)) {
+                    assert!(approx(rect.x, 0.0));
+                    assert!(approx(rect.y, expected_y));
+                    assert!(approx(rect.width, 200.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_inset_resolves_against_positioned_parent() {
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+        ]);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(
+            nid(1),
+            ComputedStyle {
+                display: CssDisplay::Block,
+                position: CssPosition::Relative,
+                width: LengthValue::Px(300.0),
+                height: LengthValue::Px(200.0),
+                ..ComputedStyle::default()
+            },
+        );
+        styles.insert(
+            nid(2),
+            ComputedStyle {
+                position: CssPosition::Absolute,
+                top: LengthValue::Px(10.0),
+                right: LengthValue::Px(30.0),
+                bottom: LengthValue::Px(40.0),
+                left: LengthValue::Px(20.0),
+                ..ComputedStyle::default()
+            },
+        );
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            assert!(rect_of(&frame, nid(2)).is_some());
+            if let Some(rect) = rect_of(&frame, nid(2)) {
+                assert!(approx(rect.x, 20.0));
+                assert!(approx(rect.y, 10.0));
+                assert!(approx(rect.width, 250.0));
+                assert!(approx(rect.height, 150.0));
+            }
+        }
+    }
+
+    #[test]
+    fn relative_position_offsets_without_changing_flow() {
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+            (3, Some(1), NodeKind::Element, ""),
+        ]);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(nid(1), style_block(Some(300.0), None));
+        styles.insert(
+            nid(2),
+            ComputedStyle {
+                position: CssPosition::Relative,
+                top: LengthValue::Px(15.0),
+                left: LengthValue::Px(5.0),
+                width: LengthValue::Px(50.0),
+                height: LengthValue::Px(20.0),
+                ..ComputedStyle::default()
+            },
+        );
+        styles.insert(nid(3), style_block(Some(50.0), Some(20.0)));
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            assert!(rect_of(&frame, nid(2)).is_some());
+            if let Some(rect) = rect_of(&frame, nid(2)) {
+                assert!(approx(rect.x, 5.0));
+                assert!(approx(rect.y, 15.0));
+            }
+            // The relative offset does not move the following sibling.
+            assert!(approx(
+                rect_of(&frame, nid(3)).map(|r| r.y).unwrap_or(-1.0),
+                20.0
+            ));
+        }
+    }
+
+    #[test]
+    fn sticky_stays_in_normal_flow() {
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+            (3, Some(1), NodeKind::Element, ""),
+        ]);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(nid(1), style_block(Some(200.0), None));
+        styles.insert(
+            nid(2),
+            ComputedStyle {
+                position: CssPosition::Sticky,
+                top: LengthValue::Px(30.0),
+                width: LengthValue::Px(50.0),
+                height: LengthValue::Px(10.0),
+                ..ComputedStyle::default()
+            },
+        );
+        styles.insert(nid(3), style_block(Some(50.0), Some(10.0)));
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            // Taffy treats sticky as static for layout: no inset applied.
+            assert!(approx(
+                rect_of(&frame, nid(2)).map(|r| r.y).unwrap_or(-1.0),
+                0.0
+            ));
+            assert!(approx(
+                rect_of(&frame, nid(3)).map(|r| r.y).unwrap_or(-1.0),
+                10.0
+            ));
+        }
+    }
+
+    #[test]
+    fn overflow_values_clip_in_display_list() {
+        for (overflow, legacy, expect_clip) in [
+            (browser_css::Overflow::Visible, false, false),
+            (browser_css::Overflow::Hidden, false, true),
+            (browser_css::Overflow::Scroll, false, true),
+            (browser_css::Overflow::Auto, false, true),
+            (browser_css::Overflow::Visible, true, true),
+        ] {
+            let dom = mock_dom(&[(1, None, NodeKind::Element, "")]);
+            let mut styles: StyleMap = BTreeMap::new();
+            styles.insert(
+                nid(1),
+                ComputedStyle {
+                    display: CssDisplay::Block,
+                    width: LengthValue::Px(100.0),
+                    height: LengthValue::Px(100.0),
+                    overflow,
+                    overflow_hidden: legacy,
+                    ..ComputedStyle::default()
+                },
+            );
+            let engine = TaffyLayoutEngine::new();
+            let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+            let result = engine.layout(&dom, &input);
+            assert!(result.is_ok());
+            if let Ok(frame) = result {
+                let has_clip = frame
+                    .display_list
+                    .commands()
+                    .iter()
+                    .any(|cmd| matches!(cmd, browser_paint::DisplayCommand::PushClip { .. }));
+                assert_eq!(
+                    has_clip, expect_clip,
+                    "overflow {overflow:?} legacy {legacy}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn z_index_orders_paint_without_breaking_ties() {
+        use browser_core::Color;
+
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+            (3, Some(1), NodeKind::Element, ""),
+            (4, Some(1), NodeKind::Element, ""),
+            (5, Some(1), NodeKind::Element, ""),
+        ]);
+        let red = Color::from_rgba(255, 0, 0, 255);
+        let green = Color::from_rgba(0, 255, 0, 255);
+        let blue = Color::from_rgba(0, 0, 255, 255);
+        let yellow = Color::from_rgba(255, 255, 0, 255);
+        let layer = |z: i32, color: Color| ComputedStyle {
+            display: CssDisplay::Block,
+            position: CssPosition::Relative,
+            z_index: z,
+            width: LengthValue::Px(10.0),
+            height: LengthValue::Px(10.0),
+            background_color: color,
+            ..ComputedStyle::default()
+        };
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(nid(1), style_block(Some(100.0), Some(100.0)));
+        styles.insert(nid(2), layer(2, red));
+        styles.insert(nid(3), layer(-1, green));
+        styles.insert(nid(4), layer(0, blue));
+        styles.insert(nid(5), layer(0, yellow));
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            assert_eq!(
+                frame.tree.paint_order().to_vec(),
+                vec![nid(1), nid(3), nid(4), nid(5), nid(2)]
+            );
+            let position_of = |color: Color| -> usize {
+                frame
+                    .display_list
+                    .commands()
+                    .iter()
+                    .position(|cmd| {
+                        matches!(
+                            cmd,
+                            browser_paint::DisplayCommand::RoundedRect { color: emitted, .. }
+                                if *emitted == color
+                        )
+                    })
+                    .unwrap_or(usize::MAX)
+            };
+            let (green_pos, blue_pos, yellow_pos, red_pos) = (
+                position_of(green),
+                position_of(blue),
+                position_of(yellow),
+                position_of(red),
+            );
+            assert!(red_pos < usize::MAX, "red layer missing");
+            assert!(green_pos < blue_pos);
+            assert!(blue_pos < yellow_pos);
+            assert!(yellow_pos < red_pos);
+        }
+    }
+
+    #[test]
+    fn borders_radii_and_shadow_emit_new_commands_in_order() {
+        use browser_core::Color;
+        use browser_css::BoxShadow;
+
+        let dom = mock_dom(&[(1, None, NodeKind::Element, "")]);
+        let colors = [
+            Color::from_rgba(10, 0, 0, 255),
+            Color::from_rgba(0, 20, 0, 255),
+            Color::from_rgba(0, 0, 30, 255),
+            Color::from_rgba(40, 40, 40, 255),
+        ];
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(
+            nid(1),
+            ComputedStyle {
+                display: CssDisplay::Block,
+                width: LengthValue::Px(100.0),
+                height: LengthValue::Px(50.0),
+                box_sizing: CssBoxSizing::BorderBox,
+                background_color: Color::from_rgba(200, 200, 200, 255),
+                border_width_sides: [
+                    LengthValue::Px(1.0),
+                    LengthValue::Px(2.0),
+                    LengthValue::Px(3.0),
+                    LengthValue::Px(4.0),
+                ],
+                border_color_sides: colors,
+                border_radius: [LengthValue::Px(8.0); 4],
+                box_shadow: Some(BoxShadow {
+                    offset_x: LengthValue::Px(2.0),
+                    offset_y: LengthValue::Px(3.0),
+                    blur: LengthValue::Px(4.0),
+                    spread: LengthValue::Px(1.0),
+                    color: Color::from_rgba(0, 0, 0, 128),
+                    inset: false,
+                }),
+                ..ComputedStyle::default()
+            },
+        );
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            let commands = frame.display_list.commands();
+            let shadow_pos = commands
+                .iter()
+                .position(|cmd| matches!(cmd, browser_paint::DisplayCommand::BoxShadow { .. }));
+            let background_pos = commands.iter().position(|cmd| {
+                matches!(cmd, browser_paint::DisplayCommand::RoundedRectRadii { .. })
+            });
+            let border_pos = commands
+                .iter()
+                .position(|cmd| matches!(cmd, browser_paint::DisplayCommand::BorderSides { .. }));
+            assert!(shadow_pos.is_some() && background_pos.is_some() && border_pos.is_some());
+            if let (Some(shadow_pos), Some(background_pos), Some(border_pos)) =
+                (shadow_pos, background_pos, border_pos)
+            {
+                assert!(shadow_pos < background_pos);
+                assert!(background_pos < border_pos);
+            }
+            let shadow_rect = commands.iter().find_map(|cmd| match cmd {
+                browser_paint::DisplayCommand::BoxShadow { rect, .. } => Some(*rect),
+                _ => None,
+            });
+            if let Some(rect) = shadow_rect {
+                // Border-box 100x50 at origin, offset (2,3), spread 1.
+                assert!(approx(rect.x, 1.0));
+                assert!(approx(rect.y, 2.0));
+                assert!(approx(rect.width, 102.0));
+                assert!(approx(rect.height, 52.0));
+            }
+            let border = commands.iter().find_map(|cmd| match cmd {
+                browser_paint::DisplayCommand::BorderSides {
+                    widths,
+                    colors: emitted,
+                    radii,
+                    ..
+                } => Some((*widths, *emitted, *radii)),
+                _ => None,
+            });
+            if let Some((widths, emitted, radii)) = border {
+                assert_eq!(widths, [1.0, 2.0, 3.0, 4.0]);
+                assert_eq!(emitted, colors);
+                assert_eq!(radii, [8.0; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_uniform_border_maps_to_all_sides() {
+        use browser_core::Color;
+
+        let dom = mock_dom(&[(1, None, NodeKind::Element, "")]);
+        let red = Color::from_rgba(255, 0, 0, 255);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(
+            nid(1),
+            ComputedStyle {
+                display: CssDisplay::Block,
+                width: LengthValue::Px(80.0),
+                height: LengthValue::Px(40.0),
+                border_width: LengthValue::Px(2.0),
+                border_color: red,
+                ..ComputedStyle::default()
+            },
+        );
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            let border = frame
+                .display_list
+                .commands()
+                .iter()
+                .find_map(|cmd| match cmd {
+                    browser_paint::DisplayCommand::BorderSides {
+                        widths,
+                        colors: emitted,
+                        radii,
+                        ..
+                    } => Some((*widths, *emitted, *radii)),
+                    _ => None,
+                });
+            assert!(border.is_some());
+            if let Some((widths, emitted, radii)) = border {
+                assert_eq!(widths, [2.0; 4]);
+                assert_eq!(emitted, [red; 4]);
+                assert_eq!(radii, [0.0; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn table_like_grid_stacks_rows_and_splits_cells() {
+        // browser-css has no table display keywords; a table is
+        // approximated as a Grid column of Flex rows whose cells grow.
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+            (3, Some(2), NodeKind::Element, ""),
+            (4, Some(2), NodeKind::Element, ""),
+            (5, Some(1), NodeKind::Element, ""),
+            (6, Some(5), NodeKind::Element, ""),
+            (7, Some(5), NodeKind::Element, ""),
+        ]);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(
+            nid(1),
+            ComputedStyle {
+                display: CssDisplay::Grid,
+                width: LengthValue::Px(300.0),
+                ..ComputedStyle::default()
+            },
+        );
+        for row in [2u64, 5] {
+            styles.insert(
+                nid(row),
+                ComputedStyle {
+                    display: CssDisplay::Flex,
+                    ..ComputedStyle::default()
+                },
+            );
+        }
+        for cell in [3u64, 4, 6, 7] {
+            styles.insert(
+                nid(cell),
+                ComputedStyle {
+                    display: CssDisplay::Block,
+                    height: LengthValue::Px(10.0),
+                    flex_grow: 1.0,
+                    ..ComputedStyle::default()
+                },
+            );
+        }
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            assert!(rect_of(&frame, nid(3)).is_some());
+            assert!(rect_of(&frame, nid(4)).is_some());
+            if let (Some(first), Some(second)) = (rect_of(&frame, nid(3)), rect_of(&frame, nid(4)))
+            {
+                assert!(approx(first.width, 150.0));
+                assert!(approx(second.width, 150.0));
+                assert!(approx(second.x, 150.0));
+            }
+            assert!(rect_of(&frame, nid(6)).is_some());
+            if let Some(cell) = rect_of(&frame, nid(6)) {
+                assert!(approx(cell.y, 10.0));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_block_controls_get_one_line_min_height() {
+        let dom = mock_dom(&[
+            (1, None, NodeKind::Element, ""),
+            (2, Some(1), NodeKind::Element, ""),
+        ]);
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(nid(1), style_block(Some(100.0), Some(100.0)));
+        styles.insert(
+            nid(2),
+            ComputedStyle {
+                display: CssDisplay::InlineBlock,
+                font_size: LengthValue::Px(16.0),
+                ..ComputedStyle::default()
+            },
+        );
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles.clone());
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            assert!(approx(
+                rect_of(&frame, nid(2)).map(|r| r.height).unwrap_or(-1.0),
+                20.0
+            ));
+        }
+
+        // An explicit height wins over the control minimum.
+        if let Some(style) = styles.get_mut(&nid(2)) {
+            style.height = LengthValue::Px(30.0);
+        }
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            assert!(approx(
+                rect_of(&frame, nid(2)).map(|r| r.height).unwrap_or(-1.0),
+                30.0
+            ));
+        }
+    }
+
+    #[test]
+    fn table_tags_get_grid_row_and_cell_layout() {
+        let dom = tagged_dom(
+            &[
+                (1, None, NodeKind::Element, ""),
+                (2, Some(1), NodeKind::Element, ""),
+                (3, Some(2), NodeKind::Element, ""),
+                (4, Some(2), NodeKind::Element, ""),
+                (5, Some(1), NodeKind::Element, ""),
+                (6, Some(5), NodeKind::Element, ""),
+                (7, Some(5), NodeKind::Element, ""),
+            ],
+            &[
+                (1, "table"),
+                (2, "tr"),
+                (3, "td"),
+                (4, "td"),
+                (5, "tr"),
+                (6, "td"),
+                (7, "td"),
+            ],
+        );
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(nid(1), style_block(Some(300.0), None));
+        for row in [2u64, 5] {
+            styles.insert(nid(row), ComputedStyle::default());
+        }
+        for cell in [3u64, 4, 6, 7] {
+            styles.insert(
+                nid(cell),
+                ComputedStyle {
+                    height: LengthValue::Px(10.0),
+                    ..ComputedStyle::default()
+                },
+            );
+        }
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            assert!(rect_of(&frame, nid(3)).is_some());
+            assert!(rect_of(&frame, nid(4)).is_some());
+            if let (Some(first), Some(second)) = (rect_of(&frame, nid(3)), rect_of(&frame, nid(4)))
+            {
+                assert!(approx(first.width, 150.0));
+                assert!(approx(second.width, 150.0));
+                assert!(approx(second.x, 150.0));
+            }
+            assert!(rect_of(&frame, nid(6)).is_some());
+            if let Some(cell) = rect_of(&frame, nid(6)) {
+                assert!(approx(cell.y, 10.0));
+            }
+        }
+    }
+
+    #[test]
+    fn form_control_tags_get_intrinsic_sizes() {
+        let dom = tagged_dom(
+            &[
+                (1, None, NodeKind::Element, ""),
+                (2, Some(1), NodeKind::Element, ""),
+                (3, Some(1), NodeKind::Element, ""),
+                (4, Some(1), NodeKind::Element, ""),
+                (5, Some(1), NodeKind::Element, ""),
+                (6, Some(1), NodeKind::Element, ""),
+                (7, Some(5), NodeKind::Text, "Go"),
+            ],
+            &[
+                (2, "input"),
+                (3, "input"),
+                (4, "textarea"),
+                (5, "button"),
+                (6, "select"),
+            ],
+        );
+        let dom = attr_node(attr_node(dom, 2, "type", "text"), 3, "type", "checkbox");
+        let mut styles: StyleMap = BTreeMap::new();
+        styles.insert(nid(1), style_block(Some(400.0), None));
+        for id in [2u64, 3, 4, 5, 6] {
+            styles.insert(nid(id), ComputedStyle::default());
+        }
+        let engine = TaffyLayoutEngine::new();
+        let input = LayoutInput::new(nid(1), Size::new(800.0, 600.0), styles);
+        let result = engine.layout(&dom, &input);
+        assert!(result.is_ok());
+        if let Ok(frame) = result {
+            // Text input: default 10em width, one line high.
+            if let Some(rect) = rect_of(&frame, nid(2)) {
+                assert!(approx(rect.width, 160.0));
+                assert!(approx(rect.height, 20.0));
+            }
+            // Checkbox: 13x13.
+            if let Some(rect) = rect_of(&frame, nid(3)) {
+                assert!(approx(rect.width, 13.0));
+                assert!(approx(rect.height, 13.0));
+            }
+            // Textarea: 10em wide, two lines high.
+            if let Some(rect) = rect_of(&frame, nid(4)) {
+                assert!(approx(rect.width, 160.0));
+                assert!(approx(rect.height, 40.0));
+            }
+            // Button: one line high, fits its text.
+            if let Some(rect) = rect_of(&frame, nid(5)) {
+                assert!(approx(rect.height, 20.0));
+                assert!(rect.width > 0.0);
+            }
+            // Select: one line high with a minimum width.
+            if let Some(rect) = rect_of(&frame, nid(6)) {
+                assert!(approx(rect.height, 20.0));
+                assert!(approx(rect.width, 80.0));
+            }
         }
     }
 }

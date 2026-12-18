@@ -35,6 +35,9 @@ fn signature_of(doc: &Document, id: NodeId) -> Option<ElementSignature> {
             .unwrap_or_default(),
         attributes: data.attributes.clone(),
         inline_declarations,
+        pseudo: browser_css::PseudoClassState::default(),
+        sibling_index: 0,
+        sibling_count: 1,
     })
 }
 

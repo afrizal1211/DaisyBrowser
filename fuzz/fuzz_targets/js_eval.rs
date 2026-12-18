@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use browser_core::{NodeId, NodeKind, Url};
 use browser_js::{
-    ConsoleLevel, FetchId, JsEngine, JsError, JsFetchResult, JsHost, JsHostError, JsLimits,
-    QuickJsEngine,
+    ConsoleLevel, ControlSnapshot, FetchId, JsEngine, JsError, JsFetchResult, JsHost,
+    JsHostError, JsLimits, QuickJsEngine,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -65,6 +65,26 @@ impl JsHost for FuzzHost {
 
     fn node_attributes(&self, _node: NodeId) -> Vec<(String, String)> {
         Vec::new()
+    }
+
+    fn control(&self, _node: NodeId) -> Option<ControlSnapshot> {
+        None
+    }
+
+    fn set_control(
+        &mut self,
+        _node: NodeId,
+        _state: ControlSnapshot,
+    ) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn focused_node(&self) -> Option<NodeId> {
+        None
+    }
+
+    fn set_focused_node(&mut self, _node: Option<NodeId>) -> Result<(), JsError> {
+        Ok(())
     }
 
     fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {

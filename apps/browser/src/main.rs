@@ -294,6 +294,24 @@ fn signature_of(doc: &Document, id: NodeId) -> Option<ElementSignature> {
             })
             .unwrap_or_default()
     };
+    let siblings = doc
+        .parent_id(id)
+        .map(|parent| doc.child_ids(parent))
+        .unwrap_or_default();
+    let element_siblings: Vec<NodeId> = siblings
+        .into_iter()
+        .filter(|candidate| {
+            matches!(
+                doc.node(*candidate).map(|found| &found.payload),
+                Some(NodePayload::Element(_))
+            )
+        })
+        .collect();
+    let sibling_index = element_siblings
+        .iter()
+        .position(|candidate| *candidate == id)
+        .unwrap_or(0);
+    let sibling_count = element_siblings.len().max(1);
     Some(ElementSignature {
         tag: data.tag.clone(),
         id: data.get_attribute("id").map(ToOwned::to_owned),
@@ -303,6 +321,9 @@ fn signature_of(doc: &Document, id: NodeId) -> Option<ElementSignature> {
             .unwrap_or_default(),
         attributes: data.attributes.clone(),
         inline_declarations,
+        pseudo: browser_css::PseudoClassState::default(),
+        sibling_index,
+        sibling_count,
     })
 }
 

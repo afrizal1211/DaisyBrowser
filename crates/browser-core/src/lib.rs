@@ -670,6 +670,62 @@ pub trait DomTree: Send + Sync {
 
     /// URL of the document, if it was loaded from one.
     fn document_url(&self) -> Option<Url>;
+
+    /// Lower-cased tag name for element nodes; `None` for other kinds
+    /// or when the implementation does not expose tags (Fase 8).
+    fn element_tag_name(&self, _node: NodeId) -> Option<String> {
+        None
+    }
+
+    /// Attribute value by (case-insensitive) name, when exposed
+    /// (Fase 8).
+    fn element_attribute(&self, _node: NodeId, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Interactive form state, when the implementation tracks it
+    /// (Fase 8).
+    fn form_state(&self) -> Option<&FormState> {
+        None
+    }
+}
+
+/// Minimal mutable state for one form control.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FormControlState {
+    /// Current text/value.
+    pub input_value: String,
+    /// Checkbox/radio state.
+    pub checked: bool,
+    /// Selected option index for a `select`.
+    pub selected_index: Option<usize>,
+}
+
+/// Per-document form state shared by the JS bridge, layout, and UI.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FormState {
+    /// Control state keyed by DOM node.
+    pub controls: std::collections::BTreeMap<NodeId, FormControlState>,
+    /// Currently focused control, if any.
+    pub focused_node: Option<NodeId>,
+}
+
+impl FormState {
+    /// Returns the state for `node`, or the default when absent.
+    #[must_use]
+    pub fn control(&self, node: NodeId) -> FormControlState {
+        self.controls.get(&node).cloned().unwrap_or_default()
+    }
+
+    /// Inserts or replaces one control's state.
+    pub fn set_control(&mut self, node: NodeId, state: FormControlState) {
+        self.controls.insert(node, state);
+    }
+
+    /// Sets the focused node, clearing it when `None`.
+    pub fn set_focused(&mut self, node: Option<NodeId>) {
+        self.focused_node = node;
+    }
 }
 
 /// Monotonic atomic [`TabId`] generator. Ids start at 1; 0 is never

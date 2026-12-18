@@ -17,7 +17,8 @@ use rquickjs::{Context, Ctx, Runtime};
 use crate::prelude::{lock_shared, Shared};
 use crate::shadow::{resolve_handle, DomMutation, Handle, ShadowDom};
 use crate::{
-    JsEngine, JsError, JsFetchResult, JsHost, JsHostError, JsLimits, JsValue, ScriptEngine,
+    ControlSnapshot, JsEngine, JsError, JsFetchResult, JsHost, JsHostError, JsLimits, JsValue,
+    ScriptEngine,
 };
 
 enum EngineMsg {
@@ -263,6 +264,22 @@ impl JsHost for NoopHost {
 
     fn node_attributes(&self, _node: NodeId) -> Vec<(String, String)> {
         Vec::new()
+    }
+
+    fn control(&self, _node: NodeId) -> Option<ControlSnapshot> {
+        None
+    }
+
+    fn set_control(&mut self, _node: NodeId, _state: ControlSnapshot) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn focused_node(&self) -> Option<NodeId> {
+        None
+    }
+
+    fn set_focused_node(&mut self, _node: Option<NodeId>) -> Result<(), JsError> {
+        Ok(())
     }
 
     fn create_element(&mut self, _tag: &str) -> Result<NodeId, JsError> {
@@ -856,6 +873,8 @@ mod tests {
         cancelled: bool,
         fetch_body: String,
         fetch_status: u16,
+        controls: BTreeMap<NodeId, ControlSnapshot>,
+        focused: Option<NodeId>,
     }
 
     struct MemoryHost {
@@ -887,6 +906,8 @@ mod tests {
             cancelled: false,
             fetch_body: "hello".to_owned(),
             fetch_status: 200,
+            controls: BTreeMap::new(),
+            focused: None,
         }))
     }
 
@@ -949,6 +970,30 @@ mod tests {
                     .collect(),
                 None => Vec::new(),
             }
+        }
+
+        fn control(&self, node: NodeId) -> Option<ControlSnapshot> {
+            Some(
+                lock_state(&self.state)
+                    .controls
+                    .get(&node)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        }
+
+        fn set_control(&mut self, node: NodeId, state: ControlSnapshot) -> Result<(), JsError> {
+            lock_state(&self.state).controls.insert(node, state);
+            Ok(())
+        }
+
+        fn focused_node(&self) -> Option<NodeId> {
+            lock_state(&self.state).focused
+        }
+
+        fn set_focused_node(&mut self, node: Option<NodeId>) -> Result<(), JsError> {
+            lock_state(&self.state).focused = node;
+            Ok(())
         }
 
         fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {
@@ -1183,6 +1228,36 @@ mod tests {
         if let Some(handle) = handle {
             assert_eq!(guard.shadow.text_content(handle), "hi");
         }
+    }
+
+    #[test]
+    fn form_bindings_roundtrip() {
+        let Some(mut engine) = make_engine() else {
+            return;
+        };
+        let state = sample_state();
+        match eval_with(
+            &mut engine,
+            &state,
+            "const p = document.querySelector('p'); \
+             p.value = 'hello'; p.checked = true; p.focus();",
+        ) {
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        let guard = lock_state(&state);
+        let Some(handle) = guard.shadow.element_by_id("x") else {
+            return;
+        };
+        let node = NodeId::new(handle);
+        match guard.controls.get(&node) {
+            Some(control) => {
+                assert_eq!(control.input_value, "hello");
+                assert!(control.checked);
+            }
+            None => return,
+        }
+        assert_eq!(guard.focused, Some(node));
     }
 
     #[test]

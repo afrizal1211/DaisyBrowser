@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
-use browser_core::Url;
+use browser_core::{NodeId, Url};
 use rquickjs::function::{Opt, Rest};
 use rquickjs::object::Accessor;
 use rquickjs::{Array, Ctx, Function, IntoJs, Object, Persistent, Promise, Value};
@@ -353,6 +353,64 @@ pub(crate) fn make_element<'js>(
         }
     };
     object.prop("textContent", Accessor::new(getter, setter))?;
+
+    let shared_value = Rc::clone(shared);
+    let value_getter = move || -> String {
+        let guard = lock_shared(&shared_value);
+        guard
+            .host
+            .as_ref()
+            .and_then(|host| host.control(NodeId::new(handle)))
+            .map(|state| state.input_value)
+            .unwrap_or_default()
+    };
+    let shared_value_set = Rc::clone(shared);
+    let value_setter = move |value: Value<'js>| {
+        let text = match value.as_string() {
+            Some(text) => text.to_string().unwrap_or_default(),
+            None => format_value(&value),
+        };
+        let mut guard = lock_shared(&shared_value_set);
+        if let Some(host) = guard.host.as_mut() {
+            let mut state = host.control(NodeId::new(handle)).unwrap_or_default();
+            state.input_value = text;
+            let _ = host.set_control(NodeId::new(handle), state);
+        }
+    };
+    object.prop("value", Accessor::new(value_getter, value_setter))?;
+
+    let shared_checked = Rc::clone(shared);
+    let checked_getter = move || -> bool {
+        let guard = lock_shared(&shared_checked);
+        guard
+            .host
+            .as_ref()
+            .and_then(|host| host.control(NodeId::new(handle)))
+            .map(|state| state.checked)
+            .unwrap_or(false)
+    };
+    let shared_checked_set = Rc::clone(shared);
+    let checked_setter = move |value: bool| {
+        let mut guard = lock_shared(&shared_checked_set);
+        if let Some(host) = guard.host.as_mut() {
+            let mut state = host.control(NodeId::new(handle)).unwrap_or_default();
+            state.checked = value;
+            let _ = host.set_control(NodeId::new(handle), state);
+        }
+    };
+    object.prop("checked", Accessor::new(checked_getter, checked_setter))?;
+
+    let shared_focus = Rc::clone(shared);
+    object.set(
+        "focus",
+        Function::new(ctx.clone(), move || {
+            let mut guard = lock_shared(&shared_focus);
+            if let Some(host) = guard.host.as_mut() {
+                let _ = host.set_focused_node(Some(NodeId::new(handle)));
+            }
+        })?,
+    )?;
+
     let shared_tag = Rc::clone(shared);
     object.prop(
         "tagName",
@@ -653,6 +711,26 @@ fn make_document<'js>(
                 }
             },
         )?,
+    )?;
+    let shared_active = Rc::clone(shared);
+    document.prop(
+        "activeElement",
+        Accessor::from(
+            move |ctx: Ctx<'js>| -> Result<Value<'js>, rquickjs::Error> {
+                let handle = {
+                    let guard = lock_shared(&shared_active);
+                    guard
+                        .host
+                        .as_ref()
+                        .and_then(|host| host.focused_node())
+                        .map(NodeId::get)
+                };
+                match handle {
+                    Some(handle) => Ok(make_element(&ctx, &shared_active, handle)?.into_value()),
+                    None => Ok(Value::new_null(ctx.clone())),
+                }
+            },
+        ),
     )?;
     Ok(document)
 }

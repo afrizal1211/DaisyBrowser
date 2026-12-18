@@ -1,13 +1,13 @@
 //! Deterministic `DisplayList` emission from a laid-out tree.
 //!
-//! Order per element (back to front): background, border strips,
-//! `PushClip` (when `overflow: hidden`), own `<img>` image, children
-//! (text runs and nested elements in DOM order), `PopClip`. Boxes are
-//! stored in document coordinates; emitted rects are shifted into
-//! viewport coordinates by `-scroll_y` here.
+//! Order per element (back to front): box shadow, background, per-side
+//! border, `PushClip` (when overflow clips), own `<img>` image, children
+//! (ordered by stacking z-index, document order for ties), `PopClip`.
+//! Boxes are stored in document coordinates; emitted rects are shifted
+//! into viewport coordinates by `-scroll_y` here.
 
-use browser_core::{DomTree, NodeId, Rect, ResourceId, Size};
-use browser_css::{ComputedStyle, LengthValue};
+use browser_core::{Color, DomTree, NodeId, Rect, ResourceId, Size};
+use browser_css::{ComputedStyle, Display as CssDisplay, LengthValue, Overflow, Position};
 use browser_paint::{DisplayCommand, DisplayList};
 
 use super::text_shaper::{TextShaper, LINE_HEIGHT_FACTOR};
@@ -64,6 +64,109 @@ fn shifted(rect: Rect, scroll_y: f32) -> Rect {
     }
 }
 
+/// Resolves a length to pixels preserving negative values (shadow and
+/// inset offsets). Percentages resolve to 0.
+fn resolve_signed_px(value: LengthValue, font_px: f32, viewport: Size) -> f32 {
+    let resolved = match value {
+        LengthValue::Auto | LengthValue::Percent(_) => None,
+        LengthValue::Px(px) => Some(px),
+        LengthValue::Em(em) => Some(em * font_px),
+        LengthValue::Rem(rem) => Some(rem * 16.0),
+        LengthValue::Vw(vw) => Some(vw / 100.0 * viewport.width),
+        LengthValue::Vh(vh) => Some(vh / 100.0 * viewport.height),
+    };
+    match resolved {
+        Some(value) if value.is_finite() => value.clamp(-1024.0, 1024.0),
+        _ => 0.0,
+    }
+}
+
+/// Effective per-side border widths and colors as
+/// [top, right, bottom, left]. The Fase 8 side arrays win when any side
+/// width is non-zero; otherwise the legacy uniform `border_width` /
+/// `border_color` fields are used, so older styles keep working.
+pub(crate) fn effective_border(
+    style: &ComputedStyle,
+    font_px: f32,
+    viewport: Size,
+) -> ([f32; 4], [Color; 4]) {
+    let sides = style
+        .border_width_sides
+        .map(|value| resolve_fixed_px(value, font_px, viewport));
+    if sides.iter().any(|width| *width > 0.0) {
+        (sides, style.border_color_sides)
+    } else {
+        let uniform = resolve_fixed_px(style.border_width, font_px, viewport);
+        ([uniform; 4], [style.border_color; 4])
+    }
+}
+
+/// Resolves [top-left, top-right, bottom-right, bottom-left] corner
+/// radii in pixels, clamped to half the box's smaller side.
+fn resolved_radii(style: &ComputedStyle, font_px: f32, viewport: Size, rect: Rect) -> [f32; 4] {
+    let reference = rect.width.min(rect.height).max(0.0);
+    let max_radius = reference / 2.0;
+    style.border_radius.map(|value| {
+        let px = match value {
+            LengthValue::Percent(percent) => reference * (percent / 100.0),
+            _ => resolve_fixed_px(value, font_px, viewport),
+        };
+        if px.is_finite() {
+            px.clamp(0.0, max_radius)
+        } else {
+            0.0
+        }
+    })
+}
+
+/// z-index used for sibling paint ordering. CSS applies z-index to
+/// positioned boxes and to flex/grid items; other boxes sort as 0 so
+/// document order stays stable for ties.
+pub(crate) fn stacking_z(style: Option<&ComputedStyle>, parent_is_flex_or_grid: bool) -> i32 {
+    match style {
+        Some(style)
+            if style.z_index != 0
+                && (style.position != Position::Static || parent_is_flex_or_grid) =>
+        {
+            style.z_index
+        }
+        _ => 0,
+    }
+}
+
+/// Display lines for a form control element (Fase 8): the live form
+/// value wins over the `value` attribute (or, for `textarea`, its text
+/// content). Password values are masked with one bullet per character
+/// and never reach the display list in clear text. Non-text controls
+/// and unknown tags yield no lines.
+fn control_text_lines(
+    tag: &str,
+    input_type: Option<&str>,
+    live_value: Option<&str>,
+    value_attr: Option<&str>,
+    text_content: Option<&str>,
+) -> Vec<String> {
+    if tag.eq_ignore_ascii_case("input") {
+        let kind = input_type.unwrap_or("text");
+        if matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "checkbox" | "radio" | "button" | "submit" | "reset" | "image" | "file" | "hidden"
+        ) {
+            return Vec::new();
+        }
+        let value = live_value.or(value_attr).unwrap_or("");
+        if kind.eq_ignore_ascii_case("password") {
+            return vec!["•".repeat(value.chars().count())];
+        }
+        return vec![value.to_string()];
+    }
+    if tag.eq_ignore_ascii_case("textarea") {
+        let value = live_value.or(text_content).unwrap_or("");
+        return value.split('\n').map(ToOwned::to_owned).collect();
+    }
+    Vec::new()
+}
+
 /// Builds the display list for one laid-out frame.
 pub(crate) fn build_display_list(
     dom: &dyn DomTree,
@@ -101,7 +204,11 @@ fn emit(
 ) {
     match dom.node_kind(node) {
         Some(browser_core::NodeKind::Document) => {
-            for child in dom.child_ids(node) {
+            let mut children: Vec<(usize, NodeId)> =
+                dom.child_ids(node).into_iter().enumerate().collect();
+            children
+                .sort_by_key(|(index, child)| (stacking_z(input.styles.get(child), false), *index));
+            for (_, child) in children {
                 emit(
                     child,
                     None,
@@ -125,45 +232,61 @@ fn emit(
             let font_px = resolve_font_px(style, parent_font_px, input.viewport);
             let rect = shifted(layout_box.rect, input.scroll_y);
             let content = shifted(layout_box.content_rect, input.scroll_y);
+            let radii = resolved_radii(style, font_px, input.viewport, rect);
 
-            if !style.background_color.is_transparent() {
-                out.push(DisplayCommand::RoundedRect {
-                    rect,
-                    radius: 0.0,
-                    color: style.background_color,
-                });
-            }
-
-            let border_px = resolve_fixed_px(style.border_width, font_px, input.viewport);
-            if border_px > 0.0 && !style.border_color.is_transparent() {
-                let strips = [
-                    Rect::new(rect.x, rect.y, rect.width, border_px),
-                    Rect::new(
-                        rect.x,
-                        rect.y + rect.height - border_px,
-                        rect.width,
-                        border_px,
-                    ),
-                    Rect::new(rect.x, rect.y, border_px, rect.height),
-                    Rect::new(
-                        rect.x + rect.width - border_px,
-                        rect.y,
-                        border_px,
-                        rect.height,
-                    ),
-                ];
-                for strip in strips {
-                    if strip.width > 0.0 && strip.height > 0.0 {
-                        out.push(DisplayCommand::RoundedRect {
-                            rect: strip,
-                            radius: 0.0,
-                            color: style.border_color,
+            if let Some(shadow) = style.box_shadow {
+                if !shadow.inset && !shadow.color.is_transparent() {
+                    let offset_x = resolve_signed_px(shadow.offset_x, font_px, input.viewport);
+                    let offset_y = resolve_signed_px(shadow.offset_y, font_px, input.viewport);
+                    let spread = resolve_signed_px(shadow.spread, font_px, input.viewport);
+                    let blur = resolve_fixed_px(shadow.blur, font_px, input.viewport);
+                    let shadow_rect = Rect::new(
+                        rect.x + offset_x - spread,
+                        rect.y + offset_y - spread,
+                        (rect.width + 2.0 * spread).max(0.0),
+                        (rect.height + 2.0 * spread).max(0.0),
+                    );
+                    if !shadow_rect.is_empty() {
+                        out.push(DisplayCommand::BoxShadow {
+                            rect: shadow_rect,
+                            radius: radii.iter().copied().fold(0.0, f32::max),
+                            blur,
+                            color: shadow.color,
                         });
                     }
                 }
             }
 
-            if style.overflow_hidden {
+            if !style.background_color.is_transparent() {
+                if radii.iter().any(|radius| *radius > 0.0) {
+                    out.push(DisplayCommand::RoundedRectRadii {
+                        rect,
+                        radii,
+                        color: style.background_color,
+                    });
+                } else {
+                    out.push(DisplayCommand::RoundedRect {
+                        rect,
+                        radius: 0.0,
+                        color: style.background_color,
+                    });
+                }
+            }
+
+            let (border_widths, border_colors) = effective_border(style, font_px, input.viewport);
+            if border_widths.iter().any(|width| *width > 0.0)
+                && border_colors.iter().any(|color| !color.is_transparent())
+            {
+                out.push(DisplayCommand::BorderSides {
+                    rect,
+                    widths: border_widths,
+                    colors: border_colors,
+                    radii,
+                });
+            }
+
+            let clips = style.overflow_hidden || !matches!(style.overflow, Overflow::Visible);
+            if clips {
                 out.push(DisplayCommand::PushClip { rect: content });
             }
 
@@ -182,7 +305,71 @@ fn emit(
                 }
             }
 
-            for child in dom.child_ids(node) {
+            // Fase 8: draw the current value of text controls inside
+            // their box (password masked). Single-line inputs take the
+            // first shaped line; textareas may take several.
+            if content.width > 0.0 && content.height > 0.0 {
+                if let Some(tag) = dom.element_tag_name(node) {
+                    if tag.eq_ignore_ascii_case("input") || tag.eq_ignore_ascii_case("textarea") {
+                        let type_attr = dom.element_attribute(node, "type");
+                        let value_attr = dom.element_attribute(node, "value");
+                        let text_content = dom.text_content(node);
+                        let live_value = dom
+                            .form_state()
+                            .and_then(|state| state.controls.get(&node))
+                            .map(|control| control.input_value.clone());
+                        let raw_lines = control_text_lines(
+                            &tag,
+                            type_attr.as_deref(),
+                            live_value.as_deref(),
+                            value_attr.as_deref(),
+                            text_content.as_deref(),
+                        );
+                        let single_line = tag.eq_ignore_ascii_case("input");
+                        let mut line_index = 0usize;
+                        'lines: for raw in &raw_lines {
+                            if raw.is_empty() {
+                                if !single_line {
+                                    line_index += 1;
+                                }
+                                continue;
+                            }
+                            let shaped = shaper.shape(raw, font_px, content.width);
+                            for line in &shaped {
+                                let y = content.y
+                                    + line_index as f32 * font_px * LINE_HEIGHT_FACTOR
+                                    + font_px;
+                                if y > content.y + content.height {
+                                    break 'lines;
+                                }
+                                out.push(DisplayCommand::TextRun {
+                                    x: content.x,
+                                    y,
+                                    text: line.text.clone(),
+                                    color: style.color,
+                                    font_size: font_px,
+                                });
+                                line_index += 1;
+                                if single_line {
+                                    break 'lines;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let parent_is_flex_or_grid =
+                matches!(style.display, CssDisplay::Flex | CssDisplay::Grid);
+            let mut children: Vec<(usize, NodeId)> =
+                dom.child_ids(node).into_iter().enumerate().collect();
+            children.sort_by_key(|(index, child)| {
+                (
+                    stacking_z(input.styles.get(child), parent_is_flex_or_grid),
+                    *index,
+                )
+            });
+            for (_, child) in children {
                 emit(
                     child,
                     Some(style),
@@ -196,7 +383,7 @@ fn emit(
                 );
             }
 
-            if style.overflow_hidden {
+            if clips {
                 out.push(DisplayCommand::PopClip);
             }
         }
@@ -234,5 +421,54 @@ fn emit(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod control_text_tests {
+    use super::control_text_lines;
+
+    #[test]
+    fn password_values_are_masked() {
+        let lines = control_text_lines("input", Some("password"), Some("s3cret"), None, None);
+        assert_eq!(lines, vec!["••••••"]);
+        let from_attr = control_text_lines("input", Some("PASSWORD"), None, Some("abc"), None);
+        assert_eq!(from_attr, vec!["•••"]);
+    }
+
+    #[test]
+    fn text_input_prefers_live_value_then_attribute() {
+        assert_eq!(
+            control_text_lines("input", Some("text"), Some("live"), Some("attr"), None),
+            vec!["live"]
+        );
+        assert_eq!(
+            control_text_lines("input", None, None, Some("attr"), None),
+            vec!["attr"]
+        );
+        assert_eq!(
+            control_text_lines("input", Some("text"), Some(""), Some("attr"), None),
+            vec![""]
+        );
+    }
+
+    #[test]
+    fn non_text_controls_and_other_tags_have_no_lines() {
+        for kind in ["checkbox", "radio", "button", "submit", "hidden"] {
+            assert!(control_text_lines("input", Some(kind), Some("x"), None, None).is_empty());
+        }
+        assert!(control_text_lines("div", None, Some("x"), None, None).is_empty());
+    }
+
+    #[test]
+    fn textarea_splits_lines_and_falls_back_to_content() {
+        assert_eq!(
+            control_text_lines("textarea", None, None, None, Some("one\ntwo")),
+            vec!["one", "two"]
+        );
+        assert_eq!(
+            control_text_lines("textarea", None, Some("typed"), None, Some("initial")),
+            vec!["typed"]
+        );
     }
 }
