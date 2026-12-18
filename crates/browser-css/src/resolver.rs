@@ -32,6 +32,13 @@ struct MatchBudget<'a> {
     started: Instant,
 }
 
+fn contains_var_function(value: &str) -> bool {
+    value
+        .as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"var("))
+}
+
 /// Cascade rank for one declaration; higher wins.
 ///
 /// Normal order: user agent (0), author (1), user (2), inline author (3).
@@ -644,7 +651,7 @@ impl CascadeResolver {
                     continue;
                 }
                 let declaration_cost = rule.declarations.iter().fold(0usize, |total, decl| {
-                    let value_cost = if decl.value.contains("var(") {
+                    let value_cost = if contains_var_function(&decl.value) {
                         32 * 64 * 1024
                     } else {
                         decl.value.len()
@@ -710,7 +717,12 @@ impl CascadeResolver {
                 custom.insert(candidate.property.clone(), candidate.value.clone());
             }
         }
+        let mut substitutions = 0usize;
         for candidate in &candidates {
+            substitutions = substitutions.saturating_add(1);
+            if substitutions.is_multiple_of(64) && started.elapsed() >= MATCH_TIME_BUDGET {
+                return;
+            }
             if candidate.property.starts_with("--") {
                 continue;
             }
