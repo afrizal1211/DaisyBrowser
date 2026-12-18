@@ -26,6 +26,12 @@ const MATCH_WORK_BUDGET: usize = 2_000_000_000;
 /// Wall-clock ceiling for one `resolve_tree` cascade, a hard backstop.
 const MATCH_TIME_BUDGET: Duration = Duration::from_millis(1000);
 
+#[derive(Clone, Copy)]
+struct MatchBudget<'a> {
+    budget: &'a std::cell::Cell<usize>,
+    started: Instant,
+}
+
 /// Cascade rank for one declaration; higher wins.
 ///
 /// Normal order: user agent (0), author (1), user (2), inline author (3).
@@ -573,8 +579,9 @@ impl CascadeResolver {
         ancestors: &[ElementSignature],
         stylesheets: &[Stylesheet],
         ctx: &MediaContext,
-        budget: &std::cell::Cell<usize>,
+        budget: MatchBudget<'_>,
     ) {
+        let MatchBudget { budget, started } = budget;
         struct Candidate {
             rank: u8,
             specificity: Specificity,
@@ -587,8 +594,10 @@ impl CascadeResolver {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut sequence: u32 = 0;
         let mut counter: u32 = 0;
-        let started = Instant::now();
         let mut evaluations = 0usize;
+        if started.elapsed() >= MATCH_TIME_BUDGET {
+            return;
+        }
         for sheet in stylesheets {
             for rule in sheet.rules() {
                 evaluations = evaluations.saturating_add(1);
@@ -636,7 +645,7 @@ impl CascadeResolver {
                 }
                 let declaration_cost = rule.declarations.iter().fold(0usize, |total, decl| {
                     let value_cost = if decl.value.contains("var(") {
-                        64 * 1024
+                        32 * 64 * 1024
                     } else {
                         decl.value.len()
                     };
@@ -649,8 +658,14 @@ impl CascadeResolver {
                     break;
                 }
                 budget.set(budget.get() - declaration_cost);
+                let mut expansions = 0usize;
                 for declaration in &rule.declarations {
                     for expanded in crate::value::expand_declaration(declaration) {
+                        expansions = expansions.saturating_add(1);
+                        if expansions.is_multiple_of(256) && started.elapsed() >= MATCH_TIME_BUDGET
+                        {
+                            return;
+                        }
                         let (value, important) = crate::value::split_important(&expanded.value);
                         candidates.push(Candidate {
                             rank: cascade_rank(sheet.origin(), important, false),
@@ -723,7 +738,10 @@ impl CascadeResolver {
             ancestors,
             stylesheets,
             ctx,
-            &std::cell::Cell::new(usize::MAX),
+            MatchBudget {
+                budget: &std::cell::Cell::new(usize::MAX),
+                started: Instant::now(),
+            },
         );
         style
     }
@@ -745,7 +763,10 @@ impl CascadeResolver {
             parent,
             stylesheets,
             ctx,
-            &std::cell::Cell::new(usize::MAX),
+            MatchBudget {
+                budget: &std::cell::Cell::new(usize::MAX),
+                started: Instant::now(),
+            },
         )
     }
 
@@ -756,7 +777,7 @@ impl CascadeResolver {
         parent: Option<&ComputedStyle>,
         stylesheets: &[Stylesheet],
         ctx: &MediaContext,
-        budget: &std::cell::Cell<usize>,
+        budget: MatchBudget<'_>,
     ) -> ComputedStyle {
         let mut style = ComputedStyle::default();
         if let Some(parent_style) = parent {
@@ -789,7 +810,7 @@ impl CascadeResolver {
             signature_of: &'a dyn Fn(NodeId) -> Option<ElementSignature>,
             stylesheets: &'a [Stylesheet],
             ctx: &'a MediaContext,
-            budget: &'a std::cell::Cell<usize>,
+            budget: MatchBudget<'a>,
         }
 
         impl Walk<'_> {
@@ -838,13 +859,17 @@ impl CascadeResolver {
         }
 
         let budget = std::cell::Cell::new(MATCH_WORK_BUDGET);
+        let started = Instant::now();
         let walk = Walk {
             resolver: self,
             dom,
             signature_of,
             stylesheets,
             ctx,
-            budget: &budget,
+            budget: MatchBudget {
+                budget: &budget,
+                started,
+            },
         };
         let mut map = StyleMap::new();
         walk.visit(dom.root_id(), &[], None, &mut map, 0);

@@ -313,6 +313,7 @@ impl ComplexSelector {
                     .saturating_add(compound.pseudos.len())
                     .saturating_add(usize::from(compound.tag.is_some()))
                     .saturating_add(usize::from(compound.id.is_some()))
+                    .max(1)
             })
             .sum()
     }
