@@ -1409,6 +1409,19 @@ impl AppDelegate {
         self.pages.get(&tab)
     }
 
+    fn sync_security_from_active_tab(&self, state: &mut UiState) {
+        let (private, blocker) = match state.active_tab_id() {
+            Some(tab) => (
+                self.js_client.tab_mode(tab) == TabMode::Private,
+                self.js_client.blocker_enabled_for(tab),
+            ),
+            None => (false, false),
+        };
+        state.security_mut().private = private;
+        state.security_mut().blocker_enabled = blocker;
+        self.private_next.store(private, Ordering::Relaxed);
+    }
+
     fn commit_control(
         &mut self,
         tab: TabId,
@@ -1876,6 +1889,7 @@ impl WindowDelegate for AppDelegate {
                 if self.current_tab == Some(*tab) {
                     self.current_tab = None;
                 }
+                self.sync_security_from_active_tab(state);
             }
             UiAction::ToggleBlocker => {
                 let enabled = state.security().blocker_enabled;
@@ -1885,19 +1899,23 @@ impl WindowDelegate for AppDelegate {
                 state.security_mut().blocker_enabled = !enabled;
             }
             UiAction::TogglePrivate => {
-                let private = state.security().private;
-                let now_private = !private;
-                state.security_mut().private = now_private;
-                self.private_next.store(now_private, Ordering::Relaxed);
+                let active = state.active_tab().map(|tab| tab.id);
+                let current = match active {
+                    Some(tab) => self.js_client.tab_mode(tab) == TabMode::Private,
+                    None => state.security().private,
+                };
+                let now_private = !current;
                 let mode = if now_private {
                     TabMode::Private
                 } else {
                     TabMode::Normal
                 };
-                if let Some(tab) = state.active_tab().map(|tab| tab.id) {
+                if let Some(tab) = active {
                     self.js_client.open_tab(tab, mode);
                     self.storage_hub.drop_tab(tab);
                 }
+                state.security_mut().private = now_private;
+                self.private_next.store(now_private, Ordering::Relaxed);
             }
             UiAction::PermissionDecision { kind, allow } => {
                 if state.security().permission == Some(*kind) {
@@ -1913,9 +1931,8 @@ impl WindowDelegate for AppDelegate {
                     }
                 }
             }
-            UiAction::ActivateTab { tab } => {
-                state.security_mut().private = self.js_client.tab_mode(*tab) == TabMode::Private;
-                state.security_mut().blocker_enabled = self.js_client.blocker_enabled_for(*tab);
+            UiAction::ActivateTab { .. } => {
+                self.sync_security_from_active_tab(state);
             }
             _ => {}
         }
@@ -1977,6 +1994,7 @@ impl WindowDelegate for AppDelegate {
             let _ = state.activate_tab(tab);
             self.current_tab = Some(tab);
             self.pages.insert(tab, page);
+            self.sync_security_from_active_tab(state);
         }
         // Drive timers/fetch completions for the current page.
         let js_work = self.current_page().and_then(|page| {
