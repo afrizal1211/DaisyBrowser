@@ -14,6 +14,12 @@
 //! without bound. Vertex buffers grow to the next power of two and are
 //! reused across frames, bounded by `MAX_INSTANCE_BYTES`.
 //!
+//! Per-frame staging vectors are reused across frames, instance
+//! segments batch by effective scissor rectangle, and an unchanged
+//! instance payload skips its upload. The viewport/scroll uniform is
+//! only re-uploaded when it actually changes, so scrolling does not
+//! touch instance buffers.
+//!
 //! Text staging needs a font. When the crate is built with
 //! `backend-cpu` (the default) `fontdue` is available, so
 //! [`GpuRenderer::set_font`]/[`GpuRenderer::load_system_font`] rasterize
@@ -52,17 +58,18 @@ const QUAD_STRIDE: u64 = 48;
 const BORDER_STRIDE: u64 = 112;
 const TEXTURE_STRIDE: u64 = 48;
 
-/// Uniform viewport data uploaded each frame (16 bytes).
+/// Uniform viewport data uploaded when the viewport or scroll changes
+/// (16 bytes).
 ///
 /// Layout mirrors the `Globals` struct in `shader.wgsl`: two `vec2`
-/// fields side by side. Alignment is 4 (`f32` arrays); `_padding`
-/// rounds the block up to the 16 bytes the WGSL uniform layout and
-/// the host struct agree on.
+/// fields side by side. `scroll_offset` is subtracted from every
+/// instance position in the vertex stage, so scrolling re-uploads only
+/// this uniform instead of the instance buffers.
 #[repr(C)]
 #[derive(bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug)]
 pub struct Globals {
     viewport_size: [f32; 2],
-    _padding: [f32; 2],
+    scroll_offset: [f32; 2],
 }
 
 /// One instanced rounded rectangle (48 bytes).
@@ -448,11 +455,19 @@ enum SegmentKind {
     Image,
 }
 
-/// One contiguous run of instances drawn with one pipeline and clip.
+/// Effective scissor rectangle as `[x, y, width, height]`.
+type ScissorRect = [u32; 4];
+
+/// One contiguous run of instances drawn with one pipeline and one
+/// effective scissor rectangle.
+///
+/// Segments key on the *clamped* scissor rather than the raw clip rect:
+/// two different clips that clamp to the same surface rectangle are
+/// visually identical and batch into one draw call.
 #[derive(Clone, Copy, Debug)]
 struct Segment {
     kind: SegmentKind,
-    clip: Option<Rect>,
+    scissor: ScissorRect,
     start: usize,
     count: usize,
 }
@@ -471,23 +486,60 @@ fn push_segment_instance(
     segments: &mut Vec<Segment>,
     pending: &mut Option<Segment>,
     kind: SegmentKind,
-    clip: Option<Rect>,
+    scissor: ScissorRect,
     start: usize,
 ) {
     let same = pending
         .as_ref()
-        .is_some_and(|segment| segment.kind == kind && segment.clip == clip);
+        .is_some_and(|segment| segment.kind == kind && segment.scissor == scissor);
     if !same {
         flush_segment(pending, segments);
         *pending = Some(Segment {
             kind,
-            clip,
+            scissor,
             start,
             count: 0,
         });
     }
     if let Some(segment) = pending.as_mut() {
         segment.count += 1;
+    }
+}
+
+/// Pipeline family used by one segment kind.
+///
+/// Glyph and image segments share the atlas pipeline; only their bind
+/// group differs, so pipeline switches are skipped when alternating
+/// between them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PipelineKind {
+    Rect,
+    Shadow,
+    Border,
+    Texture,
+}
+
+fn pipeline_kind(kind: SegmentKind) -> PipelineKind {
+    match kind {
+        SegmentKind::Rect => PipelineKind::Rect,
+        SegmentKind::Shadow => PipelineKind::Shadow,
+        SegmentKind::Border => PipelineKind::Border,
+        SegmentKind::Glyph | SegmentKind::Image => PipelineKind::Texture,
+    }
+}
+
+/// Atlas bind group selected by a textured segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AtlasKind {
+    Glyph,
+    Image,
+}
+
+fn atlas_kind(kind: SegmentKind) -> Option<AtlasKind> {
+    match kind {
+        SegmentKind::Glyph => Some(AtlasKind::Glyph),
+        SegmentKind::Image => Some(AtlasKind::Image),
+        SegmentKind::Rect | SegmentKind::Shadow | SegmentKind::Border => None,
     }
 }
 
@@ -500,29 +552,22 @@ fn current_clip(stack: &[browser_core::Rect]) -> Option<browser_core::Rect> {
     Some(iter.fold(first, |accumulated, rect| accumulated.intersect(&rect)))
 }
 
-/// Applies `clip` as the render pass scissor rectangle.
+/// Clamps `clip` to the surface, producing the render pass scissor.
 ///
 /// `None` selects the full surface. A clip with any non-finite
 /// coordinate selects an empty (zero-size) scissor, which draws
 /// nothing. Coordinates are clamped to the surface; a fractional
 /// origin truncates toward zero through the `u32` cast.
-fn apply_scissor(
-    pass: &mut wgpu::RenderPass<'_>,
-    clip: Option<browser_core::Rect>,
-    surface_w: u32,
-    surface_h: u32,
-) {
+fn scissor_rect(clip: Option<browser_core::Rect>, surface_w: u32, surface_h: u32) -> ScissorRect {
     let Some(rect) = clip else {
-        pass.set_scissor_rect(0, 0, surface_w, surface_h);
-        return;
+        return [0, 0, surface_w, surface_h];
     };
     if !rect.x.is_finite()
         || !rect.y.is_finite()
         || !rect.width.is_finite()
         || !rect.height.is_finite()
     {
-        pass.set_scissor_rect(0, 0, 0, 0);
-        return;
+        return [0, 0, 0, 0];
     }
     let surface_wf = surface_w as f32;
     let surface_hf = surface_h as f32;
@@ -530,7 +575,12 @@ fn apply_scissor(
     let y0 = rect.y.clamp(0.0, surface_hf) as u32;
     let x1 = rect.right().clamp(0.0, surface_wf) as u32;
     let y1 = rect.bottom().clamp(0.0, surface_hf) as u32;
-    pass.set_scissor_rect(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+/// Applies an already clamped scissor rectangle to the render pass.
+fn apply_scissor(pass: &mut wgpu::RenderPass<'_>, scissor: ScissorRect) {
+    pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
 }
 
 /// True for a positive, finite rectangle.
@@ -650,6 +700,18 @@ fn create_pipeline(
     })
 }
 
+/// Power-of-two instance capacity for `needed` instances.
+///
+/// Returns the current capacity unchanged when it already covers the
+/// request (buffers never shrink), and `None` only when rounding
+/// overflows `usize`.
+fn instance_capacity(current: usize, needed: usize) -> Option<usize> {
+    if needed == 0 || current >= needed {
+        return Some(current);
+    }
+    needed.checked_next_power_of_two()
+}
+
 /// Grows `buffer` to a power-of-two instance capacity when needed.
 fn ensure_buffer(
     device: &wgpu::Device,
@@ -659,12 +721,12 @@ fn ensure_buffer(
     stride: u64,
     label: &str,
 ) -> Result<(), PaintError> {
-    if needed == 0 || *capacity >= needed {
+    let Some(rounded) = instance_capacity(*capacity, needed) else {
+        return Err(PaintError::Resource(format!("{label} capacity overflow")));
+    };
+    if rounded == *capacity {
         return Ok(());
     }
-    let rounded = needed
-        .checked_next_power_of_two()
-        .ok_or_else(|| PaintError::Resource(format!("{label} capacity overflow")))?;
     let byte_size = u64::try_from(rounded)
         .ok()
         .and_then(|instances| instances.checked_mul(stride))
@@ -677,6 +739,93 @@ fn ensure_buffer(
     }));
     *capacity = rounded;
     Ok(())
+}
+
+/// Upload bookkeeping for one instance buffer.
+///
+/// A frame whose instance payload is byte-identical to the previous
+/// upload (for example when only the scissor/viewport changed) skips
+/// `write_buffer` entirely. Capacity changes invalidate the state
+/// because the destination buffer was recreated.
+#[derive(Clone, Copy, Debug, Default)]
+struct UploadState {
+    digest: u64,
+    len: usize,
+    valid: bool,
+}
+
+impl UploadState {
+    fn needs_upload(&self, digest: u64, len: usize) -> bool {
+        !self.valid || self.len != len || self.digest != digest
+    }
+
+    fn record(&mut self, digest: u64, len: usize) {
+        self.digest = digest;
+        self.len = len;
+        self.valid = true;
+    }
+
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+}
+
+/// Deterministic FNV-1a digest over an instance slice.
+fn instance_digest<T: bytemuck::Pod>(items: &[T]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &byte in bytemuck::cast_slice::<T, u8>(items) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Uploads `items` only when their digest or length changed.
+fn upload_if_changed<T: bytemuck::Pod>(
+    queue: &wgpu::Queue,
+    buffer: Option<&wgpu::Buffer>,
+    state: &mut UploadState,
+    items: &[T],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let digest = instance_digest(items);
+    if !state.needs_upload(digest, items.len()) {
+        return;
+    }
+    let Some(buffer) = buffer else {
+        return;
+    };
+    queue.write_buffer(buffer, 0, bytemuck::cast_slice(items));
+    state.record(digest, items.len());
+}
+
+/// Per-frame staging vectors kept between frames.
+///
+/// `begin` clears the lengths but keeps the heap capacity, so steady
+/// frames reuse the same allocations instead of growing new ones.
+#[derive(Default)]
+struct FrameScratch {
+    quads: Vec<QuadInstance>,
+    borders: Vec<BorderInstance>,
+    textures: Vec<TextureInstance>,
+    segments: Vec<Segment>,
+    clip_stack: Vec<Rect>,
+    pending: Option<Segment>,
+}
+
+impl FrameScratch {
+    fn begin(&mut self) {
+        self.quads.clear();
+        self.borders.clear();
+        self.textures.clear();
+        self.segments.clear();
+        self.clip_stack.clear();
+        self.pending = None;
+    }
 }
 
 /// `wgpu` renderer presenting to a surface.
@@ -698,6 +847,10 @@ pub struct GpuRenderer {
     borders_capacity: usize,
     textures_buffer: Option<wgpu::Buffer>,
     textures_capacity: usize,
+    quads_upload: UploadState,
+    borders_upload: UploadState,
+    textures_upload: UploadState,
+    scratch: FrameScratch,
     glyph_atlas: Atlas,
     image_atlas: Atlas,
     images: BTreeMap<ResourceId, ImageHandle>,
@@ -707,6 +860,7 @@ pub struct GpuRenderer {
     glyph_cache: BTreeMap<(u32, u32), CachedGlyph>,
     width: u32,
     height: u32,
+    scroll_offset: [f32; 2],
 }
 
 impl GpuRenderer {
@@ -975,6 +1129,13 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Viewport size only changes on resize, so it is uploaded here
+        // and in `resize` instead of every frame.
+        let globals = Globals {
+            viewport_size: [width as f32, height as f32],
+            scroll_offset: [0.0, 0.0],
+        };
+        queue.write_buffer(&globals_buffer, 0, bytemuck::cast_slice(&[globals]));
 
         let globals_layout = rect_pipeline.get_bind_group_layout(0);
         let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1042,6 +1203,10 @@ impl GpuRenderer {
             borders_capacity: 0,
             textures_buffer: None,
             textures_capacity: 0,
+            quads_upload: UploadState::default(),
+            borders_upload: UploadState::default(),
+            textures_upload: UploadState::default(),
+            scratch: FrameScratch::default(),
             glyph_atlas,
             image_atlas,
             images: BTreeMap::new(),
@@ -1051,6 +1216,7 @@ impl GpuRenderer {
             glyph_cache: BTreeMap::new(),
             width,
             height,
+            scroll_offset: [0.0, 0.0],
         })
     }
 
@@ -1064,6 +1230,36 @@ impl GpuRenderer {
     #[must_use]
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Sets the content scroll offset applied in the vertex shader.
+    ///
+    /// Positive values move content left/up, matching a scroll position.
+    /// Because the offset lives in the globals uniform, a scroll-only frame
+    /// skips instance-buffer uploads entirely. Non-finite values are
+    /// ignored, and an unchanged offset is a no-op.
+    pub fn set_scroll_offset(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() || self.scroll_offset == [x, y] {
+            return;
+        }
+        self.scroll_offset = [x, y];
+        self.upload_globals();
+    }
+
+    /// Current content scroll offset.
+    #[must_use]
+    pub fn scroll_offset(&self) -> [f32; 2] {
+        self.scroll_offset
+    }
+
+    /// Uploads the small viewport/scroll uniform.
+    fn upload_globals(&self) {
+        let globals = Globals {
+            viewport_size: [self.width as f32, self.height as f32],
+            scroll_offset: self.scroll_offset,
+        };
+        self._queue
+            .write_buffer(&self.globals_buffer, 0, bytemuck::cast_slice(&[globals]));
     }
 
     /// Resizes the surface configuration.
@@ -1080,6 +1276,7 @@ impl GpuRenderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self._device, &self.config);
+        self.upload_globals();
         FrameStatus::Reconfigured
     }
 
@@ -1146,7 +1343,7 @@ impl GpuRenderer {
         text: &str,
         color: &browser_core::Color,
         font_size: f32,
-        clip: Option<Rect>,
+        scissor: ScissorRect,
         textures: &mut Vec<TextureInstance>,
         segments: &mut Vec<Segment>,
         pending: &mut Option<Segment>,
@@ -1227,7 +1424,7 @@ impl GpuRenderer {
                         uv: uv_rect(region, GLYPH_ATLAS_SIZE),
                         color,
                     });
-                    push_segment_instance(segments, pending, SegmentKind::Glyph, clip, start);
+                    push_segment_instance(segments, pending, SegmentKind::Glyph, scissor, start);
                 }
             }
             if entry.advance_width.is_finite() {
@@ -1251,6 +1448,20 @@ impl GpuRenderer {
     // `#[non_exhaustive]`, so future variants land in `_`.
     #[allow(unreachable_patterns)]
     pub fn render(&mut self, list: &DisplayList) -> Result<FrameStatus, PaintError> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.begin();
+        let result = self.render_frame(list, &mut scratch);
+        self.scratch = scratch;
+        result
+    }
+
+    /// Draws one frame using caller-owned staging vectors.
+    #[allow(unreachable_patterns)]
+    fn render_frame(
+        &mut self,
+        list: &DisplayList,
+        scratch: &mut FrameScratch,
+    ) -> Result<FrameStatus, PaintError> {
         if self.width == 0 || self.height == 0 {
             return Ok(FrameStatus::Skipped);
         }
@@ -1280,16 +1491,10 @@ impl GpuRenderer {
 
         // Build all instance lists and clip segments first, so one buffer
         // upload per list and per-segment slices stay consistent within
-        // the single submit below.
-        let mut quads: Vec<QuadInstance> = Vec::new();
-        let mut borders: Vec<BorderInstance> = Vec::new();
-        let mut textures: Vec<TextureInstance> = Vec::new();
-        let mut segments: Vec<Segment> = Vec::new();
-        let mut pending: Option<Segment> = None;
-        let mut clip_stack: Vec<Rect> = Vec::new();
-
+        // the single submit below. The vectors are reused across frames.
         for command in list.commands() {
-            let clip = current_clip(&clip_stack);
+            let clip = current_clip(&scratch.clip_stack);
+            let scissor = scissor_rect(clip, self.width, self.height);
             match command {
                 DisplayCommand::RoundedRect {
                     rect,
@@ -1299,17 +1504,17 @@ impl GpuRenderer {
                     if !valid_rect(rect) || !radius.is_finite() {
                         continue;
                     }
-                    let start = quads.len();
-                    quads.push(QuadInstance {
+                    let start = scratch.quads.len();
+                    scratch.quads.push(QuadInstance {
                         rect: [rect.x, rect.y, rect.width, rect.height],
                         radii: normalize_radii(rect, [*radius; 4]),
                         color: color_float(color),
                     });
                     push_segment_instance(
-                        &mut segments,
-                        &mut pending,
+                        &mut scratch.segments,
+                        &mut scratch.pending,
                         SegmentKind::Rect,
-                        clip,
+                        scissor,
                         start,
                     );
                 }
@@ -1317,17 +1522,17 @@ impl GpuRenderer {
                     if !valid_rect(rect) {
                         continue;
                     }
-                    let start = quads.len();
-                    quads.push(QuadInstance {
+                    let start = scratch.quads.len();
+                    scratch.quads.push(QuadInstance {
                         rect: [rect.x, rect.y, rect.width, rect.height],
                         radii: normalize_radii(rect, *radii),
                         color: color_float(color),
                     });
                     push_segment_instance(
-                        &mut segments,
-                        &mut pending,
+                        &mut scratch.segments,
+                        &mut scratch.pending,
                         SegmentKind::Rect,
-                        clip,
+                        scissor,
                         start,
                     );
                 }
@@ -1344,18 +1549,18 @@ impl GpuRenderer {
                     {
                         continue;
                     }
-                    let start = borders.len();
-                    borders.push(BorderInstance {
+                    let start = scratch.borders.len();
+                    scratch.borders.push(BorderInstance {
                         rect: [rect.x, rect.y, rect.width, rect.height],
                         widths: *widths,
                         radii: normalize_radii(rect, *radii),
                         colors: (*colors).map(|color| color_float(&color)),
                     });
                     push_segment_instance(
-                        &mut segments,
-                        &mut pending,
+                        &mut scratch.segments,
+                        &mut scratch.pending,
                         SegmentKind::Border,
-                        clip,
+                        scissor,
                         start,
                     );
                 }
@@ -1369,17 +1574,17 @@ impl GpuRenderer {
                     {
                         continue;
                     }
-                    let start = quads.len();
-                    quads.push(QuadInstance {
+                    let start = scratch.quads.len();
+                    scratch.quads.push(QuadInstance {
                         rect: [rect.x, rect.y, rect.width, rect.height],
                         radii: [*radius, (*blur).min(512.0), 0.0, 0.0],
                         color: color_float(color),
                     });
                     push_segment_instance(
-                        &mut segments,
-                        &mut pending,
+                        &mut scratch.segments,
+                        &mut scratch.pending,
                         SegmentKind::Shadow,
-                        clip,
+                        scissor,
                         start,
                     );
                 }
@@ -1397,10 +1602,10 @@ impl GpuRenderer {
                         text,
                         color,
                         *font_size,
-                        clip,
-                        &mut textures,
-                        &mut segments,
-                        &mut pending,
+                        scissor,
+                        &mut scratch.textures,
+                        &mut scratch.segments,
+                        &mut scratch.pending,
                     );
                     #[cfg(not(feature = "backend-cpu"))]
                     {
@@ -1425,40 +1630,41 @@ impl GpuRenderer {
                     let Some(region) = self.image_atlas.region(handle.get()) else {
                         continue;
                     };
-                    let start = textures.len();
-                    textures.push(TextureInstance {
+                    let start = scratch.textures.len();
+                    scratch.textures.push(TextureInstance {
                         rect: [dest.x, dest.y, dest.width, dest.height],
                         uv: uv_rect(region, IMAGE_ATLAS_SIZE),
                         color: [1.0, 1.0, 1.0, opacity],
                     });
                     push_segment_instance(
-                        &mut segments,
-                        &mut pending,
+                        &mut scratch.segments,
+                        &mut scratch.pending,
                         SegmentKind::Image,
-                        clip,
+                        scissor,
                         start,
                     );
                 }
                 DisplayCommand::PushClip { rect } => {
-                    flush_segment(&mut pending, &mut segments);
-                    clip_stack.push(*rect);
+                    // No segment flush: the next instance records the new
+                    // effective scissor, and segments merge when it did
+                    // not actually change.
+                    scratch.clip_stack.push(*rect);
                 }
                 DisplayCommand::PopClip => {
-                    flush_segment(&mut pending, &mut segments);
-                    clip_stack.pop();
+                    scratch.clip_stack.pop();
                 }
                 _ => {}
             }
         }
-        flush_segment(&mut pending, &mut segments);
+        flush_segment(&mut scratch.pending, &mut scratch.segments);
 
-        let vertex_bytes = instance_bytes(quads.len(), QUAD_STRIDE)
+        let vertex_bytes = instance_bytes(scratch.quads.len(), QUAD_STRIDE)
             .and_then(|total| {
-                instance_bytes(borders.len(), BORDER_STRIDE)
+                instance_bytes(scratch.borders.len(), BORDER_STRIDE)
                     .and_then(|border| total.checked_add(border))
             })
             .and_then(|total| {
-                instance_bytes(textures.len(), TEXTURE_STRIDE)
+                instance_bytes(scratch.textures.len(), TEXTURE_STRIDE)
                     .and_then(|texture| total.checked_add(texture))
             })
             .ok_or_else(|| PaintError::Resource("instance byte size overflow".to_string()))?;
@@ -1474,55 +1680,60 @@ impl GpuRenderer {
                 label: Some("browser-paint command encoder"),
             });
 
-        let globals = Globals {
-            viewport_size: [self.width as f32, self.height as f32],
-            _padding: [0.0, 0.0],
-        };
-        self._queue
-            .write_buffer(&self.globals_buffer, 0, bytemuck::cast_slice(&[globals]));
-
+        let previous = self.quads_capacity;
         ensure_buffer(
             &self._device,
             &mut self.quads_buffer,
             &mut self.quads_capacity,
-            quads.len(),
+            scratch.quads.len(),
             QUAD_STRIDE,
             "browser-paint quad instances",
         )?;
+        if self.quads_capacity != previous {
+            self.quads_upload.invalidate();
+        }
+        let previous = self.borders_capacity;
         ensure_buffer(
             &self._device,
             &mut self.borders_buffer,
             &mut self.borders_capacity,
-            borders.len(),
+            scratch.borders.len(),
             BORDER_STRIDE,
             "browser-paint border instances",
         )?;
+        if self.borders_capacity != previous {
+            self.borders_upload.invalidate();
+        }
+        let previous = self.textures_capacity;
         ensure_buffer(
             &self._device,
             &mut self.textures_buffer,
             &mut self.textures_capacity,
-            textures.len(),
+            scratch.textures.len(),
             TEXTURE_STRIDE,
             "browser-paint texture instances",
         )?;
-        if let Some(buffer) = &self.quads_buffer {
-            if !quads.is_empty() {
-                self._queue
-                    .write_buffer(buffer, 0, bytemuck::cast_slice(&quads));
-            }
+        if self.textures_capacity != previous {
+            self.textures_upload.invalidate();
         }
-        if let Some(buffer) = &self.borders_buffer {
-            if !borders.is_empty() {
-                self._queue
-                    .write_buffer(buffer, 0, bytemuck::cast_slice(&borders));
-            }
-        }
-        if let Some(buffer) = &self.textures_buffer {
-            if !textures.is_empty() {
-                self._queue
-                    .write_buffer(buffer, 0, bytemuck::cast_slice(&textures));
-            }
-        }
+        upload_if_changed(
+            &self._queue,
+            self.quads_buffer.as_ref(),
+            &mut self.quads_upload,
+            &scratch.quads,
+        );
+        upload_if_changed(
+            &self._queue,
+            self.borders_buffer.as_ref(),
+            &mut self.borders_upload,
+            &scratch.borders,
+        );
+        upload_if_changed(
+            &self._queue,
+            self.textures_buffer.as_ref(),
+            &mut self.textures_upload,
+            &scratch.textures,
+        );
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1546,24 +1757,38 @@ impl GpuRenderer {
             });
 
             pass.set_bind_group(0, &self.globals_bind_group, &[]);
-            let mut bound_kind: Option<SegmentKind> = None;
-            for segment in &segments {
-                apply_scissor(&mut pass, segment.clip, self.width, self.height);
-                if bound_kind != Some(segment.kind) {
-                    match segment.kind {
-                        SegmentKind::Rect => pass.set_pipeline(&self.rect_pipeline),
-                        SegmentKind::Shadow => pass.set_pipeline(&self.shadow_pipeline),
-                        SegmentKind::Border => pass.set_pipeline(&self.border_pipeline),
-                        SegmentKind::Glyph => {
-                            pass.set_pipeline(&self.texture_pipeline);
-                            pass.set_bind_group(1, &self.glyph_atlas.bind_group, &[]);
-                        }
-                        SegmentKind::Image => {
-                            pass.set_pipeline(&self.texture_pipeline);
-                            pass.set_bind_group(1, &self.image_atlas.bind_group, &[]);
-                        }
+            let mut bound_pipeline: Option<PipelineKind> = None;
+            let mut bound_atlas: Option<AtlasKind> = None;
+            let mut bound_scissor: Option<ScissorRect> = None;
+            for segment in &scratch.segments {
+                if bound_scissor != Some(segment.scissor) {
+                    apply_scissor(&mut pass, segment.scissor);
+                    bound_scissor = Some(segment.scissor);
+                }
+                let pipeline = pipeline_kind(segment.kind);
+                if bound_pipeline != Some(pipeline) {
+                    match pipeline {
+                        PipelineKind::Rect => pass.set_pipeline(&self.rect_pipeline),
+                        PipelineKind::Shadow => pass.set_pipeline(&self.shadow_pipeline),
+                        PipelineKind::Border => pass.set_pipeline(&self.border_pipeline),
+                        PipelineKind::Texture => pass.set_pipeline(&self.texture_pipeline),
                     }
-                    bound_kind = Some(segment.kind);
+                    bound_pipeline = Some(pipeline);
+                    // A pipeline change may invalidate the atlas binding.
+                    bound_atlas = None;
+                }
+                if let Some(atlas) = atlas_kind(segment.kind) {
+                    if bound_atlas != Some(atlas) {
+                        match atlas {
+                            AtlasKind::Glyph => {
+                                pass.set_bind_group(1, &self.glyph_atlas.bind_group, &[]);
+                            }
+                            AtlasKind::Image => {
+                                pass.set_bind_group(1, &self.image_atlas.bind_group, &[]);
+                            }
+                        }
+                        bound_atlas = Some(atlas);
+                    }
                 }
                 let Ok(count) = u32::try_from(segment.count) else {
                     continue;
@@ -1710,6 +1935,16 @@ mod tests {
     }
 
     #[test]
+    fn globals_layout_matches_shader_field_order() {
+        let globals = Globals {
+            viewport_size: [10.0, 20.0],
+            scroll_offset: [3.0, 4.0],
+        };
+        let words: &[f32] = bytemuck::cast_slice(std::slice::from_ref(&globals));
+        assert_eq!(words, [10.0, 20.0, 3.0, 4.0]);
+    }
+
+    #[test]
     fn atlas_allocator_is_bounded_and_reuses_regions() {
         let mut allocator = ShelfAllocator::new(16, 16);
         let first = allocator.allocate(8, 8);
@@ -1760,5 +1995,161 @@ mod tests {
         ] {
             assert!(source.contains(entry), "missing shader entry {entry}");
         }
+    }
+
+    fn quad(marker: f32) -> QuadInstance {
+        QuadInstance {
+            rect: [marker, 0.0, 1.0, 1.0],
+            radii: [0.0; 4],
+            color: [0.0; 4],
+        }
+    }
+
+    #[test]
+    fn instance_capacity_grows_by_powers_of_two_only_when_needed() {
+        assert_eq!(instance_capacity(0, 0), Some(0));
+        assert_eq!(instance_capacity(0, 1), Some(1));
+        assert_eq!(instance_capacity(8, 5), Some(8));
+        assert_eq!(instance_capacity(8, 8), Some(8));
+        assert_eq!(instance_capacity(8, 9), Some(16));
+        assert_eq!(instance_capacity(16, 17), Some(32));
+        assert_eq!(instance_capacity(1, usize::MAX), None);
+    }
+
+    #[test]
+    fn frame_scratch_reuses_capacity_between_frames() {
+        let mut scratch = FrameScratch::default();
+        scratch.begin();
+        for _ in 0..32 {
+            scratch.quads.push(quad(1.0));
+            scratch.borders.push(BorderInstance {
+                rect: [0.0; 4],
+                widths: [0.0; 4],
+                radii: [0.0; 4],
+                colors: [[0.0; 4]; 4],
+            });
+            scratch.textures.push(TextureInstance {
+                rect: [0.0; 4],
+                uv: [0.0; 4],
+                color: [0.0; 4],
+            });
+            scratch.segments.push(Segment {
+                kind: SegmentKind::Rect,
+                scissor: [0, 0, 1, 1],
+                start: 0,
+                count: 1,
+            });
+            scratch.clip_stack.push(Rect::new(0.0, 0.0, 1.0, 1.0));
+        }
+        scratch.pending = Some(Segment {
+            kind: SegmentKind::Rect,
+            scissor: [0, 0, 1, 1],
+            start: 0,
+            count: 1,
+        });
+        let quad_capacity = scratch.quads.capacity();
+        let border_capacity = scratch.borders.capacity();
+        let texture_capacity = scratch.textures.capacity();
+        let segment_capacity = scratch.segments.capacity();
+        let clip_capacity = scratch.clip_stack.capacity();
+
+        scratch.begin();
+        assert!(scratch.quads.is_empty());
+        assert!(scratch.borders.is_empty());
+        assert!(scratch.textures.is_empty());
+        assert!(scratch.segments.is_empty());
+        assert!(scratch.clip_stack.is_empty());
+        assert!(scratch.pending.is_none());
+
+        for _ in 0..16 {
+            scratch.quads.push(quad(2.0));
+        }
+        assert_eq!(scratch.quads.capacity(), quad_capacity);
+        assert_eq!(scratch.borders.capacity(), border_capacity);
+        assert_eq!(scratch.textures.capacity(), texture_capacity);
+        assert_eq!(scratch.segments.capacity(), segment_capacity);
+        assert_eq!(scratch.clip_stack.capacity(), clip_capacity);
+    }
+
+    #[test]
+    fn segments_batch_by_effective_scissor() {
+        let mut segments = Vec::new();
+        let mut pending = None;
+        let full = scissor_rect(None, 100, 100);
+        let wide = scissor_rect(Some(Rect::new(0.0, 0.0, 200.0, 200.0)), 100, 100);
+        assert_eq!(full, wide);
+
+        // Different raw clips, same clamped scissor: one draw call.
+        push_segment_instance(&mut segments, &mut pending, SegmentKind::Rect, full, 0);
+        push_segment_instance(&mut segments, &mut pending, SegmentKind::Rect, wide, 1);
+        flush_segment(&mut pending, &mut segments);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].count, 2);
+
+        // A different pipeline, atlas bind group, or scissor splits.
+        push_segment_instance(&mut segments, &mut pending, SegmentKind::Shadow, full, 0);
+        push_segment_instance(&mut segments, &mut pending, SegmentKind::Glyph, full, 0);
+        push_segment_instance(&mut segments, &mut pending, SegmentKind::Image, full, 1);
+        push_segment_instance(
+            &mut segments,
+            &mut pending,
+            SegmentKind::Glyph,
+            [0, 0, 50, 50],
+            2,
+        );
+        flush_segment(&mut pending, &mut segments);
+        assert_eq!(segments.len(), 5);
+    }
+
+    #[test]
+    fn scissor_rect_clamps_to_surface() {
+        assert_eq!(scissor_rect(None, 10, 20), [0, 0, 10, 20]);
+        assert_eq!(
+            scissor_rect(Some(Rect::new(-5.0, -5.0, 20.0, 30.0)), 10, 20),
+            [0, 0, 10, 20]
+        );
+        assert_eq!(
+            scissor_rect(Some(Rect::new(f32::NAN, 0.0, 1.0, 1.0)), 10, 20),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            scissor_rect(Some(Rect::new(2.9, 3.9, 1.0, 1.0)), 10, 20),
+            [2, 3, 1, 1]
+        );
+        assert_eq!(
+            scissor_rect(Some(Rect::new(8.0, 8.0, 10.0, 10.0)), 10, 20),
+            [8, 8, 2, 10]
+        );
+    }
+
+    #[test]
+    fn upload_state_skips_unchanged_payloads() {
+        let first = [quad(1.0)];
+        let second = [quad(2.0)];
+        let first_digest = instance_digest(&first);
+        assert_eq!(first_digest, instance_digest(&first));
+        assert_ne!(first_digest, instance_digest(&second));
+
+        let mut state = UploadState::default();
+        assert!(state.needs_upload(first_digest, 1));
+        state.record(first_digest, 1);
+        assert!(!state.needs_upload(first_digest, 1));
+        assert!(state.needs_upload(first_digest, 2));
+        assert!(state.needs_upload(instance_digest(&second), 1));
+        state.invalidate();
+        assert!(state.needs_upload(first_digest, 1));
+    }
+
+    #[test]
+    fn pipeline_and_atlas_mapping_batches_textured_kinds() {
+        assert_eq!(pipeline_kind(SegmentKind::Glyph), PipelineKind::Texture);
+        assert_eq!(pipeline_kind(SegmentKind::Image), PipelineKind::Texture);
+        assert_eq!(atlas_kind(SegmentKind::Glyph), Some(AtlasKind::Glyph));
+        assert_eq!(atlas_kind(SegmentKind::Image), Some(AtlasKind::Image));
+        assert_eq!(atlas_kind(SegmentKind::Rect), None);
+        assert_ne!(
+            pipeline_kind(SegmentKind::Rect),
+            pipeline_kind(SegmentKind::Shadow)
+        );
     }
 }

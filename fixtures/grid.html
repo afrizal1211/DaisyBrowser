@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Grid fixture</title>
+  <style>
+    .grid {
+      display: grid;
+      grid-template-columns: 120px 1fr 80px;
+      gap: 8px;
+      border: 1px solid #334155;
+      padding: 6px;
+    }
+    .cell { border: 1px solid #64748b; padding: 4px; }
+    .wide { grid-column: 1 / span 2; }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <div class="cell">a</div>
+    <div class="cell">b</div>
+    <div class="cell">c</div>
+    <div class="cell wide">wide</div>
+    <div class="cell">d</div>
+  </div>
+</body>
+</html>

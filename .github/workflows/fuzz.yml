@@ -1,7 +1,7 @@
 # Weekly unauthorized-input regression hunting: fuzz the URL, HTML,
-# CSS parsers, the sandboxed JS engine, and the CPU paint backend with
-# libFuzzer. Crashes are uploaded as artifacts only on failure (see steps
-# below).
+# CSS parsers, cookie/header handling, image decoding, the sandboxed
+# JS engine, and the CPU paint backend with libFuzzer. Crashes are
+# uploaded as artifacts only on failure (see steps below).
 name: Fuzz
 
 on:
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [url, html, css, display_list, js_eval]
+        target: [url, url_resolve, html, css, display_list, js_eval, http_headers_cookies, image_decode]
     runs-on: ubuntu-latest
     env:
       CARGO_BUILD_JOBS: "4"

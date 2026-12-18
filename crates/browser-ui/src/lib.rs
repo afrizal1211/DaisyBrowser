@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use browser_core::{Color, PermissionKind, ResourceId, TabId, Url};
+use browser_core::{Color, NodeId, PermissionKind, ResourceId, TabId, Url};
 use browser_paint::{DisplayList, FrameStatus};
 use thiserror::Error;
 
@@ -288,6 +288,18 @@ impl FindState {
     }
 }
 
+/// Selected Mini DevTools panel.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum DevToolsTab {
+    /// DOM tree and computed style.
+    #[default]
+    Elements,
+    /// JavaScript console output.
+    Console,
+    /// Sanitized network log.
+    Network,
+}
+
 /// Daily-driver UI state shared by chrome rendering and the app delegate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DailyState {
@@ -309,6 +321,20 @@ pub struct DailyState {
     pub search_engine_template: String,
     /// Short TLS/certificate info for the popover.
     pub tls_info: Option<String>,
+    /// Mini DevTools drawer visible.
+    pub devtools_open: bool,
+    /// Active DevTools panel.
+    pub devtools_tab: DevToolsTab,
+    /// Bounded DOM tree lines.
+    pub devtools_dom: Vec<String>,
+    /// Bounded console lines.
+    pub devtools_console: Vec<String>,
+    /// Bounded, header-sanitized network lines.
+    pub devtools_network: Vec<String>,
+    /// Selected DOM node.
+    pub devtools_node: Option<NodeId>,
+    /// Computed style summary for the selected node.
+    pub devtools_style: Option<String>,
 }
 
 impl Default for DailyState {
@@ -323,6 +349,13 @@ impl Default for DailyState {
             omnibox_suggestions: Vec::new(),
             search_engine_template: "https://duckduckgo.com/?q={query}".to_owned(),
             tls_info: None,
+            devtools_open: false,
+            devtools_tab: DevToolsTab::Elements,
+            devtools_dom: Vec::new(),
+            devtools_console: Vec::new(),
+            devtools_network: Vec::new(),
+            devtools_node: None,
+            devtools_style: None,
         }
     }
 }
@@ -463,6 +496,18 @@ pub enum UiAction {
     FindClose,
     /// Export the active page as a PNG screenshot.
     ExportScreenshot,
+    /// Toggle the Mini DevTools drawer.
+    ToggleDevTools,
+    /// Select a DOM node in DevTools.
+    DevToolsSelectNode {
+        /// Selected node.
+        node: NodeId,
+    },
+    /// Switch the DevTools panel.
+    DevToolsTab {
+        /// Panel to show.
+        tab: DevToolsTab,
+    },
 }
 
 /// Whole chrome state (no rendering performed here).

@@ -605,7 +605,10 @@ pub fn sanitize_download_filename(input: &str) -> String {
     let mut name: String = last
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            if c.is_control()
+                || is_bidi_control(c)
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
                 '_'
             } else {
                 c
@@ -621,20 +624,37 @@ pub fn sanitize_download_filename(input: &str) -> String {
         .next()
         .unwrap_or(&name)
         .trim_end_matches([' ', '.'])
+        .replace('¹', "1")
+        .replace('²', "2")
+        .replace('³', "3")
         .to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit());
     if reserved {
         name.insert(0, '_');
     }
     let capped: String = name.chars().take(200).collect();
+    let capped = capped.trim_end_matches([' ', '.']);
     if capped.is_empty() {
         "download".to_owned()
     } else {
-        capped
+        capped.to_owned()
     }
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Minimal key/value byte store abstraction. Object-safe.
@@ -1119,6 +1139,7 @@ mod tests {
             200
         );
         assert!(!sanitize_download_filename("bad\0name").contains('\0'));
+        assert!(!sanitize_download_filename("invoice\u{202E}fdp.exe").contains('\u{202E}'));
     }
 
     #[test]

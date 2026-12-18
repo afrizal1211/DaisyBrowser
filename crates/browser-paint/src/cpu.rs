@@ -218,7 +218,8 @@ impl CpuRenderer {
         }
 
         let mut clip_stack: Vec<browser_core::Rect> = Vec::new();
-        let mut clip_mask_cache: Option<tiny_skia::Mask> = None;
+        let mut clip_mask_cache = ClipMaskCache::default();
+        let mut border_mask: Option<tiny_skia::Mask> = None;
 
         for command in list.commands() {
             match command {
@@ -233,7 +234,7 @@ impl CpuRenderer {
                     let Some(path) = rounded_rect_path(rect, *radius) else {
                         continue;
                     };
-                    fill_path(pixmap, &path, color, clip_mask_cache.as_ref());
+                    fill_path(pixmap, &path, color, clip_mask_cache.mask());
                 }
                 DisplayCommand::RoundedRectRadii { rect, radii, color } => {
                     if rect.is_empty() || !rect_is_finite(rect) {
@@ -242,7 +243,7 @@ impl CpuRenderer {
                     let Some(path) = rounded_rect_radii_path(rect, *radii) else {
                         continue;
                     };
-                    fill_path(pixmap, &path, color, clip_mask_cache.as_ref());
+                    fill_path(pixmap, &path, color, clip_mask_cache.mask());
                 }
                 DisplayCommand::BorderSides {
                     rect,
@@ -256,7 +257,8 @@ impl CpuRenderer {
                         widths,
                         colors,
                         radii,
-                        clip_mask_cache.as_ref(),
+                        clip_mask_cache.mask(),
+                        &mut border_mask,
                     );
                 }
                 DisplayCommand::BoxShadow {
@@ -265,14 +267,7 @@ impl CpuRenderer {
                     blur,
                     color,
                 } => {
-                    draw_box_shadow(
-                        pixmap,
-                        rect,
-                        *radius,
-                        *blur,
-                        color,
-                        clip_mask_cache.as_ref(),
-                    );
+                    draw_box_shadow(pixmap, rect, *radius, *blur, color, clip_mask_cache.mask());
                 }
                 DisplayCommand::PushClip { rect } => {
                     // Fold clips to a single intersection rect (like the
@@ -283,26 +278,12 @@ impl CpuRenderer {
                         None => *rect,
                     };
                     clip_stack.push(folded);
-                    clip_mask_cache = match clip_stack.last() {
-                        Some(current) => {
-                            Some(clip_mask(current, self.width, self.height).ok_or_else(|| {
-                                PaintError::Resource("clip mask allocation failed".to_string())
-                            })?)
-                        }
-                        None => None,
-                    };
+                    clip_mask_cache.update(clip_stack.last().copied(), self.width, self.height)?;
                 }
                 DisplayCommand::PopClip => {
                     // An unbalanced pop is ignored.
                     clip_stack.pop();
-                    clip_mask_cache = match clip_stack.last() {
-                        Some(current) => {
-                            Some(clip_mask(current, self.width, self.height).ok_or_else(|| {
-                                PaintError::Resource("clip mask allocation failed".to_string())
-                            })?)
-                        }
-                        None => None,
-                    };
+                    clip_mask_cache.update(clip_stack.last().copied(), self.width, self.height)?;
                 }
                 DisplayCommand::TextRun {
                     x,
@@ -793,6 +774,7 @@ fn draw_border_sides(
     colors: &[Color; 4],
     radii: &[f32; 4],
     clip_mask: Option<&tiny_skia::Mask>,
+    mask_scratch: &mut Option<tiny_skia::Mask>,
 ) {
     if rect.is_empty() || !rect_is_finite(rect) {
         return;
@@ -833,9 +815,17 @@ fn draw_border_sides(
     let Some(ring) = ring.finish() else {
         return;
     };
-    let Some(mut mask) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) else {
+    let needs_alloc = match mask_scratch.as_ref() {
+        Some(mask) => mask.width() != pixmap.width() || mask.height() != pixmap.height(),
+        None => true,
+    };
+    if needs_alloc {
+        *mask_scratch = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
+    }
+    let Some(mask) = mask_scratch.as_mut() else {
         return;
     };
+    mask.clear();
     mask.fill_path(
         &ring,
         tiny_skia::FillRule::EvenOdd,
@@ -1014,25 +1004,84 @@ fn draw_box_shadow(
     }
 }
 
-/// Creates a hard-edge (non-anti-aliased) mask covering `rect`.
+/// Reusable full-surface clip mask.
 ///
-/// An empty or non-finite rect yields an all-zero mask, which clips
-/// every subsequent command away.
-fn clip_mask(rect: &browser_core::Rect, width: u32, height: u32) -> Option<tiny_skia::Mask> {
-    let mut mask = tiny_skia::Mask::new(width, height)?;
-    if rect_is_finite(rect) {
-        if let Some(tiny_rect) = tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.width, rect.height)
-        {
-            let path = tiny_skia::PathBuilder::from_rect(tiny_rect);
-            mask.fill_path(
-                &path,
-                tiny_skia::FillRule::Winding,
-                false,
-                tiny_skia::Transform::identity(),
-            );
+/// The folded clip stack has at most one active rectangle, so one mask
+/// allocation serves every `PushClip`/`PopClip` pair in a frame: the
+/// buffer is cleared and refilled instead of reallocated.
+#[derive(Default)]
+struct ClipMaskCache {
+    mask: Option<tiny_skia::Mask>,
+    rect: Option<Rect>,
+    active: bool,
+}
+
+impl ClipMaskCache {
+    /// Rebuilds the mask for `rect` (or deactivates it for `None`).
+    ///
+    /// Does nothing when the requested clip matches the cached one.
+    fn update(&mut self, rect: Option<Rect>, width: u32, height: u32) -> Result<(), PaintError> {
+        if self.active == rect.is_some() && self.rect == rect {
+            let size_matches = match (rect, self.mask.as_ref()) {
+                (None, _) => true,
+                (Some(_), Some(mask)) => mask.width() == width && mask.height() == height,
+                (Some(_), None) => false,
+            };
+            if size_matches {
+                return Ok(());
+            }
+        }
+        let Some(rect) = rect else {
+            self.active = false;
+            self.rect = None;
+            return Ok(());
+        };
+        let needs_alloc = match self.mask.as_ref() {
+            Some(mask) => mask.width() != width || mask.height() != height,
+            None => true,
+        };
+        if needs_alloc {
+            self.mask = tiny_skia::Mask::new(width, height);
+        }
+        let Some(mask) = self.mask.as_mut() else {
+            return Err(PaintError::Resource(
+                "clip mask allocation failed".to_string(),
+            ));
+        };
+        mask.clear();
+        fill_clip_mask(mask, &rect);
+        self.active = true;
+        self.rect = Some(rect);
+        Ok(())
+    }
+
+    /// Active mask, if any clip is currently pushed.
+    fn mask(&self) -> Option<&tiny_skia::Mask> {
+        if self.active {
+            self.mask.as_ref()
+        } else {
+            None
         }
     }
-    Some(mask)
+}
+
+/// Fills `mask` with the hard-edge (non-anti-aliased) coverage of `rect`.
+///
+/// An empty or non-finite rect fills nothing, which clips every
+/// subsequent command away.
+fn fill_clip_mask(mask: &mut tiny_skia::Mask, rect: &Rect) {
+    if !rect_is_finite(rect) {
+        return;
+    }
+    if let Some(tiny_rect) = tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.width, rect.height) {
+        let path = tiny_skia::PathBuilder::from_rect(tiny_rect);
+        mask.fill_path(
+            &path,
+            tiny_skia::FillRule::Winding,
+            false,
+            tiny_skia::Transform::identity(),
+        );
+    }
 }
 
 impl TextureRegistry for CpuRenderer {
@@ -1509,5 +1558,89 @@ mod tests {
         assert_eq!(renderer.image_count(), 1);
         renderer.release_image(handle);
         assert_eq!(renderer.image_count(), 0);
+    }
+
+    #[test]
+    fn clip_mask_cache_reuses_one_allocation() {
+        let mut cache = ClipMaskCache::default();
+        assert!(cache
+            .update(Some(Rect::new(0.0, 0.0, 4.0, 4.0)), 8, 8)
+            .is_ok());
+        let Some(first) = cache.mask().map(|mask| mask.data().as_ptr()) else {
+            return;
+        };
+        // Inside the clip is covered; outside is not.
+        let Some(mask) = cache.mask() else {
+            return;
+        };
+        assert_eq!(mask.data()[8 + 1], 255);
+        assert_eq!(mask.data()[6 * 8 + 6], 0);
+
+        assert!(cache
+            .update(Some(Rect::new(2.0, 2.0, 4.0, 4.0)), 8, 8)
+            .is_ok());
+        assert_eq!(cache.mask().map(|mask| mask.data().as_ptr()), Some(first));
+
+        assert!(cache.update(None, 8, 8).is_ok());
+        assert!(cache.mask().is_none());
+
+        assert!(cache
+            .update(Some(Rect::new(1.0, 1.0, 2.0, 2.0)), 8, 8)
+            .is_ok());
+        assert_eq!(cache.mask().map(|mask| mask.data().as_ptr()), Some(first));
+    }
+
+    #[test]
+    fn clip_mask_cache_rebuilds_on_size_change() {
+        let mut cache = ClipMaskCache::default();
+        assert!(cache
+            .update(Some(Rect::new(0.0, 0.0, 4.0, 4.0)), 8, 8)
+            .is_ok());
+        let Some(first) = cache.mask().map(|mask| mask.data().as_ptr()) else {
+            return;
+        };
+        assert!(cache
+            .update(Some(Rect::new(0.0, 0.0, 4.0, 4.0)), 16, 16)
+            .is_ok());
+        let Some(resized) = cache.mask() else {
+            return;
+        };
+        assert_eq!(resized.width(), 16);
+        assert_eq!(resized.height(), 16);
+        assert_ne!(resized.data().as_ptr(), first);
+    }
+
+    #[test]
+    fn border_mask_scratch_reuses_one_allocation() {
+        let Some(mut pixmap) = tiny_skia::Pixmap::new(8, 8) else {
+            return;
+        };
+        let colors = [Color::from_rgba(255, 0, 0, 255); 4];
+        let mut scratch = None;
+        draw_border_sides(
+            &mut pixmap,
+            &Rect::new(0.0, 0.0, 8.0, 8.0),
+            &[1.0; 4],
+            &colors,
+            &[0.0; 4],
+            None,
+            &mut scratch,
+        );
+        let Some(first) = scratch.as_ref().map(|mask| mask.data().as_ptr()) else {
+            return;
+        };
+        draw_border_sides(
+            &mut pixmap,
+            &Rect::new(1.0, 1.0, 6.0, 6.0),
+            &[1.0; 4],
+            &colors,
+            &[0.0; 4],
+            None,
+            &mut scratch,
+        );
+        assert_eq!(
+            scratch.as_ref().map(|mask| mask.data().as_ptr()),
+            Some(first)
+        );
     }
 }

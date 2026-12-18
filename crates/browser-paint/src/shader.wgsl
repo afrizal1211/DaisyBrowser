@@ -25,7 +25,7 @@
 //     location 2: color  vec4<f32>
 //
 // Uniform binding: group 0 binding 0 (16 bytes):
-//   Globals { viewport_size: vec2<f32>, padding: vec2<f32> }
+//   Globals { viewport_size: vec2<f32>, scroll_offset: vec2<f32> }
 // Atlas bindings: group 1 binding 0 texture_2d<f32>, binding 1 sampler.
 //
 // Clip rectangles are enforced by the fixed-function scissor test in
@@ -33,7 +33,7 @@
 
 struct Globals {
     viewport_size: vec2<f32>,
-    padding: vec2<f32>,
+    scroll_offset: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -51,10 +51,13 @@ fn corner_offset(vertex_index: u32) -> vec2<f32> {
 
 fn to_ndc(pixel: vec2<f32>) -> vec4<f32> {
     // Map pixels to NDC: x right, y up, origin at the viewport centre.
+    // The scroll offset is applied here so scrolling never touches the
+    // instance buffers.
+    let scrolled = pixel - globals.scroll_offset;
     let viewport = globals.viewport_size;
     let ndc = vec2<f32>(
-        (pixel.x / viewport.x) * 2.0 - 1.0,
-        1.0 - (pixel.y / viewport.y) * 2.0,
+        (scrolled.x / viewport.x) * 2.0 - 1.0,
+        1.0 - (scrolled.y / viewport.y) * 2.0,
     );
     return vec4<f32>(ndc, 0.0, 1.0);
 }
@@ -67,16 +70,14 @@ fn rounded_box_sdf(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
     let half_size = rect.zw * 0.5;
     let center = rect.xy + half_size;
     let local = p - center;
-    var radius: f32;
-    if (local.x < 0.0 && local.y < 0.0) {
-        radius = radii.x;
-    } else if (local.y < 0.0) {
-        radius = radii.y;
-    } else if (local.x >= 0.0) {
-        radius = radii.z;
-    } else {
-        radius = radii.w;
-    }
+    // Branchless corner selection: pick the left/right radius for each
+    // row pair, then the top/bottom pair. Same mapping as the CSS order,
+    // without per-fragment branching.
+    let left = local.x < 0.0;
+    let top = local.y < 0.0;
+    let bottom_radius = select(radii.z, radii.w, left);
+    let top_radius = select(radii.y, radii.x, left);
+    var radius: f32 = select(bottom_radius, top_radius, top);
     radius = clamp(radius, 0.0, min(half_size.x, half_size.y));
     let q = abs(local) - half_size + vec2<f32>(radius);
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;

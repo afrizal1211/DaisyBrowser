@@ -51,5 +51,20 @@ name = "js_eval"
 path = "fuzz_targets/js_eval.rs"
 harness = false
 
+[[bin]]
+name = "http_headers_cookies"
+path = "fuzz_targets/http_headers_cookies.rs"
+harness = false
+
+[[bin]]
+name = "image_decode"
+path = "fuzz_targets/image_decode.rs"
+harness = false
+
+[[bin]]
+name = "url_resolve"
+path = "fuzz_targets/url_resolve.rs"
+harness = false
+
 [package.metadata]
 cargo-fuzz = true

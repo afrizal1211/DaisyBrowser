@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Forms fixture</title>
+  <style>
+    form { display: block; padding: 8px; border: 1px solid #334155; }
+    label { display: inline-block; min-width: 90px; }
+    input, textarea, select, button { margin: 3px; padding: 3px; border: 1px solid #64748b; }
+    textarea { height: 48px; }
+  </style>
+</head>
+<body>
+  <form id="sample" action="/submit" method="get">
+    <label for="name">Name</label>
+    <input id="name" name="name" type="text" value="Ada">
+    <label for="pass">Password</label>
+    <input id="pass" name="pass" type="password" value="secret">
+    <label for="note">Note</label>
+    <textarea id="note" name="note">hello</textarea>
+    <label for="kind">Kind</label>
+    <select id="kind" name="kind">
+      <option value="a">A</option>
+      <option value="b">B</option>
+    </select>
+    <label><input id="check" type="checkbox" checked> Check</label>
+    <label><input id="radio" type="radio" name="r" checked> Radio</label>
+    <button id="send" type="submit">Send</button>
+  </form>
+</body>
+</html>

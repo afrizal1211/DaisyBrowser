@@ -8,7 +8,7 @@
 //! register the UI-provided id on first sight, while tab-less commands
 //! resolve against the worker's active tab.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1235,7 +1235,10 @@ impl NavTransport for ChannelNavTransport {
             | UiAction::FindNext
             | UiAction::FindPrevious
             | UiAction::FindClose
-            | UiAction::ExportScreenshot => Ok(()),
+            | UiAction::ExportScreenshot
+            | UiAction::ToggleDevTools
+            | UiAction::DevToolsSelectNode { .. }
+            | UiAction::DevToolsTab { .. } => Ok(()),
         }
     }
 }
@@ -1381,6 +1384,7 @@ struct AppDelegate {
     last_find_query: String,
     last_find_active: usize,
     find_matches: Vec<NodeId>,
+    private_tabs: BTreeSet<TabId>,
 }
 
 impl AppDelegate {
@@ -1421,6 +1425,7 @@ impl AppDelegate {
             last_find_query: String::new(),
             last_find_active: 0,
             find_matches: Vec::new(),
+            private_tabs: BTreeSet::new(),
         }
     }
 
@@ -1601,11 +1606,10 @@ impl AppDelegate {
         let height = page.viewport.height.round().clamp(1.0, 8192.0) as u32;
         let list = page.surface.display_list.clone();
         let dir = download_root(&self.preferences);
-        let path = dir.join(format!(
-            "screenshot-{}.png",
-            browser_net::now_unix_ms().max(0)
-        ));
-        let result = (|| -> Result<(), String> {
+        let stamp = browser_net::now_unix_ms().max(0);
+        let result = (|| -> Result<std::path::PathBuf, String> {
+            use std::io::Write;
+
             std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
             let mut renderer = CpuRenderer::new(width, height).map_err(|err| err.to_string())?;
             let _ = renderer.load_system_font();
@@ -1613,11 +1617,30 @@ impl AppDelegate {
                 .render_to_owned_pixmap(&list)
                 .map_err(|err| err.to_string())?;
             let png = pixmap.encode_png().map_err(|err| err.to_string())?;
-            std::fs::write(&path, png).map_err(|err| err.to_string())?;
-            Ok(())
+            let mut chosen = None;
+            for suffix in 0..1000u32 {
+                let candidate = dir.join(format!("screenshot-{stamp}-{suffix}.png"));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => {
+                        chosen = Some((candidate, file));
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+            let Some((path, mut file)) = chosen else {
+                return Err("cannot allocate a screenshot file name".to_owned());
+            };
+            file.write_all(&png).map_err(|err| err.to_string())?;
+            Ok(path)
         })();
         state.daily_mut().download_status = Some(match result {
-            Ok(()) => format!("screenshot saved: {}", path.display()),
+            Ok(path) => format!("screenshot saved: {}", path.display()),
             Err(err) => format!("screenshot failed: {err}"),
         });
     }
@@ -1695,7 +1718,9 @@ impl AppDelegate {
         let mut urls = Vec::new();
         let mut active_index = 0usize;
         for tab in state.tabs() {
-            if self.js_client.tab_mode(tab.id) != TabMode::Normal {
+            if self.private_tabs.contains(&tab.id)
+                || self.js_client.tab_mode(tab.id) != TabMode::Normal
+            {
                 continue;
             }
             if let Some(url) = &tab.url {
@@ -2042,11 +2067,19 @@ impl WindowDelegate for AppDelegate {
                 }
                 self.js_client.close_tab(*tab);
                 self.storage_hub.drop_tab(*tab);
+                self.private_tabs.remove(tab);
                 let _removed = self.pages.remove(tab);
                 if self.current_tab == Some(*tab) {
                     self.current_tab = None;
                 }
                 self.sync_security_from_active_tab(state);
+            }
+            UiAction::NewTab { .. } => {
+                if self.private_next.load(Ordering::Relaxed) {
+                    if let Some(tab) = state.active_tab_id() {
+                        self.private_tabs.insert(tab);
+                    }
+                }
             }
             UiAction::ToggleBlocker => {
                 let enabled = state.security().blocker_enabled;
@@ -2070,6 +2103,11 @@ impl WindowDelegate for AppDelegate {
                 if let Some(tab) = active {
                     self.js_client.open_tab(tab, mode);
                     self.storage_hub.drop_tab(tab);
+                    if now_private {
+                        self.private_tabs.insert(tab);
+                    } else {
+                        self.private_tabs.remove(&tab);
+                    }
                 }
                 state.security_mut().private = now_private;
                 self.private_next.store(now_private, Ordering::Relaxed);
@@ -2195,6 +2233,9 @@ impl WindowDelegate for AppDelegate {
             }
             let _ = state.activate_tab(tab);
             self.current_tab = Some(tab);
+            if self.js_client.tab_mode(tab) == TabMode::Private {
+                self.private_tabs.insert(tab);
+            }
             self.pages.insert(tab, page);
             self.sync_security_from_active_tab(state);
         }
@@ -2650,7 +2691,7 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     if options.url.is_none() && loaded_preferences.restore_session {
         if let Some(store) = &storage {
             if let Ok(Some(session)) = store.load_session() {
-                for text in &session.open_urls {
+                for text in session.open_urls.iter().take(100) {
                     if let Ok(url) = Url::parse(text) {
                         state.open_tab(Some(url));
                     }
@@ -2770,6 +2811,79 @@ mod tests {
         }
         assert!(saw_failed);
         assert!(frame_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tab_churn_soak_keeps_worker_bounded() {
+        let (_cmd_tx, cmd_rx) = bounded_channel::<WorkerCommand>(32);
+        let (event_tx, mut event_rx) = bounded_channel::<NavEvent>(2048);
+        let (frame_tx, mut frame_rx) = bounded_channel::<LoadedPage>(2048);
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        else {
+            return;
+        };
+        let limits = ResourceLimits::default();
+        let mut worker = Worker {
+            tabs: BTreeMap::new(),
+            active: None,
+            next_tab: TabIdGenerator::new(),
+            limits,
+            client: Arc::new(browser_net::TabbedNetClient::new(
+                Arc::new(FastTransport),
+                limits,
+            )),
+            runtime,
+            cmd_rx,
+            pending: VecDeque::new(),
+            current_cancel: None,
+            event_tx,
+            frame_tx,
+            storage_hub: StorageHub::ephemeral_hub(),
+        };
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/js_interactive.html");
+        let fixture_url = Url::from_file_path(fixture).ok();
+        for index in 0..200u64 {
+            let tab = worker.next_tab.next_id();
+            worker.register_tab(tab);
+            let mode = if index % 11 == 0 {
+                TabMode::Private
+            } else {
+                TabMode::Normal
+            };
+            worker.client.open_tab(tab, mode);
+            if index % 10 == 0 {
+                let url = if index % 20 == 0 {
+                    fixture_url.clone()
+                } else {
+                    Url::parse(&format!("https://example.com/{index}")).ok()
+                };
+                if let Some(url) = url {
+                    worker.navigate(tab, url, true);
+                }
+            }
+            if index % 3 == 0 {
+                worker.tabs.remove(&tab);
+                worker.client.close_tab(tab);
+                worker.storage_hub.drop_tab(tab);
+            }
+        }
+        let mut frames = 0usize;
+        while frame_rx.try_recv().is_ok() {
+            frames = frames.saturating_add(1);
+        }
+        let mut failed = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(event, NavEvent::Failed { .. }) {
+                failed = true;
+            }
+        }
+        assert!(!failed, "soak produced a navigation failure");
+        assert!(frames > 0, "soak produced no frames");
+        assert!(worker.tabs.len() <= 200);
     }
 
     struct FastTransport;
