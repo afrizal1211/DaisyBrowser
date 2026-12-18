@@ -110,6 +110,32 @@ impl StorageConfig {
                 300
             };
         }
+        prefs.default_font_family = prefs.default_font_family.trim().chars().take(256).collect();
+        if prefs.default_font_family.is_empty() {
+            prefs.default_font_family = defaults.default_font_family;
+        }
+        let template = prefs.search_engine_template.trim();
+        let template_ok = template.len() <= 2048
+            && template.contains("{query}")
+            && Url::parse(&template.replace("{query}", "test")).is_ok();
+        if !template_ok {
+            prefs.search_engine_template = defaults.search_engine_template;
+        }
+        prefs.download_dir = prefs
+            .download_dir
+            .chars()
+            .filter(|c| *c != '\0')
+            .take(4096)
+            .collect();
+        prefs.keybindings = prefs
+            .keybindings
+            .iter()
+            .filter(|(action, key)| {
+                !action.is_empty() && !key.is_empty() && action.len() <= 128 && key.len() <= 128
+            })
+            .take(256)
+            .map(|(action, key)| (action.clone(), key.clone()))
+            .collect();
     }
 }
 
@@ -238,7 +264,7 @@ impl StoredHistoryEntry {
 }
 
 /// Persisted preferences DTO.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredPreferences {
     /// Prefer the dark chrome theme.
     pub dark_theme: bool,
@@ -249,7 +275,30 @@ pub struct StoredPreferences {
     /// UI font scale percent (sanitized on load).
     pub font_scale_percent: u16,
     /// Restore previous session at startup.
+    #[serde(default)]
     pub restore_session: bool,
+    /// Prefer the discrete GPU adapter.
+    #[serde(default)]
+    pub high_perf_gpu: bool,
+    /// Default UI/page font family.
+    #[serde(default)]
+    pub default_font_family: String,
+    /// Search URL template.
+    #[serde(default)]
+    pub search_engine_template: String,
+    /// Download directory.
+    #[serde(default)]
+    pub download_dir: String,
+    /// Tracker blocker enabled.
+    #[serde(default = "default_blocker_enabled")]
+    pub blocker_enabled: bool,
+    /// Custom keybinding overrides.
+    #[serde(default)]
+    pub keybindings: std::collections::BTreeMap<String, String>,
+}
+
+const fn default_blocker_enabled() -> bool {
+    true
 }
 
 impl From<UiPreferences> for StoredPreferences {
@@ -260,6 +309,12 @@ impl From<UiPreferences> for StoredPreferences {
             reduce_transparency: prefs.reduce_transparency,
             font_scale_percent: prefs.font_scale_percent,
             restore_session: prefs.restore_session,
+            high_perf_gpu: prefs.high_perf_gpu,
+            default_font_family: prefs.default_font_family,
+            search_engine_template: prefs.search_engine_template,
+            download_dir: prefs.download_dir,
+            blocker_enabled: prefs.blocker_enabled,
+            keybindings: prefs.keybindings,
         }
     }
 }
@@ -272,6 +327,12 @@ impl From<StoredPreferences> for UiPreferences {
             reduce_transparency: stored.reduce_transparency,
             font_scale_percent: stored.font_scale_percent,
             restore_session: stored.restore_session,
+            high_perf_gpu: stored.high_perf_gpu,
+            default_font_family: stored.default_font_family,
+            search_engine_template: stored.search_engine_template,
+            download_dir: stored.download_dir,
+            blocker_enabled: stored.blocker_enabled,
+            keybindings: stored.keybindings,
         }
     }
 }

@@ -96,7 +96,7 @@ impl<B: StorageBackend> JsonStore<B> {
 
     /// Saves preferences, sanitizing a copy first.
     pub fn save_preferences(&self, prefs: &UiPreferences) -> Result<(), StorageError> {
-        let mut sanitized = *prefs;
+        let mut sanitized = prefs.clone();
         self.config.sanitize_preferences(&mut sanitized);
         self.write_envelope(
             KEY_PREFERENCES,
@@ -255,6 +255,12 @@ mod tests {
             reduce_transparency: false,
             font_scale_percent: 0,
             restore_session: false,
+            high_perf_gpu: false,
+            default_font_family: String::new(),
+            search_engine_template: String::new(),
+            download_dir: String::new(),
+            blocker_enabled: true,
+            keybindings: std::collections::BTreeMap::new(),
         };
         let Ok(payload) = serde_json::to_vec(&stored) else {
             return;

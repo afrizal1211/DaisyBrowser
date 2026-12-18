@@ -482,18 +482,32 @@ pub struct HistoryEntry {
 ///
 /// Callers must sanitize untrusted values (see `browser-storage`)
 /// before relying on ranges such as `glass_opacity`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UiPreferences {
     /// Prefer the dark chrome theme.
     pub dark_theme: bool,
-    /// Glass/transparent chrome opacity, expected range 0.0..=1.0.
+    /// Glass/transparent chrome opacity (the `glass_alpha` knob),
+    /// expected range 0.0..=1.0.
     pub glass_opacity: f32,
     /// Disable transparency effects (accessibility).
     pub reduce_transparency: bool,
-    /// UI font scale in percent (100 = default, expected range 50..=300).
+    /// UI font scale in percent (the `font_scale` knob; 100 = default,
+    /// expected range 50..=300).
     pub font_scale_percent: u16,
     /// Restore the previous session at startup.
     pub restore_session: bool,
+    /// Prefer the discrete GPU adapter.
+    pub high_perf_gpu: bool,
+    /// Default UI/page font family.
+    pub default_font_family: String,
+    /// Search URL template; `{query}` is replaced by the encoded query.
+    pub search_engine_template: String,
+    /// Download directory; empty means the platform default.
+    pub download_dir: String,
+    /// Tracker blocker enabled.
+    pub blocker_enabled: bool,
+    /// Custom keybinding overrides (action name to key chord).
+    pub keybindings: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for UiPreferences {
@@ -504,7 +518,122 @@ impl Default for UiPreferences {
             reduce_transparency: false,
             font_scale_percent: 100,
             restore_session: false,
+            high_perf_gpu: false,
+            default_font_family: "sans-serif".to_owned(),
+            search_engine_template: "https://duckduckgo.com/?q={query}".to_owned(),
+            download_dir: String::new(),
+            blocker_enabled: true,
+            keybindings: std::collections::BTreeMap::new(),
         }
+    }
+}
+
+/// Identifier for one download.
+pub type DownloadId = u64;
+
+/// Request for a streaming download.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadRequest {
+    /// Source URL.
+    pub url: Url,
+    /// Server or caller suggested file name.
+    pub suggested_name: String,
+    /// Destination directory (already resolved by the caller).
+    pub directory: String,
+}
+
+/// Throttled progress snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadProgress {
+    /// Download identifier.
+    pub id: DownloadId,
+    /// Bytes written.
+    pub downloaded: u64,
+    /// Total bytes when the server declared a length.
+    pub total: Option<u64>,
+    /// Final path being written.
+    pub path: String,
+}
+
+/// Download lifecycle events delivered to the UI.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DownloadEvent {
+    /// Temporary file created.
+    Started {
+        /// Download identifier.
+        id: DownloadId,
+        /// Final destination path.
+        path: String,
+    },
+    /// Throttled progress.
+    Progress(DownloadProgress),
+    /// Atomic rename to the final path succeeded.
+    Completed {
+        /// Download identifier.
+        id: DownloadId,
+        /// Final path.
+        path: String,
+    },
+    /// Cancelled by the user or tab close.
+    Cancelled {
+        /// Download identifier.
+        id: DownloadId,
+    },
+    /// Download failed.
+    Failed {
+        /// Download identifier.
+        id: DownloadId,
+        /// Sanitized reason.
+        message: String,
+    },
+}
+
+/// Sink for download events. Implementations must be cheap and non-blocking.
+pub trait DownloadObserver: Send {
+    /// Receives one event.
+    fn on_event(&mut self, event: &DownloadEvent);
+}
+
+/// Makes an untrusted suggested name safe on Linux and Windows.
+///
+/// Keeps only the final path component, replaces control and Windows
+/// reserved characters, rejects `.`/`..`, prefixes reserved device names
+/// (`CON`, `NUL`, `PRN`, `COM1`, ...), and caps the result at 200 chars.
+#[must_use]
+pub fn sanitize_download_filename(input: &str) -> String {
+    let last = input.rsplit(['/', '\\']).next().unwrap_or(input);
+    let mut name: String = last
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    name = name.trim_end_matches([' ', '.']).to_owned();
+    if name.is_empty() || name == "." || name == ".." {
+        return "download".to_owned();
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(&name)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        name.insert(0, '_');
+    }
+    let capped: String = name.chars().take(200).collect();
+    if capped.is_empty() {
+        "download".to_owned()
+    } else {
+        capped
     }
 }
 
@@ -972,6 +1101,24 @@ mod tests {
         assert_eq!(origin.host, "example.com");
         assert_eq!(origin.port, 443);
         assert_eq!(origin.key(), "https://example.com:443");
+    }
+
+    #[test]
+    fn download_filename_is_sanitized() {
+        assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_filename("C:\\tmp\\file.txt"), "file.txt");
+        assert_eq!(sanitize_download_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_download_filename("NUL"), "_NUL");
+        assert_eq!(sanitize_download_filename(".."), "download");
+        assert_eq!(
+            sanitize_download_filename("a<b>c:d\"e|f?g*h"),
+            "a_b_c_d_e_f_g_h"
+        );
+        assert_eq!(
+            sanitize_download_filename(&"x".repeat(300)).chars().count(),
+            200
+        );
+        assert!(!sanitize_download_filename("bad\0name").contains('\0'));
     }
 
     #[test]

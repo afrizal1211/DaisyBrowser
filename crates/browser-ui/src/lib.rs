@@ -246,6 +246,87 @@ pub struct SecurityState {
     pub tab_crashed: bool,
 }
 
+/// Find-in-page state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FindState {
+    /// Find bar is visible.
+    pub visible: bool,
+    /// Current query.
+    pub query: String,
+    /// Number of matches reported by the app.
+    pub matches: usize,
+    /// Zero-based active match.
+    pub active: usize,
+}
+
+impl FindState {
+    /// Opens the find bar and selects the current query.
+    pub fn open(&mut self) {
+        self.visible = true;
+    }
+
+    /// Closes the find bar and clears match state.
+    pub fn close(&mut self) {
+        self.visible = false;
+        self.query.clear();
+        self.matches = 0;
+        self.active = 0;
+    }
+
+    /// Advances to the next match, wrapping.
+    pub fn next(&mut self) {
+        if self.matches > 0 {
+            self.active = (self.active + 1) % self.matches;
+        }
+    }
+
+    /// Moves to the previous match, wrapping.
+    pub fn previous(&mut self) {
+        if self.matches > 0 {
+            self.active = (self.active + self.matches - 1) % self.matches;
+        }
+    }
+}
+
+/// Daily-driver UI state shared by chrome rendering and the app delegate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DailyState {
+    /// Page zoom percentage.
+    pub zoom_percent: u16,
+    /// Find bar state.
+    pub find: FindState,
+    /// History drawer is open.
+    pub history_open: bool,
+    /// Bookmark bar/overlay is open.
+    pub bookmarks_open: bool,
+    /// Reader mode is active.
+    pub reader_mode: bool,
+    /// Short download status line.
+    pub download_status: Option<String>,
+    /// Omnibox autocomplete suggestions.
+    pub omnibox_suggestions: Vec<String>,
+    /// Search URL template with `{query}`.
+    pub search_engine_template: String,
+    /// Short TLS/certificate info for the popover.
+    pub tls_info: Option<String>,
+}
+
+impl Default for DailyState {
+    fn default() -> Self {
+        Self {
+            zoom_percent: 100,
+            find: FindState::default(),
+            history_open: false,
+            bookmarks_open: false,
+            reader_mode: false,
+            download_status: None,
+            omnibox_suggestions: Vec::new(),
+            search_engine_template: "https://duckduckgo.com/?q={query}".to_owned(),
+            tls_info: None,
+        }
+    }
+}
+
 /// Scroll position of one page surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScrollState {
@@ -362,6 +443,26 @@ pub enum UiAction {
     },
     /// Reload a crashed tab.
     ReloadCrashedTab,
+    /// Increase page zoom.
+    ZoomIn,
+    /// Decrease page zoom.
+    ZoomOut,
+    /// Reset page zoom to 100%.
+    ZoomReset,
+    /// Toggle the history drawer.
+    ToggleHistory,
+    /// Toggle the bookmark bar/overlay.
+    ToggleBookmarks,
+    /// Toggle reader mode.
+    ToggleReader,
+    /// Advance to the next find match.
+    FindNext,
+    /// Move to the previous find match.
+    FindPrevious,
+    /// Close the find bar.
+    FindClose,
+    /// Export the active page as a PNG screenshot.
+    ExportScreenshot,
 }
 
 /// Whole chrome state (no rendering performed here).
@@ -376,6 +477,7 @@ pub struct UiState {
     backend: BackendKind,
     gpu_preference: GpuPreference,
     security: SecurityState,
+    daily: DailyState,
     next_tab_id: u64,
 }
 
@@ -399,6 +501,7 @@ impl UiState {
             backend: BackendKind::Cpu,
             gpu_preference: GpuPreference::LowPower,
             security: SecurityState::default(),
+            daily: DailyState::default(),
             next_tab_id: 1,
         }
     }
@@ -412,6 +515,17 @@ impl UiState {
     /// Mutable security/privacy indicators.
     pub fn security_mut(&mut self) -> &mut SecurityState {
         &mut self.security
+    }
+
+    /// Daily-driver UI state.
+    #[must_use]
+    pub const fn daily(&self) -> &DailyState {
+        &self.daily
+    }
+
+    /// Mutable daily-driver UI state.
+    pub fn daily_mut(&mut self) -> &mut DailyState {
+        &mut self.daily
     }
 
     /// Allocates a fresh tab id (monotonic, skips user-assigned ids).

@@ -4,7 +4,7 @@
 //! optional selection anchor. All cursor movements stay on UTF-8
 //! character boundaries.
 
-use browser_core::TabId;
+use browser_core::{TabId, Url};
 
 use crate::{UiAction, UiError, UiShortcut, UiState};
 
@@ -362,6 +362,199 @@ pub fn cycle_tab(state: &mut UiState, forward: bool) -> Result<TabId, UiError> {
     Ok(next_id)
 }
 
+/// One omnibox submission target: a direct URL or a search.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OmniboxTarget {
+    /// Text was recognized as a URL.
+    Url(Url),
+    /// Text was turned into a search-engine URL.
+    Search(Url),
+}
+
+impl OmniboxTarget {
+    /// Destination URL for navigation.
+    #[must_use]
+    pub fn url(&self) -> &Url {
+        match self {
+            Self::Url(url) | Self::Search(url) => url,
+        }
+    }
+
+    /// Consumes the target and returns the destination URL.
+    #[must_use]
+    pub fn into_url(self) -> Url {
+        match self {
+            Self::Url(url) | Self::Search(url) => url,
+        }
+    }
+
+    /// True when the target is a search result.
+    #[must_use]
+    pub const fn is_search(&self) -> bool {
+        matches!(self, Self::Search(_))
+    }
+}
+
+/// Percent-encodes every byte outside the RFC 3986 unreserved set.
+///
+/// Spaces become `%20`; UTF-8 bytes are encoded individually.
+#[must_use]
+pub fn percent_encode(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                out.push('%');
+                out.push(char::from(HEX[usize::from(byte >> 4)]));
+                out.push(char::from(HEX[usize::from(byte & 0x0F)]));
+            }
+        }
+    }
+    out
+}
+
+/// True when `text` starts with an explicit `scheme://`.
+fn has_url_scheme(text: &str) -> bool {
+    let Some(index) = text.find("://") else {
+        return false;
+    };
+    let mut chars = text[..index].chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {
+            chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        }
+        _ => false,
+    }
+}
+
+/// True when text looks like a bare host (domain, localhost, or IP).
+fn looks_like_host(text: &str) -> bool {
+    if text.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let authority = text.split(['/', '?', '#']).next().unwrap_or(text);
+    if authority.starts_with('[') {
+        return true;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if !host.contains('.') {
+        return false;
+    }
+    let last = host.rsplit('.').next().unwrap_or("");
+    let dot_count = host.matches('.').count();
+    let named = last.chars().any(|ch| ch.is_ascii_alphabetic());
+    let numeric_ip = dot_count == 3 && last.chars().all(|ch| ch.is_ascii_digit());
+    named || numeric_ip
+}
+
+/// Builds the search URL by replacing `{query}` in `template`.
+fn search_url(query: &str, template: &str) -> Option<Url> {
+    if template.is_empty() || !template.contains("{query}") {
+        return None;
+    }
+    let encoded = percent_encode(query);
+    Url::parse(&template.replace("{query}", &encoded)).ok()
+}
+
+/// Decides whether omnibox text is a URL or a search query.
+///
+/// Explicit schemes and host-like text navigate directly; everything
+/// else is percent-encoded into `template`, replacing `{query}`.
+/// Returns `None` for empty text or a template without `{query}`.
+#[must_use]
+pub fn omnibox_target(text: &str, template: &str) -> Option<OmniboxTarget> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct =
+        if has_url_scheme(trimmed) || trimmed.starts_with("about:") || trimmed.starts_with("file:")
+        {
+            Url::parse(trimmed).ok()
+        } else {
+            None
+        };
+    if let Some(url) = direct {
+        return Some(OmniboxTarget::Url(url));
+    }
+    let host = if looks_like_host(trimmed) {
+        Url::parse(&format!("https://{trimmed}")).ok()
+    } else {
+        None
+    };
+    if let Some(url) = host {
+        return Some(OmniboxTarget::Url(url));
+    }
+    search_url(trimmed, template).map(OmniboxTarget::Search)
+}
+
+/// Daily-driver shortcut that is not part of [`UiShortcut`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DailyShortcut {
+    /// Ctrl+F: show the find bar.
+    OpenFind,
+    /// Dispatch an existing [`UiAction`].
+    Action(UiAction),
+}
+
+/// Maps daily-driver shortcuts (zoom, find, panels, reader, screenshot).
+///
+/// `ctrl` folds Cmd on macOS, matching [`UiShortcut::from_key`].
+#[must_use]
+pub fn daily_shortcut(ctrl: bool, alt: bool, shift: bool, key: &str) -> Option<DailyShortcut> {
+    if !ctrl {
+        return None;
+    }
+    let lowered = key.to_ascii_lowercase();
+    match (alt, shift, lowered.as_str()) {
+        (false, _, "+") | (false, _, "=") => Some(DailyShortcut::Action(UiAction::ZoomIn)),
+        (false, _, "-") => Some(DailyShortcut::Action(UiAction::ZoomOut)),
+        (false, _, "0") => Some(DailyShortcut::Action(UiAction::ZoomReset)),
+        (false, false, "f") => Some(DailyShortcut::OpenFind),
+        (false, false, "h") => Some(DailyShortcut::Action(UiAction::ToggleHistory)),
+        (false, true, "b") => Some(DailyShortcut::Action(UiAction::ToggleBookmarks)),
+        (true, false, "r") => Some(DailyShortcut::Action(UiAction::ToggleReader)),
+        (false, true, "s") => Some(DailyShortcut::Action(UiAction::ExportScreenshot)),
+        _ => None,
+    }
+}
+
+/// Maps a find-bar key to an existing find action.
+#[must_use]
+pub fn find_key_action(key: &str, shift: bool) -> Option<UiAction> {
+    match key {
+        "Enter" => Some(if shift {
+            UiAction::FindPrevious
+        } else {
+            UiAction::FindNext
+        }),
+        "Escape" => Some(UiAction::FindClose),
+        _ => None,
+    }
+}
+
+/// Maps Ctrl+1..8 to the nth tab and Ctrl+9 to the last tab.
+#[must_use]
+pub fn ctrl_digit_tab_action(state: &UiState, digit: char) -> Option<UiAction> {
+    let value = digit.to_digit(10)?;
+    let index = match value {
+        1..=8 => (value - 1) as usize,
+        9 => state.tab_count().checked_sub(1)?,
+        _ => return None,
+    };
+    state
+        .tabs()
+        .nth(index)
+        .map(|tab| UiAction::ActivateTab { tab: tab.id })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +721,108 @@ mod tests {
             cycle_tab(&mut state, true),
             Err(UiError::NoActiveTab)
         ));
+    }
+
+    #[test]
+    fn omnibox_decides_url_versus_search() {
+        let template = "https://duckduckgo.com/?q={query}";
+        let target = omnibox_target("example.com", template);
+        assert!(matches!(target, Some(OmniboxTarget::Url(_))));
+        assert_eq!(
+            target.as_ref().map(|target| target.url().as_str()),
+            Some("https://example.com/")
+        );
+
+        let target = omnibox_target("hello world", template);
+        assert!(matches!(target, Some(OmniboxTarget::Search(_))));
+        assert_eq!(
+            target.as_ref().map(|target| target.url().as_str()),
+            Some("https://duckduckgo.com/?q=hello%20world")
+        );
+
+        let target = omnibox_target("192.168.1.1", template);
+        assert_eq!(target.map(|target| target.is_search()), Some(false));
+        let target = omnibox_target("1.5", template);
+        assert_eq!(target.map(|target| target.is_search()), Some(true));
+
+        assert_eq!(omnibox_target("   ", template), None);
+        assert_eq!(omnibox_target("rust", "https://example.com/"), None);
+    }
+
+    #[test]
+    fn percent_encoding_covers_utf8_and_reserved() {
+        assert_eq!(percent_encode("abc-._~"), "abc-._~");
+        assert_eq!(percent_encode("héllo & you"), "h%C3%A9llo%20%26%20you");
+    }
+
+    #[test]
+    fn daily_shortcuts_map_to_actions() {
+        assert_eq!(
+            daily_shortcut(true, false, false, "+"),
+            Some(DailyShortcut::Action(UiAction::ZoomIn))
+        );
+        assert_eq!(
+            daily_shortcut(true, false, false, "="),
+            Some(DailyShortcut::Action(UiAction::ZoomIn))
+        );
+        assert_eq!(
+            daily_shortcut(true, false, false, "-"),
+            Some(DailyShortcut::Action(UiAction::ZoomOut))
+        );
+        assert_eq!(
+            daily_shortcut(true, false, false, "0"),
+            Some(DailyShortcut::Action(UiAction::ZoomReset))
+        );
+        assert_eq!(
+            daily_shortcut(true, false, false, "f"),
+            Some(DailyShortcut::OpenFind)
+        );
+        assert_eq!(
+            daily_shortcut(true, false, false, "h"),
+            Some(DailyShortcut::Action(UiAction::ToggleHistory))
+        );
+        assert_eq!(
+            daily_shortcut(true, false, true, "b"),
+            Some(DailyShortcut::Action(UiAction::ToggleBookmarks))
+        );
+        assert_eq!(
+            daily_shortcut(true, true, false, "r"),
+            Some(DailyShortcut::Action(UiAction::ToggleReader))
+        );
+        assert_eq!(
+            daily_shortcut(true, false, true, "s"),
+            Some(DailyShortcut::Action(UiAction::ExportScreenshot))
+        );
+        assert_eq!(daily_shortcut(false, false, false, "f"), None);
+    }
+
+    #[test]
+    fn find_keys_map_to_find_actions() {
+        assert_eq!(find_key_action("Enter", false), Some(UiAction::FindNext));
+        assert_eq!(find_key_action("Enter", true), Some(UiAction::FindPrevious));
+        assert_eq!(find_key_action("Escape", false), Some(UiAction::FindClose));
+        assert_eq!(find_key_action("a", false), None);
+    }
+
+    #[test]
+    fn ctrl_digits_activate_tabs() {
+        let mut state = UiState::new();
+        assert_eq!(ctrl_digit_tab_action(&state, '1'), None);
+        let first = state.open_tab(None);
+        let second = state.open_tab(None);
+        let third = state.open_tab(None);
+        assert_eq!(
+            ctrl_digit_tab_action(&state, '1'),
+            Some(UiAction::ActivateTab { tab: first })
+        );
+        assert_eq!(
+            ctrl_digit_tab_action(&state, '2'),
+            Some(UiAction::ActivateTab { tab: second })
+        );
+        assert_eq!(
+            ctrl_digit_tab_action(&state, '9'),
+            Some(UiAction::ActivateTab { tab: third })
+        );
+        assert_eq!(ctrl_digit_tab_action(&state, '0'), None);
     }
 }

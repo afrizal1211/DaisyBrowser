@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Browser
+GenericName=Web Browser
+Comment=A lightweight glass web browser
+Exec=browser
+TryExec=browser
+Icon=com.afrizal1211.Browser
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=internet;web;browser;
+StartupNotify=true
+StartupWMClass=com.afrizal1211.Browser

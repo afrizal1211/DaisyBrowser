@@ -30,6 +30,8 @@ pub mod cookie_jar;
 pub mod cors;
 /// Content-Security-Policy parser and checker (Fase 9).
 pub mod csp;
+/// Streaming download manager and filename helpers (Fase 10).
+pub mod download;
 /// In-memory HSTS upgrade store (Fase 9).
 pub mod hsts;
 /// `image`-crate decoder with pre-allocation dimension guards (Fase 1).

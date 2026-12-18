@@ -1,7 +1,7 @@
 # Overnight Progress — checkpoint persisten
 
-Terakhir diperbarui: 2026-12-18 08:48 WIB (sesi lanjutan)
-Branch aktif (Fase 9): `phase-9/isolation-privacy-security` (stacked di atas `phase-8/web-compat-forms-gpu`; PR #2 dan #3 masih Draft, belum merge ke `main` `43ed261`)
+Terakhir diperbarui: 2026-12-18 14:15 WIB (sesi lanjutan)
+Branch aktif (Fase 10): `phase-10/desktop-ux-daily` (stacked di atas `phase-9/isolation-privacy-security`; PR #2, #3, #4 masih Draft, belum merge ke `main`)
 
 ## Status Queue
 
@@ -14,6 +14,17 @@ Branch aktif (Fase 9): `phase-9/isolation-privacy-security` (stacked di atas `ph
 | Q5 Fase 8 layout/CSS/GPU | **DONE (gate lokal lulus, menunggu PR + CI)** | Branch `phase-8/web-compat-forms-gpu`. CSS: pseudo `:hover/:focus/:active/:first-child/:last-child/:nth-child`, custom properties `var()` (anti-cycle + depth/output caps), `calc()` dasar berbatas, per-side border, per-corner radius, `box-shadow`, `text-decoration`, `cursor`, `white-space`, grid-template dasar. Layout: taffy grid dari `grid-template-*`, positioning, stacking/`z-index`, overflow clip, tabel dasar via UA defaults, nilai kontrol form dirender (password dimask `•`, tidak pernah teks jelas di display list). Paint: CPU `RoundedRectRadii`/`BorderSides`/`BoxShadow` SDF + registry glyph/image berbudget; GPU atlas glyph 1024² + image 2048² (total ≤32 MiB, upload gagal lewat budget) dan instance ≤64 MiB. Form interaktif di window app: fokus Tab/Shift+Tab, edit teks, checkbox/radio, events `input`/`change`/`submit` ke JS, clipboard (copy/cut keluar dari field password diblokir). SVG **ditunda** (belum ada renderer; risiko XML/entity-expansion tidak diambil di fase ini). Gate lokal: fmt 0, clippy workspace + `--features window` + `--features backend-gpu` 0, `cargo test --workspace` 224 lulus, window 9 lulus, GPU paint 19 lulus; smoke headless membuktikan grid 2 kolom, mask password, `nth-child`, shadow/border commands. |
 | Q6 Fallback independen | **SEBAGIAN** | Target fuzz `js_eval` ditambahkan dan divalidasi CI Fuzz 50148552357 (success, 5 target). `SECURITY.md`, `CHANGELOG.md`, PR template sudah ditambahkan. Sisa: `deny.toml`/`security.yml`. |
 | Q7 Fase 9 isolasi/privacy | **DONE (gate GO, CI pending)** | Kontrak `Origin`/`TabMode`/`CspPolicy`/`PermissionKind`/`SecurityState`. `browser-net`: CORS (preflight/credentials/wildcard rules), CSP parser+checker (connect-src di client, script-src gate di app; directive lain parse+API checker, enforcement load-point menyusul), HSTS in-memory 1000 entri, blocker trie domain embedded (per-tab/global, sebelum DNS), private cookie jar+cache RAM per tab dan cookie dibersihkan saat mode tab berganti. `browser-storage`: `OriginStorage` per-origin (label sanitasi + SHA-256, atomic write, quota 5 MiB/origin + 64 MiB global), sessionStorage RAM per tab+origin, private no-disk, site-data clear. `browser-ui`: badge private, toggle blocker, status TLS, permission prompt glass, fallback Tab crashed. Audit keamanan read-only ronde 1-3: **4 Major ditutup** (`file://` dari konten web, private mode tidak bisa dimasuki, cookie `Domain` public suffix, badge private basi). Verifikasi final: **GO (0 Blocker, 0 Major)**; sisa Minor tidak memblokir. Draft PR #4: https://github.com/afrizal1211/browser/pull/4 (branch `phase-9/isolation-privacy-security`, HEAD kode `42d1cb7`). Gate lokal: fmt/clippy semua mode 0, workspace test hijau, window 10, GPU paint 19; CI PR #4 pending. |
+
+## Fase 10 checkpoint (branch `phase-10/desktop-ux-daily`)
+
+- Kontrak: `UiPreferences`/`StoredPreferences` diperluas (GPU pref, font, search template, download dir, blocker, keybindings) + sanitasi; API download dan `DailyState`/`FindState` di `browser-ui`; aksi zoom/find/history/bookmark/reader/screenshot.
+- `browser-net`: streaming download manager selesai, 12 test download lulus; `set_streaming_transport` sudah dipasang di app.
+- `browser-ui`: daily-driver UI selesai (omnibox URL/search, autocomplete, TLS popover, find bar, bookmark/history overlay, reader toggle, zoom, Ctrl+1..9, middle-click tab, drag fallback, screenshot dispatch, Wayland app-id/WM_CLASS).
+- Packaging: `.desktop`, ikon SVG glass, `docs/CONFIGURATION.md` selesai; `StartupWMClass` diselaraskan ke `com.afrizal1211.Browser`.
+- `apps/browser`: prefs, session restore (tab normal saja), find-in-page, screenshot PNG CPU, zoom/reader/history/bookmark actions, XDG/Windows path, streaming transport terpasang.
+- Gate lokal: fmt 0, clippy workspace + window 0, test workspace hijau, window 10 test.
+- Draft PR #5: https://github.com/afrizal1211/browser/pull/5 (HEAD `a406975`; CI 50248689919 pending). Audit keamanan read-only sedang berjalan.
+- Belum ada merge atau tag `v0.5.0`.
 
 ## Gate & hasil terakhir
 
