@@ -409,4 +409,26 @@ fn google_components_paint_and_flow_invariants() {
         icon_rect.x >= ai_rect.x && label_rect.right() <= ai_rect.right() + 0.5,
         "AI content escapes button: icon {icon_rect:?} label {label_rect:?} in {ai_rect:?}"
     );
+
+    // (f) flex-basis percentages honor the container width even
+    // when item text is far wider than its basis (min-content is
+    // the longest word, not the unwrapped line).
+    let feats = find_by_class(&doc, "feat");
+    assert_eq!(feats.len(), 3);
+    let features = find_by_class(&doc, "features");
+    assert_eq!(features.len(), 1);
+    let features_rect = rect_of(&frame, features[0]).expect("features box");
+    for feat in &feats {
+        let r = rect_of(&frame, *feat).expect("feat box");
+        assert!(
+            r.width <= features_rect.width * 0.34,
+            "feat item width {} should be ~25% of container {}",
+            r.width,
+            features_rect.width
+        );
+        assert!(
+            r.x >= features_rect.x && r.right() <= features_rect.right() + 0.5,
+            "feat item escapes container: {r:?} in {features_rect:?}"
+        );
+    }
 }

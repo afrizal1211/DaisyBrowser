@@ -1095,22 +1095,42 @@ impl LayoutEngine for TaffyLayoutEngine {
                                 nowrap,
                                 trailing_space,
                             }) => {
-                                let available_width = if *nowrap {
-                                    None
+                                // MinContent is intrinsic sizing: measure at
+                                // the longest word, never unwrapped. An
+                                // earlier into_option() mapping treated
+                                // MinContent as unbounded, inflating every
+                                // flex item's min size to its full
+                                // single-line width (Servo features row).
+                                if !*nowrap
+                                    && known.width.is_none()
+                                    && matches!(available.width, AvailableSpace::MinContent)
+                                {
+                                    shaper.measure_min_content(text.as_str(), *font_size_px)
                                 } else {
-                                    match known.width {
-                                        Some(width) => Some(width),
-                                        None => available.width.into_option(),
-                                    }
-                                };
-                                let (w, h) =
-                                    shaper.measure(text.as_str(), *font_size_px, available_width);
-                                let extra = if *trailing_space {
-                                    shaper.measure(" ", *font_size_px, None).0
-                                } else {
-                                    0.0
-                                };
-                                (w + extra, h)
+                                    let available_width = if *nowrap {
+                                        None
+                                    } else {
+                                        match known.width {
+                                            Some(width) => Some(width),
+                                            None => match available.width {
+                                                AvailableSpace::Definite(w) => Some(w),
+                                                AvailableSpace::MinContent => Some(0.0),
+                                                AvailableSpace::MaxContent => None,
+                                            },
+                                        }
+                                    };
+                                    let (w, h) = shaper.measure(
+                                        text.as_str(),
+                                        *font_size_px,
+                                        available_width,
+                                    );
+                                    let extra = if *trailing_space {
+                                        shaper.measure(" ", *font_size_px, None).0
+                                    } else {
+                                        0.0
+                                    };
+                                    (w + extra, h)
+                                }
                             }
                             _ => (0.0, 0.0),
                         };

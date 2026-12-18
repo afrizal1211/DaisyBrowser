@@ -111,6 +111,28 @@ impl TextShaper {
         cache.insert(key, lines.to_vec());
     }
 
+    /// Min-content measure: width of the longest word, height of
+    /// the text wrapped at that width. This is the intrinsic
+    /// minimum taffy asks for with `AvailableSpace::MinContent`;
+    /// measuring unwrapped here inflates every flex item's
+    /// min size to its full single-line width.
+    pub(crate) fn measure_min_content(&self, text: &str, font_size_px: f32) -> (f32, f32) {
+        if text.is_empty() || !font_size_px.is_finite() || font_size_px <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let mut longest = 0.0f32;
+        for word in text.split_whitespace() {
+            let (w, _) = self.measure(word, font_size_px, None);
+            longest = longest.max(w);
+        }
+        if longest <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let lines = self.shape(text, font_size_px, longest);
+        let height = (lines.len() as f32 * font_size_px * LINE_HEIGHT_FACTOR).max(0.0);
+        (longest, height)
+    }
+
     /// Measures `text`: returns (width, height) in pixels. With
     /// `max_width = None` text is measured unwrapped (single line
     /// unless the text itself contains newlines, which callers
