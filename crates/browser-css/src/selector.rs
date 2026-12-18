@@ -289,9 +289,42 @@ enum Combinator {
     Child,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct ComplexSelector {
     compounds: Vec<Compound>,
     combinators: Vec<Combinator>,
+}
+
+impl ComplexSelector {
+    /// Number of compound selectors (used to bound filter selectors).
+    pub(crate) fn compound_count(&self) -> usize {
+        self.compounds.len()
+    }
+
+    /// Upper bound on simple selectors inside all compounds.
+    pub(crate) fn simple_count(&self) -> usize {
+        self.compounds
+            .iter()
+            .map(|compound| {
+                compound
+                    .classes
+                    .len()
+                    .saturating_add(compound.attrs.len())
+                    .saturating_add(compound.pseudos.len())
+                    .saturating_add(usize::from(compound.tag.is_some()))
+                    .saturating_add(usize::from(compound.id.is_some()))
+                    .max(1)
+            })
+            .sum()
+    }
+}
+
+/// Returns true when the selector can never match any element.
+pub(crate) fn is_never_matching(complex: &ComplexSelector) -> bool {
+    complex
+        .compounds
+        .iter()
+        .any(|compound| compound.never || !compound.has_any)
 }
 
 fn skip_ws(chars: &[char], pos: &mut usize) -> bool {
@@ -542,7 +575,14 @@ fn parse_compound(chars: &[char], pos: &mut usize) -> Option<Compound> {
             _ => break,
         }
     }
-    if saw_any {
+    if saw_any
+        && compound
+            .classes
+            .len()
+            .saturating_add(compound.attrs.len())
+            .saturating_add(compound.pseudos.len())
+            <= MAX_COMPOUND_SIMPLES
+    {
         Some(compound)
     } else {
         None
@@ -550,6 +590,11 @@ fn parse_compound(chars: &[char], pos: &mut usize) -> Option<Compound> {
 }
 
 pub(crate) fn parse_complex(selector: &str) -> Option<ComplexSelector> {
+    const MAX_SELECTOR_BYTES: usize = 8 * 1024;
+    const MAX_COMPOUNDS: usize = 64;
+    if selector.len() > MAX_SELECTOR_BYTES {
+        return None;
+    }
     let chars: Vec<char> = selector.chars().collect();
     let mut pos: usize = 0;
     let mut compounds: Vec<Compound> = Vec::new();
@@ -579,7 +624,7 @@ pub(crate) fn parse_complex(selector: &str) -> Option<ComplexSelector> {
             }
         }
     }
-    if compounds.len() != combinators.len().saturating_add(1) {
+    if compounds.len() != combinators.len().saturating_add(1) || compounds.len() > MAX_COMPOUNDS {
         return None;
     }
     Some(ComplexSelector {
@@ -622,6 +667,9 @@ fn pseudo_matches(pseudo: &PseudoClass, element: &ElementSignature) -> bool {
     }
 }
 
+const MAX_ELEMENT_CLASSES: usize = 256;
+const MAX_COMPOUND_SIMPLES: usize = 32;
+
 fn compound_matches(compound: &Compound, element: &ElementSignature) -> bool {
     if compound.never || !compound.has_any {
         return false;
@@ -638,7 +686,12 @@ fn compound_matches(compound: &Compound, element: &ElementSignature) -> bool {
         }
     }
     for class in &compound.classes {
-        if !element.classes.iter().any(|c| c == class) {
+        if !element
+            .classes
+            .iter()
+            .take(MAX_ELEMENT_CLASSES)
+            .any(|c| c == class)
+        {
             return false;
         }
     }

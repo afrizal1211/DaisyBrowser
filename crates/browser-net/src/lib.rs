@@ -551,6 +551,16 @@ pub trait HttpTransport: Send + Sync {
         &'a self,
         request: FetchRequest,
     ) -> BoxFuture<'a, Result<RawHttpResponse, NetError>>;
+
+    /// Like [`HttpTransport::fetch`], but connects only to the already
+    /// validated addresses when the transport supports it.
+    fn fetch_pinned<'a>(
+        &'a self,
+        request: FetchRequest,
+        _resolved: Vec<std::net::SocketAddr>,
+    ) -> BoxFuture<'a, Result<RawHttpResponse, NetError>> {
+        self.fetch(request)
+    }
 }
 
 /// Object-safe image decoder.
@@ -596,6 +606,23 @@ impl NetClient {
     /// Returns [`NetError`] on validation, transport, timeout, or
     /// oversized-response failures.
     pub async fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, NetError> {
+        self.fetch_inner(request, Vec::new()).await
+    }
+
+    /// Fetches with already-validated addresses pinned at the transport.
+    pub(crate) async fn fetch_pinned(
+        &self,
+        request: &FetchRequest,
+        resolved: Vec<std::net::SocketAddr>,
+    ) -> Result<FetchResponse, NetError> {
+        self.fetch_inner(request, resolved).await
+    }
+
+    async fn fetch_inner(
+        &self,
+        request: &FetchRequest,
+        resolved: Vec<std::net::SocketAddr>,
+    ) -> Result<FetchResponse, NetError> {
         validate_http_url(&request.url)?;
 
         let is_get = matches!(request.method, browser_core::HttpMethod::Get);
@@ -629,7 +656,7 @@ impl NetClient {
 
         let raw = tokio::time::timeout(
             self.limits.request_timeout,
-            self.transport.fetch(wire_request),
+            self.transport.fetch_pinned(wire_request, resolved),
         )
         .await
         .map_err(|_| NetError::Timeout(self.limits.request_timeout))??;

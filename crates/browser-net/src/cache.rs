@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use browser_core::{ResourceLimits, Url};
+use browser_core::{ContainerId, Origin, ResourceLimits, Url};
 
 use super::CacheEntry;
 
@@ -120,6 +120,19 @@ impl ByteLruCache {
         now_unix_ms: i64,
     ) -> Option<CacheEntry> {
         let key = url.to_string();
+        self.get_keyed(&key, request_headers, now_unix_ms)
+    }
+
+    /// Like [`ByteLruCache::get`], but under an explicit storage key.
+    /// [`PartitionedCache`] uses this to isolate containers/origins inside
+    /// one shared byte budget.
+    pub fn get_keyed(
+        &mut self,
+        key: &str,
+        request_headers: &[(String, String)],
+        now_unix_ms: i64,
+    ) -> Option<CacheEntry> {
+        let key = key.to_owned();
         loop {
             let count = self.entries.get(&key).map_or(0, Vec::len);
             let mut removed_stale = false;
@@ -168,6 +181,17 @@ impl ByteLruCache {
     /// same URL replaces it; per-URL variants beyond
     /// [`MAX_VARIANTS_PER_URL`] evict the oldest variant of that URL.
     pub fn put(&mut self, entry: CacheEntry, request_headers: &[(String, String)]) {
+        let key = entry.url.to_string();
+        self.put_keyed(key, entry, request_headers);
+    }
+
+    /// Like [`ByteLruCache::put`], but under an explicit storage key.
+    pub fn put_keyed(
+        &mut self,
+        key: String,
+        entry: CacheEntry,
+        request_headers: &[(String, String)],
+    ) {
         if entry.max_age_secs == 0 || entry.body.len() > self.limits.max_response_bytes {
             return;
         }
@@ -180,7 +204,6 @@ impl ByteLruCache {
             return;
         }
         let snapshot = snapshot_for(&vary_names, request_headers);
-        let key = entry.url.to_string();
 
         // Replace any existing variant with the same snapshot.
         let duplicate = self.entries.get(&key).and_then(|variants| {
@@ -312,11 +335,84 @@ impl ByteLruCache {
     }
 }
 
+/// Response cache partitioned by `(ContainerId, Origin)`.
+///
+/// Partitions are storage keys inside one [`ByteLruCache`], so the total
+/// byte budget and LRU eviction stay global: adding containers cannot
+/// multiply memory use.
+pub struct PartitionedCache {
+    inner: ByteLruCache,
+}
+
+impl PartitionedCache {
+    /// Creates an empty partitioned cache with a total byte budget.
+    #[must_use]
+    pub fn new(max_bytes: usize, limits: ResourceLimits) -> Self {
+        Self {
+            inner: ByteLruCache::new(max_bytes, limits),
+        }
+    }
+
+    /// Fresh entry for `url` in `container`'s origin partition.
+    pub fn get(
+        &mut self,
+        container: ContainerId,
+        url: &Url,
+        request_headers: &[(String, String)],
+        now_unix_ms: i64,
+    ) -> Option<CacheEntry> {
+        let key = partition_key(container, url);
+        self.inner.get_keyed(&key, request_headers, now_unix_ms)
+    }
+
+    /// Stores `entry` in `container`'s origin partition.
+    pub fn put(
+        &mut self,
+        container: ContainerId,
+        entry: CacheEntry,
+        request_headers: &[(String, String)],
+    ) {
+        let key = partition_key(container, &entry.url);
+        self.inner.put_keyed(key, entry, request_headers);
+    }
+
+    /// Number of stored entries across all partitions.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns true when no entries are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Total charged bytes of stored entries.
+    #[must_use]
+    pub const fn current_bytes(&self) -> usize {
+        self.inner.current_bytes()
+    }
+
+    /// Removes all entries and resets the charged byte count.
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+}
+
+/// Stable cache key: container, normalized origin, then URL.
+fn partition_key(container: ContainerId, url: &Url) -> String {
+    match Origin::from_url(url) {
+        Some(origin) => format!("{}\u{1f}{}\u{1f}{}", container.get(), origin.key(), url),
+        None => format!("{}\u{1f}opaque\u{1f}{}", container.get(), url),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use browser_core::{ResourceLimits, Url};
+    use browser_core::{ContainerId, ResourceLimits, Url};
 
-    use super::{entry_byte_len, ByteLruCache};
+    use super::{entry_byte_len, partition_key, ByteLruCache, PartitionedCache};
     use crate::CacheEntry;
 
     fn parse(text: &str) -> Option<Url> {
@@ -483,5 +579,35 @@ mod tests {
                 2_000,
             )
             .is_some());
+    }
+
+    #[test]
+    fn partitioned_cache_isolates_containers() {
+        let Some(url) = parse("https://example.com/a") else {
+            return;
+        };
+        let mut cache = PartitionedCache::new(1_000_000, ResourceLimits::default());
+        cache.put(
+            ContainerId::DEFAULT,
+            entry(url.clone(), b"default".to_vec(), 1_000, 60),
+            &[],
+        );
+        assert!(cache.get(ContainerId::DEFAULT, &url, &[], 2_000).is_some());
+        assert!(cache.get(ContainerId::WORK, &url, &[], 2_000).is_none());
+
+        cache.put(
+            ContainerId::WORK,
+            entry(url.clone(), b"work".to_vec(), 1_000, 60),
+            &[],
+        );
+        let work = cache.get(ContainerId::WORK, &url, &[], 2_000);
+        assert_eq!(work.map(|hit| hit.body), Some(b"work".to_vec()));
+        let default = cache.get(ContainerId::DEFAULT, &url, &[], 2_000);
+        assert_eq!(default.map(|hit| hit.body), Some(b"default".to_vec()));
+        assert_eq!(cache.len(), 2);
+
+        // The partition key names the container and normalized origin.
+        let key = partition_key(ContainerId::DEV, &url);
+        assert!(key.starts_with("1\u{1f}https://example.com:443\u{1f}"));
     }
 }

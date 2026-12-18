@@ -29,12 +29,20 @@ pub const KEY_HISTORY: &str = "history";
 /// Storage key for the previous session's open URLs.
 pub const KEY_SESSION: &str = "session";
 
+/// Container-partitioned localStorage and site preferences (Phase 12).
+pub mod container_store;
 /// Disk backend with atomic writes (Fase 1).
 pub mod fs_backend;
 /// Typed JSON store over a [`StorageBackend`] (Fase 1).
 pub mod json_store;
 /// Per-origin web storage with private-mode isolation (Phase 9).
 pub mod origin_store;
+/// Filesystem component sanitizer (Phase 12).
+pub mod path_safety;
+/// Encrypted offline sync bundle (Phase 12).
+pub mod sync_bundle;
+/// UserCSS/userscript local registry (Phase 12).
+pub mod user_assets;
 
 pub use fs_backend::{FsStorageBackend, DEFAULT_MAX_FILE_BYTES};
 pub use json_store::JsonStore;
@@ -139,6 +147,11 @@ impl StorageConfig {
             .take(256)
             .map(|(action, key)| (action.clone(), key.clone()))
             .collect();
+        prefs.hibernation_idle_secs = if prefs.hibernation_idle_secs == 0 {
+            defaults.hibernation_idle_secs
+        } else {
+            prefs.hibernation_idle_secs.min(86_400)
+        };
     }
 }
 
@@ -298,10 +311,30 @@ pub struct StoredPreferences {
     /// Custom keybinding overrides.
     #[serde(default)]
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// Show the vertical tab rail.
+    #[serde(default)]
+    pub vertical_tabs: bool,
+    /// Enable split view.
+    #[serde(default)]
+    pub split_view_enabled: bool,
+    /// Adapt glass text scrim to the background.
+    #[serde(default = "default_auto_contrast_scrim")]
+    pub auto_contrast_scrim: bool,
+    /// Idle seconds before hibernation.
+    #[serde(default = "default_hibernation_idle_secs")]
+    pub hibernation_idle_secs: u64,
 }
 
 const fn default_blocker_enabled() -> bool {
     true
+}
+
+const fn default_auto_contrast_scrim() -> bool {
+    true
+}
+
+const fn default_hibernation_idle_secs() -> u64 {
+    900
 }
 
 impl From<UiPreferences> for StoredPreferences {
@@ -318,6 +351,10 @@ impl From<UiPreferences> for StoredPreferences {
             download_dir: prefs.download_dir,
             blocker_enabled: prefs.blocker_enabled,
             keybindings: prefs.keybindings,
+            vertical_tabs: prefs.vertical_tabs,
+            split_view_enabled: prefs.split_view_enabled,
+            auto_contrast_scrim: prefs.auto_contrast_scrim,
+            hibernation_idle_secs: prefs.hibernation_idle_secs,
         }
     }
 }
@@ -336,6 +373,10 @@ impl From<StoredPreferences> for UiPreferences {
             download_dir: stored.download_dir,
             blocker_enabled: stored.blocker_enabled,
             keybindings: stored.keybindings,
+            vertical_tabs: stored.vertical_tabs,
+            split_view_enabled: stored.split_view_enabled,
+            auto_contrast_scrim: stored.auto_contrast_scrim,
+            hibernation_idle_secs: stored.hibernation_idle_secs,
         }
     }
 }

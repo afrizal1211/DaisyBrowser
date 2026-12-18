@@ -58,6 +58,15 @@ impl SmoothScroller {
         self.velocity
     }
 
+    /// Jumps to `offset` without animation, clamped to the legal range.
+    pub fn set_offset(&mut self, offset: f32) {
+        if !offset.is_finite() {
+            return;
+        }
+        self.offset = offset.clamp(0.0, self.max_offset);
+        self.velocity = 0.0;
+    }
+
     /// Largest legal offset in pixels.
     #[must_use]
     pub const fn max_offset(&self) -> f32 {

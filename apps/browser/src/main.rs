@@ -42,6 +42,8 @@ pub struct CliOptions {
     pub backend: BackendKind,
     /// Requested GPU power preference.
     pub gpu_preference: GpuPreference,
+    /// `--gpu` was explicitly supplied.
+    pub gpu_explicit: bool,
     /// Headless dump mode.
     pub headless_dump: bool,
     /// Vertical scroll offset in pixels (headless dump).
@@ -60,6 +62,7 @@ impl Default for CliOptions {
             url: None,
             backend: BackendKind::Cpu,
             gpu_preference: GpuPreference::LowPower,
+            gpu_explicit: false,
             headless_dump: false,
             scroll_y: 0.0,
             viewport_width: 800.0,
@@ -122,6 +125,7 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 let value = iter
                     .next()
                     .ok_or_else(|| "--gpu requires a value".to_owned())?;
+                options.gpu_explicit = true;
                 options.gpu_preference = match value.as_str() {
                     "low" => GpuPreference::LowPower,
                     "high-perf" => GpuPreference::HighPerformance,
@@ -174,6 +178,7 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             other if other.starts_with("--gpu=") => {
                 let value = &other["--gpu=".len()..];
+                options.gpu_explicit = true;
                 options.gpu_preference = match value {
                     "low" => GpuPreference::LowPower,
                     "high-perf" => GpuPreference::HighPerformance,
@@ -235,13 +240,21 @@ fn parse_viewport(value: &str) -> Result<(f32, f32), String> {
 pub(crate) fn read_bounded_bytes(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
 
-    let metadata =
+    // Cheap pre-check avoids blocking forever on a FIFO before open; the
+    // handle is checked again below so a swap is still rejected.
+    let pre =
         std::fs::metadata(path).map_err(|err| format!("cannot stat {}: {err}", path.display()))?;
-    if !metadata.is_file() {
+    if !pre.is_file() {
         return Err(format!("not a regular file: {}", path.display()));
     }
     let mut file = std::fs::File::open(path)
         .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("cannot stat {}: {err}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
     let mut buf: Vec<u8> = Vec::new();
     file.by_ref()
         .take((cap as u64).saturating_add(1))

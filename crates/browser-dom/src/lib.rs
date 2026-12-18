@@ -13,9 +13,12 @@ use thiserror::Error;
 
 /// Internal arena construction helpers.
 pub(crate) mod builder;
+/// Offline Markdown/single-file HTML export (Phase 12).
+pub mod export;
 /// Tolerant HTML parser producing [`Document`] trees.
 pub mod parser;
 
+pub use export::{export_document, ExportFormat};
 pub use parser::Html5Parser;
 
 /// Errors reported by DOM construction and parsing.
@@ -35,6 +38,11 @@ pub enum DomError {
     },
     #[error("HTML parse failed: {0}")]
     Parse(String),
+    #[error("export limit exceeded: maximum {max} bytes")]
+    ExportLimitExceeded {
+        /// Configured maximum.
+        max: usize,
+    },
 }
 
 /// Data carried by an element node.
@@ -358,11 +366,7 @@ impl Document {
         if !self.nodes.contains_key(&parent) {
             return Err(DomError::InvalidNode(parent));
         }
-        let Some(child_parent) = self
-            .nodes
-            .get(&child)
-            .and_then(|child_node| child_node.parent)
-        else {
+        let Some(child_parent) = self.nodes.get(&child).map(|child_node| child_node.parent) else {
             return Err(DomError::InvalidNode(child));
         };
         // Cycle check: child must not be an ancestor of parent.
@@ -384,7 +388,7 @@ impl Document {
                 max: self.limits.max_dom_depth,
             });
         }
-        if let Some(old_parent) = self.nodes.get_mut(&child_parent) {
+        if let Some(old_parent) = child_parent.and_then(|id| self.nodes.get_mut(&id)) {
             old_parent.children.retain(|candidate| *candidate != child);
         }
         if let Some(child_node) = self.nodes.get_mut(&child) {
@@ -416,15 +420,32 @@ impl Document {
         Ok(())
     }
 
-    /// Creates a detached-from-semantic-tree element appended under the
-    /// root (script host `createElement` support; the host moves it with
-    /// [`Document::append_existing_child`] when the script attaches it).
+    /// Creates a detached element (script host `createElement` support;
+    /// the host attaches it with [`Document::append_existing_child`]).
     ///
     /// # Errors
-    /// Propagates [`Document::append_child`] limit errors.
+    /// Returns [`DomError::NodeLimitExceeded`] at the node limit.
     pub fn create_element(&mut self, tag: &str) -> Result<NodeId, DomError> {
-        let data = ElementData::new(tag.to_ascii_lowercase(), BTreeMap::new());
-        self.append_child(self.root, NodePayload::Element(data))
+        if self.nodes.len() >= self.limits.max_dom_nodes {
+            return Err(DomError::NodeLimitExceeded {
+                max: self.limits.max_dom_nodes,
+            });
+        }
+        let id = NodeId::new(self.next_id);
+        self.next_id = self.next_id.saturating_add(1).max(2);
+        self.nodes.insert(
+            id,
+            ArenaNode {
+                id,
+                payload: NodePayload::Element(ElementData::new(
+                    tag.to_ascii_lowercase(),
+                    BTreeMap::new(),
+                )),
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        Ok(id)
     }
 
     fn subtree_height(&self, node: NodeId) -> usize {
@@ -665,7 +686,23 @@ mod tests {
             _ => None,
         });
         assert_eq!(tag, Some("span".to_owned()));
-        assert_eq!(doc.parent_id(span), Some(root));
+        assert_eq!(doc.parent_id(span), None);
+    }
+
+    #[test]
+    fn detached_element_can_be_attached() {
+        let mut doc = Document::with_default_limits(None);
+        let root = doc.root_id();
+        let Ok(element) = doc.create_element("div") else {
+            return;
+        };
+        assert_eq!(doc.parent_id(element), None);
+        assert!(doc
+            .append_child(element, NodePayload::Text("x".to_owned()))
+            .is_ok());
+        assert!(doc.append_existing_child(root, element).is_ok());
+        assert_eq!(doc.parent_id(element), Some(root));
+        assert_eq!(doc.text_content(element), Some("x".to_owned()));
     }
 
     #[test]

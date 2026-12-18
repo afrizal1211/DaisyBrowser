@@ -1,24 +1,63 @@
 //! Cascade style resolver.
 //!
-//! Rank order (low to high): author normal (0), inline normal (1),
-//! author `!important` (2), inline `!important` (3). Within a rank,
-//! higher specificity wins, then later source order wins.
+//! Rank order (low to high): user-agent normal, author normal, user
+//! normal, inline author normal, author `!important`, user
+//! `!important`, inline author `!important`, user-agent `!important`.
+//! Within a rank, higher specificity wins, then later source order wins.
 //!
 //! Custom properties (`--name`) cascade per element and are expanded in
 //! `var()` references before a value is applied. They are not inherited
 //! because `ComputedStyle` carries no custom-property map.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use browser_core::{Color, DomTree, NodeId, NodeKind};
 
 use crate::{
     AlignItems, BoxSizing, ComputedStyle, Cursor, Display, ElementSignature, FlexDirection,
     FontWeight, JustifyContent, LengthValue, MediaContext, Overflow, Position, Specificity,
-    StyleMap, StyleResolver, Stylesheet, TextAlign, TextDecoration, WhiteSpace,
+    StyleMap, StyleOrigin, StyleResolver, Stylesheet, TextAlign, TextDecoration, WhiteSpace,
 };
 
 const MAX_CACHED_SELECTORS: usize = 4096;
+/// Rough selector-matching work allowed for one `resolve_tree` call.
+const MATCH_WORK_BUDGET: usize = 2_000_000_000;
+/// Wall-clock ceiling for one `resolve_tree` cascade, a hard backstop.
+const MATCH_TIME_BUDGET: Duration = Duration::from_millis(1000);
+
+#[derive(Clone, Copy)]
+struct MatchBudget<'a> {
+    budget: &'a std::cell::Cell<usize>,
+    started: Instant,
+}
+
+fn contains_var_function(value: &str) -> bool {
+    value
+        .as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"var("))
+}
+
+/// Cascade rank for one declaration; higher wins.
+///
+/// Normal order: user agent (0), author (1), user (2), inline author (3).
+/// Important order: author (4), user (5), inline author (6), user agent (7).
+/// UserCSS therefore beats page rules while inline author declarations
+/// stay on top, matching the Phase 12 contract.
+fn cascade_rank(origin: StyleOrigin, important: bool, inline: bool) -> u8 {
+    if inline {
+        return if important { 6 } else { 3 };
+    }
+    match (origin, important) {
+        (StyleOrigin::UserAgent, false) => 0,
+        (StyleOrigin::Author, false) => 1,
+        (StyleOrigin::User, false) => 2,
+        (StyleOrigin::Author, true) => 4,
+        (StyleOrigin::User, true) => 5,
+        (StyleOrigin::UserAgent, true) => 7,
+    }
+}
 
 /// Standard cascade resolver.
 #[derive(Default)]
@@ -26,6 +65,7 @@ pub struct CascadeResolver {
     selector_cache: std::sync::Mutex<
         std::collections::BTreeMap<String, std::sync::Arc<crate::selector::ComplexSelector>>,
     >,
+    rejected_selectors: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for CascadeResolver {
@@ -40,6 +80,7 @@ impl CascadeResolver {
     pub const fn new() -> Self {
         Self {
             selector_cache: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            rejected_selectors: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -54,7 +95,21 @@ impl CascadeResolver {
         if let Some(complex) = cache.get(selector) {
             return Some(std::sync::Arc::clone(complex));
         }
-        let complex = std::sync::Arc::new(crate::selector::parse_complex(selector)?);
+        if let Ok(rejected) = self.rejected_selectors.lock() {
+            if rejected.contains(selector) {
+                return None;
+            }
+        }
+        let Some(parsed) = crate::selector::parse_complex(selector) else {
+            if let Ok(mut rejected) = self.rejected_selectors.lock() {
+                if rejected.len() >= MAX_CACHED_SELECTORS {
+                    rejected.clear();
+                }
+                rejected.insert(selector.to_owned());
+            }
+            return None;
+        };
+        let complex = std::sync::Arc::new(parsed);
         if cache.len() >= MAX_CACHED_SELECTORS {
             cache.clear();
         }
@@ -129,6 +184,20 @@ impl CascadeResolver {
             }
             "strong" | "b" => {
                 style.font_weight = FontWeight::Bold;
+            }
+            "ruby" => {
+                style.display = Display::Inline;
+                style.text_align = TextAlign::Center;
+            }
+            "rt" => {
+                style.display = Display::Inline;
+                style.font_size = LengthValue::Em(0.5);
+                style.text_align = TextAlign::Center;
+                style.white_space = WhiteSpace::Nowrap;
+            }
+            "rp" => {
+                // Fallback parentheses are hidden when ruby is supported.
+                style.display = Display::None;
             }
             _ => {}
         }
@@ -517,7 +586,9 @@ impl CascadeResolver {
         ancestors: &[ElementSignature],
         stylesheets: &[Stylesheet],
         ctx: &MediaContext,
+        budget: MatchBudget<'_>,
     ) {
+        let MatchBudget { budget, started } = budget;
         struct Candidate {
             rank: u8,
             specificity: Specificity,
@@ -530,33 +601,81 @@ impl CascadeResolver {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut sequence: u32 = 0;
         let mut counter: u32 = 0;
+        let mut evaluations = 0usize;
+        if started.elapsed() >= MATCH_TIME_BUDGET {
+            return;
+        }
         for sheet in stylesheets {
             for rule in sheet.rules() {
+                evaluations = evaluations.saturating_add(1);
+                if evaluations.is_multiple_of(4096) && started.elapsed() >= MATCH_TIME_BUDGET {
+                    return;
+                }
+                if budget.get() == 0 {
+                    break;
+                }
                 let rule_order = counter;
                 counter = counter.saturating_add(1);
                 if !rule.media.matches(ctx) {
                     continue;
                 }
-                let matched = if rule.selector.contains(',') {
-                    crate::selector::matches_selector(&rule.selector, element, ancestors)
+                let complex = if rule.selector.contains(',') {
+                    None
                 } else {
-                    match self.cached_complex(&rule.selector) {
-                        Some(complex) => {
-                            crate::selector::matches_complex(&complex, element, ancestors)
-                        }
-                        None => {
-                            crate::selector::matches_selector(&rule.selector, element, ancestors)
-                        }
-                    }
+                    self.cached_complex(&rule.selector)
+                };
+                let simple_count = match &complex {
+                    Some(complex) => complex.simple_count(),
+                    None => (rule.selector.len() / 2).clamp(1, 512),
+                };
+                let signature_size = element
+                    .classes
+                    .len()
+                    .min(256)
+                    .saturating_add(element.attributes.len())
+                    .saturating_add(1);
+                let match_cost = simple_count
+                    .max(1)
+                    .saturating_mul(ancestors.len().saturating_add(1))
+                    .saturating_mul(signature_size)
+                    .max(1);
+                if budget.get() < match_cost {
+                    break;
+                }
+                budget.set(budget.get() - match_cost);
+                let matched = match complex {
+                    Some(complex) => crate::selector::matches_complex(&complex, element, ancestors),
+                    None => crate::selector::matches_selector(&rule.selector, element, ancestors),
                 };
                 if !matched {
                     continue;
                 }
+                let declaration_cost = rule.declarations.iter().fold(0usize, |total, decl| {
+                    let value_cost = if contains_var_function(&decl.value) {
+                        32 * 64 * 1024
+                    } else {
+                        decl.value.len()
+                    };
+                    total
+                        .saturating_add(decl.property.len())
+                        .saturating_add(value_cost)
+                        .saturating_add(8)
+                });
+                if budget.get() < declaration_cost {
+                    break;
+                }
+                budget.set(budget.get() - declaration_cost);
+                let mut expansions = 0usize;
                 for declaration in &rule.declarations {
                     for expanded in crate::value::expand_declaration(declaration) {
+                        expansions = expansions.saturating_add(1);
+                        if expansions.is_multiple_of(256) && started.elapsed() >= MATCH_TIME_BUDGET
+                        {
+                            return;
+                        }
                         let (value, important) = crate::value::split_important(&expanded.value);
                         candidates.push(Candidate {
-                            rank: if important { 2 } else { 0 },
+                            rank: cascade_rank(sheet.origin(), important, false),
                             specificity: rule.specificity,
                             order: rule_order,
                             sequence,
@@ -572,7 +691,7 @@ impl CascadeResolver {
             for expanded in crate::value::expand_declaration(declaration) {
                 let (value, important) = crate::value::split_important(&expanded.value);
                 candidates.push(Candidate {
-                    rank: if important { 3 } else { 1 },
+                    rank: cascade_rank(StyleOrigin::Author, important, true),
                     specificity: Specificity::new(0, 0, 0),
                     order: counter,
                     sequence,
@@ -598,7 +717,12 @@ impl CascadeResolver {
                 custom.insert(candidate.property.clone(), candidate.value.clone());
             }
         }
+        let mut substitutions = 0usize;
         for candidate in &candidates {
+            substitutions = substitutions.saturating_add(1);
+            if substitutions.is_multiple_of(64) && started.elapsed() >= MATCH_TIME_BUDGET {
+                return;
+            }
             if candidate.property.starts_with("--") {
                 continue;
             }
@@ -620,7 +744,17 @@ impl CascadeResolver {
     ) -> ComputedStyle {
         let mut style = ComputedStyle::default();
         Self::apply_ua_defaults(&mut style, &element.tag);
-        self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx);
+        self.apply_cascade(
+            &mut style,
+            element,
+            ancestors,
+            stylesheets,
+            ctx,
+            MatchBudget {
+                budget: &std::cell::Cell::new(usize::MAX),
+                started: Instant::now(),
+            },
+        );
         style
     }
 
@@ -635,6 +769,28 @@ impl CascadeResolver {
         stylesheets: &[Stylesheet],
         ctx: &MediaContext,
     ) -> ComputedStyle {
+        self.resolve_inheriting_budget(
+            element,
+            ancestors,
+            parent,
+            stylesheets,
+            ctx,
+            MatchBudget {
+                budget: &std::cell::Cell::new(usize::MAX),
+                started: Instant::now(),
+            },
+        )
+    }
+
+    fn resolve_inheriting_budget(
+        &self,
+        element: &ElementSignature,
+        ancestors: &[ElementSignature],
+        parent: Option<&ComputedStyle>,
+        stylesheets: &[Stylesheet],
+        ctx: &MediaContext,
+        budget: MatchBudget<'_>,
+    ) -> ComputedStyle {
         let mut style = ComputedStyle::default();
         if let Some(parent_style) = parent {
             style.color = parent_style.color;
@@ -643,7 +799,7 @@ impl CascadeResolver {
             style.text_align = parent_style.text_align;
         }
         Self::apply_ua_defaults(&mut style, &element.tag);
-        self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx);
+        self.apply_cascade(&mut style, element, ancestors, stylesheets, ctx, budget);
         style
     }
 
@@ -666,13 +822,14 @@ impl CascadeResolver {
             signature_of: &'a dyn Fn(NodeId) -> Option<ElementSignature>,
             stylesheets: &'a [Stylesheet],
             ctx: &'a MediaContext,
+            budget: MatchBudget<'a>,
         }
 
         impl Walk<'_> {
             fn visit(
                 &self,
                 node: NodeId,
-                ancestors: &[ElementSignature],
+                path: &mut Vec<ElementSignature>,
                 parent: Option<&ComputedStyle>,
                 map: &mut StyleMap,
                 depth: usize,
@@ -683,44 +840,46 @@ impl CascadeResolver {
                 match self.dom.node_kind(node) {
                     Some(NodeKind::Element) => {
                         let signature = (self.signature_of)(node).unwrap_or_default();
-                        let computed = self.resolver.resolve_inheriting(
+                        let computed = self.resolver.resolve_inheriting_budget(
                             &signature,
-                            ancestors,
+                            path.as_slice(),
                             parent,
                             self.stylesheets,
                             self.ctx,
+                            self.budget,
                         );
                         map.insert(node, computed);
-                        let mut child_ancestors: Vec<ElementSignature> = ancestors.to_vec();
-                        child_ancestors.push(signature);
+                        path.push(signature);
                         for child in self.dom.child_ids(node) {
-                            self.visit(
-                                child,
-                                &child_ancestors,
-                                Some(&computed),
-                                map,
-                                depth.saturating_add(1),
-                            );
+                            self.visit(child, path, Some(&computed), map, depth.saturating_add(1));
                         }
+                        path.pop();
                     }
                     _ => {
                         for child in self.dom.child_ids(node) {
-                            self.visit(child, ancestors, parent, map, depth.saturating_add(1));
+                            self.visit(child, path, parent, map, depth.saturating_add(1));
                         }
                     }
                 }
             }
         }
 
+        let budget = std::cell::Cell::new(MATCH_WORK_BUDGET);
+        let started = Instant::now();
         let walk = Walk {
             resolver: self,
             dom,
             signature_of,
             stylesheets,
             ctx,
+            budget: MatchBudget {
+                budget: &budget,
+                started,
+            },
         };
         let mut map = StyleMap::new();
-        walk.visit(dom.root_id(), &[], None, &mut map, 0);
+        let mut path = Vec::new();
+        walk.visit(dom.root_id(), &mut path, None, &mut map, 0);
         map
     }
 }
@@ -1222,5 +1381,60 @@ mod tests {
         // :nth-child is more specific than :hover? Both are (0,1,1);
         // later source order wins, so green.
         assert_eq!(interactive.color, Color::from_rgba(0, 128, 0, 255));
+    }
+
+    #[test]
+    fn user_origin_beats_author_but_not_inline_author() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let element = ElementSignature {
+            tag: "p".to_owned(),
+            ..ElementSignature::default()
+        };
+        let author = parse("p { color: red }");
+        let user = parse("p { color: green }").with_origin(StyleOrigin::User);
+        let sheets = vec![author, user];
+        let resolver = CascadeResolver::new();
+        let style = resolver.resolve_with_ancestors(&element, &[], &sheets, &ctx);
+        assert_eq!(style.color, Color::from_rgba(0, 128, 0, 255));
+
+        let mut inline = element;
+        inline.inline_declarations.push(Declaration {
+            property: "color".to_owned(),
+            value: "blue".to_owned(),
+        });
+        let style = resolver.resolve_with_ancestors(&inline, &[], &sheets, &ctx);
+        assert_eq!(style.color, Color::from_rgba(0, 0, 255, 255));
+    }
+
+    #[test]
+    fn ruby_ua_defaults_are_stable() {
+        let ctx = MediaContext::new(800.0, 600.0);
+        let resolve = |tag: &str| {
+            let element = ElementSignature {
+                tag: tag.to_owned(),
+                ..ElementSignature::default()
+            };
+            CascadeResolver::new().resolve_with_ancestors(&element, &[], &[], &ctx)
+        };
+        let ruby = resolve("ruby");
+        assert_eq!(ruby.display, Display::Inline);
+        assert_eq!(ruby.text_align, TextAlign::Center);
+        let rt = resolve("rt");
+        assert_eq!(rt.display, Display::Inline);
+        assert_eq!(rt.font_size, LengthValue::Em(0.5));
+        assert_eq!(rt.white_space, WhiteSpace::Nowrap);
+        let rp = resolve("rp");
+        assert_eq!(rp.display, Display::None);
+
+        // Malformed or nested tags only feed string matching.
+        for tag in ["", "ruby<rt>", "rt rp", "ruby ruby rt rp", "ＲＵＢＹ"] {
+            let _ = resolve(tag);
+        }
+        let parent = resolve("rt");
+        let child = ElementSignature {
+            tag: "rt".to_owned(),
+            ..ElementSignature::default()
+        };
+        let _ = CascadeResolver::new().resolve_inheriting(&child, &[], Some(&parent), &[], &ctx);
     }
 }

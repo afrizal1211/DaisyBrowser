@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use browser_core::{NodeId, Origin, Url};
 use rquickjs::function::{Opt, Rest};
@@ -23,6 +23,7 @@ use crate::{
 pub(crate) type SavedFunction = Persistent<Function<'static>>;
 
 const MAX_LISTENERS_PER_TARGET: usize = 256;
+const MAX_RETAINED_FETCH_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) struct TimerEntry {
     pub(crate) id: u64,
@@ -41,6 +42,7 @@ pub(crate) struct Shared {
     pub(crate) cleared_timers: BTreeSet<u64>,
     pub(crate) listeners: BTreeMap<(Handle, String), Vec<SavedFunction>>,
     pub(crate) pending_fetches: BTreeMap<FetchId, (SavedFunction, SavedFunction)>,
+    pub(crate) retained_fetch_bytes: usize,
     pub(crate) next_timer_id: u64,
     pub(crate) next_fetch_id: u64,
     pub(crate) fetch_count_this_turn: usize,
@@ -59,6 +61,7 @@ impl Shared {
             cleared_timers: BTreeSet::new(),
             listeners: BTreeMap::new(),
             pending_fetches: BTreeMap::new(),
+            retained_fetch_bytes: 0,
             next_timer_id: 1,
             next_fetch_id: 1,
             fetch_count_this_turn: 0,
@@ -252,6 +255,9 @@ fn fetch_impl<'js>(
 }
 
 fn same_origin(left: &Url, right: &Url) -> bool {
+    if !matches!(left.scheme(), "http" | "https") || !matches!(right.scheme(), "http" | "https") {
+        return false;
+    }
     left.scheme() == right.scheme()
         && left.host_str() == right.host_str()
         && left.port_or_known_default() == right.port_or_known_default()
@@ -260,6 +266,7 @@ fn same_origin(left: &Url, right: &Url) -> bool {
 /// Builds the JS `Response` object for a settled fetch.
 pub(crate) fn make_fetch_response<'js>(
     ctx: &Ctx<'js>,
+    shared: &Rc<Mutex<Shared>>,
     response: &JsFetchResponse,
 ) -> Result<Object<'js>, rquickjs::Error> {
     let object = Object::new(ctx.clone())?;
@@ -277,28 +284,39 @@ pub(crate) fn make_fetch_response<'js>(
         headers.set(key, value.clone())?;
     }
     object.set("headers", headers)?;
-    let body = String::from_utf8_lossy(&response.body).into_owned();
-    let body_for_text = body.clone();
+    let body: Arc<[u8]> = Arc::from(response.body.clone());
+    {
+        let mut guard = lock_shared(shared);
+        let new_total = guard.retained_fetch_bytes.saturating_add(body.len());
+        if new_total > MAX_RETAINED_FETCH_BYTES {
+            return Err(rquickjs::Error::Unknown);
+        }
+        guard.retained_fetch_bytes = new_total;
+    }
+    let body_text = Arc::clone(&body);
     object.set(
         "text",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>| -> Result<Value<'js>, rquickjs::Error> {
                 let (promise, resolve, _reject) = Promise::new(&ctx)?;
-                match resolve.call::<_, ()>((body_for_text.clone(),)) {
+                let text = String::from_utf8_lossy(&body_text).into_owned();
+                match resolve.call::<_, ()>((text,)) {
                     Ok(()) => Ok(promise.into_value()),
                     Err(error) => Err(error),
                 }
             },
         )?,
     )?;
+    let body_json = Arc::clone(&body);
     object.set(
         "json",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>| -> Result<Value<'js>, rquickjs::Error> {
                 let (promise, resolve, reject) = Promise::new(&ctx)?;
-                match ctx.json_parse(body.clone()) {
+                let text = String::from_utf8_lossy(&body_json).into_owned();
+                match ctx.json_parse(text) {
                     Ok(value) => match resolve.call::<_, ()>((value,)) {
                         Ok(()) => Ok(promise.into_value()),
                         Err(error) => Err(error),
@@ -518,11 +536,15 @@ pub(crate) fn make_element<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, event_type: String, callback: Function<'js>| {
+                if event_type.is_empty() || event_type.len() > 128 {
+                    return;
+                }
                 let saved = Persistent::save(&ctx, callback);
                 let mut guard = lock_shared(&shared_add);
-                let listeners = guard.listeners.entry((handle, event_type)).or_default();
-                if listeners.len() < MAX_LISTENERS_PER_TARGET {
-                    listeners.push(saved);
+                let key = (handle, event_type);
+                let count = guard.listeners.get(&key).map(Vec::len).unwrap_or(0);
+                if count < MAX_LISTENERS_PER_TARGET {
+                    guard.listeners.entry(key).or_default().push(saved);
                 }
             },
         )?,
@@ -700,15 +722,19 @@ fn make_document<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, event_type: String, callback: Function<'js>| {
+                if event_type.is_empty() || event_type.len() > 128 {
+                    return;
+                }
                 let saved = Persistent::save(&ctx, callback);
                 let mut guard = lock_shared(&shared_add);
                 let root = match guard.shadow.as_ref() {
                     Some(shadow) => shadow.root(),
                     None => 0,
                 };
-                let listeners = guard.listeners.entry((root, event_type)).or_default();
-                if listeners.len() < MAX_LISTENERS_PER_TARGET {
-                    listeners.push(saved);
+                let key = (root, event_type);
+                let count = guard.listeners.get(&key).map(Vec::len).unwrap_or(0);
+                if count < MAX_LISTENERS_PER_TARGET {
+                    guard.listeners.entry(key).or_default().push(saved);
                 }
             },
         )?,

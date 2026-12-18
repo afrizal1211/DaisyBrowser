@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 
 use browser_core::async_rt::{bounded_channel, BoundedReceiver, BoundedSender};
 use browser_core::{
-    Bookmark, CancellationToken, DomTree, HistoryEntry, NavEvent, NodeId, Origin, Rect,
-    ResourceLimits, Size, TabId, TabIdGenerator, TabMode, UiPreferences, Url,
+    Bookmark, CancellationToken, ContainerId, DomTree, HandoffCommand, HandoffPolicy, HistoryEntry,
+    NavEvent, NodeId, Origin, PermissionKind, Rect, ResourceLimits, SitePrefs, Size, TabId,
+    TabIdGenerator, TabMode, UiPreferences, Url,
 };
 use browser_css::{MediaContext, StyleMap};
 use browser_dom::HtmlParser as _;
@@ -55,12 +56,27 @@ struct WorkerTab {
     index: usize,
 }
 
+type JsQueues = (
+    Arc<Mutex<VecDeque<JsFetchResult>>>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<String>>>,
+);
+
+struct HibernatedTab {
+    url: Url,
+    title: String,
+    scroll_y: f32,
+    container_id: ContainerId,
+}
+
 struct LoadedPage {
     title: String,
     document: Arc<Mutex<browser_dom::Document>>,
     engine: Option<Arc<Mutex<QuickJsEngine>>>,
     js_token: CancellationToken,
     js_pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
+    devtools_console: Arc<Mutex<Vec<String>>>,
+    devtools_network: Arc<Mutex<Vec<String>>>,
     styles: StyleMap,
     base_url: Url,
     surface: PageSurfaceData,
@@ -104,6 +120,8 @@ struct AppJsHost {
     pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
     mutated: Arc<AtomicBool>,
     storage_hub: Arc<StorageHub>,
+    devtools_console: Arc<Mutex<Vec<String>>>,
+    devtools_network: Arc<Mutex<Vec<String>>>,
 }
 
 /// Shared web-storage routing (Fase 9): one persistent instance for
@@ -486,6 +504,11 @@ impl JsHost for AppJsHost {
 
     fn console(&mut self, level: browser_js::ConsoleLevel, message: &str) -> Result<(), JsError> {
         eprintln!("[js:{level:?}] {message}");
+        if let Ok(mut lines) = self.devtools_console.lock() {
+            if lines.len() < 500 {
+                lines.push(format!("[{level:?}] {message}"));
+            }
+        }
         Ok(())
     }
 
@@ -510,9 +533,15 @@ impl JsHost for AppJsHost {
         }
         let client = Arc::clone(&self.client);
         let pending = Arc::clone(&self.pending);
+        let network = Arc::clone(&self.devtools_network);
         let token = self.token.clone();
         let tab = self.tab;
         let origin = origin.clone();
+        if let Ok(mut lines) = network.lock() {
+            if lines.len() < 500 {
+                lines.push(format!("GET {url}"));
+            }
+        }
         self.runtime.spawn(async move {
             let request = browser_core::FetchRequest::get(url);
             let result = client
@@ -537,6 +566,14 @@ impl JsHost for AppJsHost {
                 }),
                 Err(err) => Err(err.to_string()),
             };
+            if let Ok(mut lines) = network.lock() {
+                if lines.len() < 500 {
+                    lines.push(match &js_result {
+                        Ok(response) => format!("{} {}", response.status, response.final_url),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+            }
             if let Ok(mut queue) = pending.lock() {
                 queue.push_back(JsFetchResult {
                     id,
@@ -709,8 +746,12 @@ impl Worker {
             if sources.len() >= MAX_SCRIPTS || token.is_cancelled() {
                 break;
             }
+            let mut inert = false;
             if let Some(node) = doc.node(id) {
                 if let browser_dom::NodePayload::Element(data) = &node.payload {
+                    if data.tag.eq_ignore_ascii_case("template") {
+                        inert = true;
+                    }
                     if data.tag.eq_ignore_ascii_case("script") {
                         let script_type = data.get_attribute("type").unwrap_or("text/javascript");
                         let is_classic = script_type.is_empty()
@@ -792,9 +833,11 @@ impl Worker {
                     }
                 }
             }
-            let mut children = doc.child_ids(id);
-            children.reverse();
-            stack.extend(children);
+            if !inert {
+                let mut children = doc.child_ids(id);
+                children.reverse();
+                stack.extend(children);
+            }
         }
         sources
     }
@@ -807,8 +850,9 @@ impl Worker {
         base: &Url,
         tab: TabId,
         token: &CancellationToken,
-        pending: Arc<Mutex<VecDeque<JsFetchResult>>>,
+        queues: JsQueues,
     ) -> Option<Arc<Mutex<QuickJsEngine>>> {
+        let (pending, devtools_console, devtools_network) = queues;
         let scripts = {
             let doc = match doc_arc.lock() {
                 Ok(guard) => guard,
@@ -843,6 +887,8 @@ impl Worker {
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
                 storage_hub: Arc::clone(&self.storage_hub),
+                devtools_console: Arc::clone(&devtools_console),
+                devtools_network: Arc::clone(&devtools_network),
             };
             if let Err(err) = engine.eval_script(source, base, Box::new(host)) {
                 eprintln!("script error: {err}");
@@ -860,6 +906,8 @@ impl Worker {
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
                 storage_hub: Arc::clone(&self.storage_hub),
+                devtools_console: Arc::clone(&devtools_console),
+                devtools_network: Arc::clone(&devtools_network),
             };
             if let Err(err) = engine.tick_timers(now_ms_pub(), Box::new(host)) {
                 eprintln!("script timer error: {err}");
@@ -930,12 +978,18 @@ impl Worker {
         self.current_cancel = Some((tab, script_token.clone()));
         let doc_arc = Arc::new(Mutex::new(doc));
         let js_pending: Arc<Mutex<VecDeque<JsFetchResult>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let devtools_console: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let devtools_network: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let engine_arc = self.run_page_scripts(
             &doc_arc,
             &final_url,
             tab,
             &script_token,
-            Arc::clone(&js_pending),
+            (
+                Arc::clone(&js_pending),
+                Arc::clone(&devtools_console),
+                Arc::clone(&devtools_network),
+            ),
         );
         self.current_cancel = None;
         let doc = match Arc::try_unwrap(doc_arc) {
@@ -1014,6 +1068,8 @@ impl Worker {
             engine: engine_arc,
             js_token: script_token,
             js_pending,
+            devtools_console,
+            devtools_network,
             styles,
             base_url: final_url.clone(),
             surface,
@@ -1339,6 +1395,26 @@ fn form_ancestor(doc: &browser_dom::Document, node: NodeId) -> Option<NodeId> {
     None
 }
 
+fn is_media_url(url: &Url) -> bool {
+    let extension = url
+        .path()
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    matches!(
+        extension.as_deref(),
+        Some("mp4" | "webm" | "mkv" | "mp3" | "m4a" | "ogg" | "wav" | "mov" | "avi")
+    )
+}
+
+fn handoff_argv(command: &HandoffCommand, url: &Url) -> Vec<String> {
+    let mut argv = Vec::new();
+    argv.push(command.executable.to_string_lossy().into_owned());
+    argv.extend(command.args.iter().cloned());
+    argv.push("--".to_owned());
+    argv.push(url.to_string());
+    argv
+}
+
 fn file_navigation_allowed(document_url: &Url, target: &Url) -> bool {
     target.scheme() != "file" || document_url.scheme() == "file"
 }
@@ -1385,6 +1461,13 @@ struct AppDelegate {
     last_find_active: usize,
     find_matches: Vec<NodeId>,
     private_tabs: BTreeSet<TabId>,
+    last_active: BTreeMap<TabId, std::time::Instant>,
+    hibernated: BTreeMap<TabId, HibernatedTab>,
+    pending_restore_scroll: Option<(TabId, Url, f32)>,
+    pending_handoff: Option<Url>,
+    handoff_policy: HandoffPolicy,
+    site_prefs: BTreeMap<Origin, SitePrefs>,
+    worker_pending: BTreeSet<TabId>,
 }
 
 impl AppDelegate {
@@ -1426,6 +1509,13 @@ impl AppDelegate {
             last_find_active: 0,
             find_matches: Vec::new(),
             private_tabs: BTreeSet::new(),
+            last_active: BTreeMap::new(),
+            hibernated: BTreeMap::new(),
+            pending_restore_scroll: None,
+            pending_handoff: None,
+            handoff_policy: HandoffPolicy::default(),
+            site_prefs: BTreeMap::new(),
+            worker_pending: BTreeSet::new(),
         }
     }
 
@@ -1473,6 +1563,9 @@ impl AppDelegate {
         let Some(page) = self.pages.get(&tab) else {
             return;
         };
+        if !self.js_enabled_for(&page.base_url) {
+            return;
+        }
         let Some(engine_arc) = page.engine.as_ref().map(Arc::clone) else {
             return;
         };
@@ -1480,6 +1573,8 @@ impl AppDelegate {
         let token = page.js_token.clone();
         let base_url = page.base_url.clone();
         let pending = Arc::clone(&page.js_pending);
+        let devtools_console = Arc::clone(&page.devtools_console);
+        let devtools_network = Arc::clone(&page.devtools_network);
         let mutated = Arc::new(AtomicBool::new(false));
         let host = AppJsHost {
             client: Arc::clone(&self.js_client),
@@ -1491,6 +1586,8 @@ impl AppDelegate {
             pending,
             mutated: Arc::clone(&mutated),
             storage_hub: Arc::clone(&self.storage_hub),
+            devtools_console,
+            devtools_network,
         };
         // Fase 9: a panic in script dispatch must not take down the
         // window; contain it like the worker loop does.
@@ -1587,6 +1684,95 @@ impl AppDelegate {
         }
     }
 
+    fn js_enabled_for(&self, url: &Url) -> bool {
+        match Origin::from_url(url) {
+            Some(origin) => self
+                .site_prefs
+                .get(&origin)
+                .map(|prefs| prefs.js_enabled)
+                .unwrap_or(true),
+            None => true,
+        }
+    }
+
+    fn hibernate_idle_tabs(&mut self, state: &UiState) {
+        let idle = std::time::Duration::from_secs(self.preferences.hibernation_idle_secs.max(5));
+        let now = std::time::Instant::now();
+        if state.security().permission.is_some() || state.daily().download_status.is_some() {
+            return;
+        }
+        let candidates: Vec<TabId> = self
+            .pages
+            .keys()
+            .copied()
+            .filter(|tab| Some(*tab) != self.current_tab)
+            .collect();
+        for tab in candidates {
+            let idle_enough = self
+                .last_active
+                .get(&tab)
+                .map(|last| now.duration_since(*last) >= idle)
+                .unwrap_or(true);
+            if !idle_enough {
+                continue;
+            }
+            let dirty_form = match self.pages.get(&tab) {
+                Some(page) => match page.document.lock() {
+                    Ok(doc) => doc
+                        .form_state()
+                        .controls
+                        .values()
+                        .any(|control| !control.input_value.is_empty() || control.checked),
+                    Err(poison) => poison
+                        .into_inner()
+                        .form_state()
+                        .controls
+                        .values()
+                        .any(|control| !control.input_value.is_empty() || control.checked),
+                },
+                None => false,
+            };
+            if dirty_form {
+                continue;
+            }
+            if let Some(page) = self.pages.remove(&tab) {
+                page.js_token.cancel();
+                self.hibernated.insert(
+                    tab,
+                    HibernatedTab {
+                        url: page.base_url,
+                        title: page.title,
+                        scroll_y: page.surface.scroll.offset_y,
+                        container_id: ContainerId::DEFAULT,
+                    },
+                );
+            }
+        }
+    }
+
+    fn handoff(&self, url: &Url) -> Result<(), String> {
+        if !self
+            .handoff_policy
+            .allowed_schemes
+            .iter()
+            .any(|scheme| scheme.eq_ignore_ascii_case(url.scheme()))
+        {
+            return Err(format!("scheme not allowed: {}", url.scheme()));
+        }
+        let Some(command) = self.handoff_policy.commands.first() else {
+            return Err("no handoff command configured".to_owned());
+        };
+        let argv = handoff_argv(command, url);
+        let Some((executable, args)) = argv.split_first() else {
+            return Err("empty handoff command".to_owned());
+        };
+        std::process::Command::new(executable)
+            .args(args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("handoff failed: {err}"))
+    }
+
     fn mark_current_dirty(&mut self) {
         if let Some(tab) = self.current_tab {
             if let Some(page) = self.pages.get_mut(&tab) {
@@ -1604,6 +1790,11 @@ impl AppDelegate {
         };
         let width = page.viewport.width.round().clamp(1.0, 8192.0) as u32;
         let height = page.viewport.height.round().clamp(1.0, 8192.0) as u32;
+        if u64::from(width).saturating_mul(u64::from(height)) > 16_000_000 {
+            state.daily_mut().download_status =
+                Some("screenshot too large (16M pixel cap)".to_owned());
+            return;
+        }
         let list = page.surface.display_list.clone();
         let dir = download_root(&self.preferences);
         let stamp = browser_net::now_unix_ms().max(0);
@@ -1643,6 +1834,112 @@ impl AppDelegate {
             Ok(path) => format!("screenshot saved: {}", path.display()),
             Err(err) => format!("screenshot failed: {err}"),
         });
+    }
+
+    fn devtools_dom_lines(&self) -> Vec<String> {
+        let Some(page) = self.current_page() else {
+            return Vec::new();
+        };
+        let doc = match page.document.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        let mut lines = Vec::new();
+        let mut stack = vec![(doc.root_id(), 0usize)];
+        while let Some((id, depth)) = stack.pop() {
+            if lines.len() >= 500 {
+                break;
+            }
+            if let Some(node) = doc.node(id) {
+                let label = match &node.payload {
+                    browser_dom::NodePayload::Element(data) => format!("<{}>", data.tag),
+                    browser_dom::NodePayload::Text(text) => {
+                        let text: String =
+                            text.chars().filter(|c| !c.is_control()).take(40).collect();
+                        format!("\"{text}\"")
+                    }
+                    browser_dom::NodePayload::Comment(_) => "<!-- -->".to_owned(),
+                    browser_dom::NodePayload::Document => "#document".to_owned(),
+                };
+                lines.push(format!(
+                    "{} {}{}",
+                    id.get(),
+                    "  ".repeat(depth.min(20)),
+                    label
+                ));
+            }
+            let mut children = doc.child_ids(id);
+            children.reverse();
+            for child in children {
+                stack.push((child, depth.saturating_add(1)));
+            }
+        }
+        lines
+    }
+
+    fn devtools_style_summary(&self, node: NodeId) -> Option<String> {
+        let page = self.current_page()?;
+        let doc = match page.document.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        let found = doc.node(node)?;
+        let label = match &found.payload {
+            browser_dom::NodePayload::Element(data) => {
+                let id = data.get_attribute("id").unwrap_or("");
+                let class = data.get_attribute("class").unwrap_or("");
+                format!("<{}> id={id} class={class}", data.tag)
+            }
+            browser_dom::NodePayload::Text(text) => {
+                format!("text {:?}", text.chars().take(40).collect::<String>())
+            }
+            browser_dom::NodePayload::Comment(_) => "comment".to_owned(),
+            browser_dom::NodePayload::Document => "#document".to_owned(),
+        };
+        let style = match page.styles.get(&node) {
+            Some(style) => format!("{style:?}"),
+            None => "no computed style".to_owned(),
+        };
+        Some(format!("{label}\n{style}").chars().take(2000).collect())
+    }
+
+    fn populate_devtools(&mut self, state: &mut UiState) {
+        let lines = self.devtools_dom_lines();
+        let selected = state.daily().devtools_node.or_else(|| {
+            let page = self.current_page()?;
+            let doc = page.document.lock().ok()?;
+            Some(doc.root_id())
+        });
+        let style = selected.and_then(|node| self.devtools_style_summary(node));
+        state.daily_mut().devtools_dom = lines;
+        state.daily_mut().devtools_node = selected;
+        state.daily_mut().devtools_style = style;
+    }
+
+    fn drain_devtools(&mut self, state: &mut UiState) {
+        let Some(tab) = self.current_tab else {
+            return;
+        };
+        let (console, network) = match self.pages.get(&tab) {
+            Some(page) => {
+                let console = match page.devtools_console.lock() {
+                    Ok(mut lines) => std::mem::take(&mut *lines),
+                    Err(_) => Vec::new(),
+                };
+                let network = match page.devtools_network.lock() {
+                    Ok(mut lines) => std::mem::take(&mut *lines),
+                    Err(_) => Vec::new(),
+                };
+                (console, network)
+            }
+            None => return,
+        };
+        for line in console {
+            push_devtools_line(&mut state.daily_mut().devtools_console, line);
+        }
+        for line in network {
+            push_devtools_line(&mut state.daily_mut().devtools_network, line);
+        }
     }
 
     fn refresh_find(&mut self, state: &mut UiState) {
@@ -1882,6 +2179,20 @@ impl WindowDelegate for AppDelegate {
         if !file_navigation_allowed(&base_url, &url) {
             return;
         }
+        let handoff_scheme = self
+            .handoff_policy
+            .allowed_schemes
+            .iter()
+            .any(|scheme| scheme.eq_ignore_ascii_case(url.scheme()));
+        if is_media_url(&url)
+            && handoff_scheme
+            && !self.handoff_policy.commands.is_empty()
+            && self.pending_handoff.is_none()
+        {
+            self.pending_handoff = Some(url);
+            return;
+        }
+        self.worker_pending.insert(tab);
         if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
             eprintln!("browser: navigation dispatch failed: {err}");
         }
@@ -2051,12 +2362,29 @@ impl WindowDelegate for AppDelegate {
     fn action(&mut self, state: &mut UiState, action: &UiAction) {
         match action {
             UiAction::Navigate { url } => {
+                if let Some(tab) = state.active_tab_id() {
+                    self.worker_pending.insert(tab);
+                }
                 state.set_address_bar_text(url.to_string());
+            }
+            UiAction::NavigateTab { tab, .. } => {
+                self.worker_pending.insert(*tab);
+            }
+            UiAction::NewTab { .. } => {
+                if let Some(tab) = state.active_tab_id() {
+                    self.worker_pending.insert(tab);
+                    if self.private_next.load(Ordering::Relaxed) {
+                        self.private_tabs.insert(tab);
+                    }
+                }
             }
             UiAction::ToggleTheme => {
                 self.save_prefs(state);
             }
             UiAction::Reload | UiAction::GoBack | UiAction::GoForward => {
+                if let Some(tab) = state.active_tab_id() {
+                    self.worker_pending.insert(tab);
+                }
                 self.skip_next_commit = true;
             }
             UiAction::CloseTab { tab } => {
@@ -2068,18 +2396,13 @@ impl WindowDelegate for AppDelegate {
                 self.js_client.close_tab(*tab);
                 self.storage_hub.drop_tab(*tab);
                 self.private_tabs.remove(tab);
+                self.hibernated.remove(tab);
+                self.last_active.remove(tab);
                 let _removed = self.pages.remove(tab);
                 if self.current_tab == Some(*tab) {
                     self.current_tab = None;
                 }
                 self.sync_security_from_active_tab(state);
-            }
-            UiAction::NewTab { .. } => {
-                if self.private_next.load(Ordering::Relaxed) {
-                    if let Some(tab) = state.active_tab_id() {
-                        self.private_tabs.insert(tab);
-                    }
-                }
             }
             UiAction::ToggleBlocker => {
                 let enabled = state.security().blocker_enabled;
@@ -2089,6 +2412,7 @@ impl WindowDelegate for AppDelegate {
                 state.security_mut().blocker_enabled = !enabled;
             }
             UiAction::TogglePrivate => {
+                clear_devtools(state);
                 let active = state.active_tab().map(|tab| tab.id);
                 let current = match active {
                     Some(tab) => self.js_client.tab_mode(tab) == TabMode::Private,
@@ -2116,17 +2440,59 @@ impl WindowDelegate for AppDelegate {
                 if state.security().permission == Some(*kind) {
                     state.security_mut().permission = None;
                 }
-                let _ = allow;
+                if *kind == PermissionKind::ExternalScheme {
+                    let pending = self.pending_handoff.take();
+                    if *allow {
+                        if let Some(url) = pending {
+                            if let Err(err) = self.handoff(&url) {
+                                eprintln!("browser: external handoff failed: {err}");
+                            }
+                        }
+                    }
+                }
             }
             UiAction::ReloadCrashedTab => {
                 state.security_mut().tab_crashed = false;
-                if let Some(url) = state.active_tab().and_then(|tab| tab.url.clone()) {
+                if let Some((tab, url)) = state
+                    .active_tab()
+                    .and_then(|tab| tab.url.clone().map(|url| (tab.id, url)))
+                {
+                    self.worker_pending.insert(tab);
                     if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
                         eprintln!("browser: crashed-tab reload failed: {err}");
                     }
                 }
             }
-            UiAction::ActivateTab { .. } => {
+            UiAction::ActivateTab { tab } => {
+                self.last_active.insert(*tab, std::time::Instant::now());
+                clear_devtools(state);
+                let address = state
+                    .active_tab()
+                    .and_then(|summary| summary.url.as_ref())
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                state.set_address_bar_text(address);
+                self.current_tab = Some(*tab);
+                if let Some(page) = self.pages.get(tab) {
+                    let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
+                    self.scroller.set_max_offset(max);
+                    self.scroller.set_offset(page.surface.scroll.offset_y);
+                }
+                if let Some(meta) = self.hibernated.remove(tab) {
+                    self.pending_restore_scroll = Some((*tab, meta.url.clone(), meta.scroll_y));
+                    state.set_tab_title(*tab, meta.title);
+                    eprintln!(
+                        "browser: restoring tab {tab} from container {}",
+                        meta.container_id
+                    );
+                    self.worker_pending.insert(*tab);
+                    if let Err(err) = self.transport.dispatch(&UiAction::NavigateTab {
+                        tab: *tab,
+                        url: meta.url,
+                    }) {
+                        eprintln!("browser: hibernated tab restore failed: {err}");
+                    }
+                }
                 self.sync_security_from_active_tab(state);
             }
             UiAction::ZoomIn => {
@@ -2165,6 +2531,20 @@ impl WindowDelegate for AppDelegate {
             UiAction::FindClose => {
                 state.daily_mut().find.close();
             }
+            UiAction::ToggleDevTools => {
+                let open = state.daily().devtools_open;
+                state.daily_mut().devtools_open = !open;
+                if !open {
+                    self.populate_devtools(state);
+                }
+            }
+            UiAction::DevToolsTab { tab } => {
+                state.daily_mut().devtools_tab = *tab;
+            }
+            UiAction::DevToolsSelectNode { node } => {
+                state.daily_mut().devtools_node = Some(*node);
+                state.daily_mut().devtools_style = self.devtools_style_summary(*node);
+            }
             UiAction::ExportScreenshot => {
                 #[cfg(feature = "backend-cpu")]
                 self.export_screenshot(state);
@@ -2178,8 +2558,20 @@ impl WindowDelegate for AppDelegate {
         }
     }
 
+    fn wants_redraw(&self) -> bool {
+        !self.worker_pending.is_empty()
+            || self.scroller.velocity().abs() > 0.0
+            || self.pending_handoff.is_some()
+            || self
+                .current_page()
+                .is_some_and(|page| page.js_dirty || page.engine.is_some())
+    }
+
     fn tick(&mut self, state: &mut UiState) {
         self.scroller.tick(&self.clock);
+        if self.pending_handoff.is_some() && state.security().permission.is_none() {
+            state.security_mut().permission = Some(PermissionKind::ExternalScheme);
+        }
         loop {
             match self.event_rx.try_recv() {
                 Ok(NavEvent::Committed { tab, url, .. }) => {
@@ -2206,7 +2598,8 @@ impl WindowDelegate for AppDelegate {
                 Ok(NavEvent::TitleChanged { tab, title }) => {
                     self.titles.insert(tab, title);
                 }
-                Ok(NavEvent::Failed { .. }) => {
+                Ok(NavEvent::Failed { tab, .. }) => {
+                    self.worker_pending.remove(&tab);
                     state.security_mut().tab_crashed = true;
                 }
                 Ok(_) => {}
@@ -2217,6 +2610,15 @@ impl WindowDelegate for AppDelegate {
             let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
             self.scroller.set_max_offset(max);
             let tab = page.surface.tab;
+            self.worker_pending.remove(&tab);
+            self.last_active.insert(tab, std::time::Instant::now());
+            if let Some((pending_tab, pending_url, offset)) = &self.pending_restore_scroll {
+                if *pending_tab == tab && *pending_url == page.base_url {
+                    let offset = *offset;
+                    self.pending_restore_scroll = None;
+                    self.scroller.scroll_to(offset);
+                }
+            }
             // Sync UiState with the worker tab so tab switching in the
             // chrome matches the page being shown. Worker and UI tab id
             // spaces can diverge after Ctrl+T; the worker id wins for
@@ -2238,6 +2640,9 @@ impl WindowDelegate for AppDelegate {
             }
             self.pages.insert(tab, page);
             self.sync_security_from_active_tab(state);
+            if state.daily().devtools_open {
+                self.populate_devtools(state);
+            }
         }
         // Drive timers/fetch completions for the current page.
         let js_work = self.current_page().and_then(|page| {
@@ -2247,12 +2652,24 @@ impl WindowDelegate for AppDelegate {
                     Arc::clone(&page.document),
                     page.js_token.clone(),
                     Arc::clone(&page.js_pending),
+                    Arc::clone(&page.devtools_console),
+                    Arc::clone(&page.devtools_network),
                     page.base_url.clone(),
                     page.surface.tab,
                 )
             })
         });
-        if let Some((engine_arc, doc_arc, token, pending, base_url, tab)) = js_work {
+        if let Some((
+            engine_arc,
+            doc_arc,
+            token,
+            pending,
+            devtools_console,
+            devtools_network,
+            base_url,
+            tab,
+        )) = js_work
+        {
             let mutated = Arc::new(AtomicBool::new(false));
             let host = AppJsHost {
                 client: Arc::clone(&self.js_client),
@@ -2264,6 +2681,8 @@ impl WindowDelegate for AppDelegate {
                 pending: Arc::clone(&pending),
                 mutated: Arc::clone(&mutated),
                 storage_hub: Arc::clone(&self.storage_hub),
+                devtools_console: Arc::clone(&devtools_console),
+                devtools_network: Arc::clone(&devtools_network),
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Ok(mut engine) = engine_arc.lock() {
@@ -2283,9 +2702,27 @@ impl WindowDelegate for AppDelegate {
                 Err(_) => eprintln!("browser: js tick panic contained"),
             }
         }
+        self.drain_devtools(state);
+        self.hibernate_idle_tabs(state);
         self.refresh_find(state);
         self.persist_session(state);
     }
+}
+
+fn clear_devtools(state: &mut UiState) {
+    let daily = state.daily_mut();
+    daily.devtools_dom.clear();
+    daily.devtools_console.clear();
+    daily.devtools_network.clear();
+    daily.devtools_node = None;
+    daily.devtools_style = None;
+}
+
+fn push_devtools_line(lines: &mut Vec<String>, line: String) {
+    if lines.len() >= 500 {
+        lines.remove(0);
+    }
+    lines.push(line);
 }
 
 fn download_root(preferences: &UiPreferences) -> PathBuf {
@@ -2663,7 +3100,7 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
             state.set_theme(theme);
             state.security_mut().blocker_enabled = prefs.blocker_enabled;
             state.daily_mut().search_engine_template = prefs.search_engine_template.clone();
-            if prefs.high_perf_gpu && options.gpu_preference == GpuPreference::LowPower {
+            if prefs.high_perf_gpu && !options.gpu_explicit {
                 state.set_gpu_preference(GpuPreference::HighPerformance);
             }
             loaded_preferences = prefs;
@@ -2701,6 +3138,9 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
                     let _ = state.activate_tab(active);
                 }
                 if let Some(url) = state.active_tab().and_then(|tab| tab.url.clone()) {
+                    if let Some(tab) = state.active_tab_id() {
+                        delegate.worker_pending.insert(tab);
+                    }
                     if let Err(err) = transport.dispatch(&UiAction::Navigate { url }) {
                         eprintln!("browser: session navigation dispatch failed: {err}");
                     }
@@ -2710,6 +3150,9 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     }
     if let Some(url) = &options.url {
         state.open_tab(Some(url.clone()));
+        if let Some(tab) = state.active_tab_id() {
+            delegate.worker_pending.insert(tab);
+        }
         if let Err(err) = transport.dispatch(&UiAction::Navigate { url: url.clone() }) {
             eprintln!("browser: initial navigation dispatch failed: {err}");
         }
@@ -3037,6 +3480,35 @@ mod stop_regression_tests {
             .pending
             .iter()
             .any(|cmd| matches!(cmd, WorkerCommand::ReloadActive)));
+    }
+
+    #[test]
+    fn handoff_argv_is_shell_free_and_terminates_flags() {
+        let Ok(url) = Url::parse("https://example.com/-rf") else {
+            return;
+        };
+        let command = HandoffCommand {
+            executable: PathBuf::from("mpv"),
+            args: vec!["--no-config".to_owned()],
+        };
+        let argv = handoff_argv(&command, &url);
+        assert_eq!(argv[0], "mpv");
+        assert_eq!(argv[1], "--no-config");
+        assert_eq!(argv[2], "--");
+        assert_eq!(argv[3], "https://example.com/-rf");
+        assert!(!argv.iter().any(|arg| arg == "sh" || arg == "cmd"));
+    }
+
+    #[test]
+    fn media_url_detection_uses_known_extensions() {
+        let Ok(video) = Url::parse("https://example.com/clip.MP4") else {
+            return;
+        };
+        let Ok(page) = Url::parse("https://example.com/index.html") else {
+            return;
+        };
+        assert!(is_media_url(&video));
+        assert!(!is_media_url(&page));
     }
 
     #[test]

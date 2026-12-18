@@ -12,6 +12,8 @@ use std::str::FromStr;
 use browser_core::{Color, EdgeSizes, NodeId, ResourceLimits, Url};
 use thiserror::Error;
 
+/// Cosmetic filter rules (`domain##selector`) for element hiding.
+pub mod cosmetic;
 /// `@media` prelude parsing.
 pub mod media;
 /// Stylesheet parser (`CssParser` implementation).
@@ -20,6 +22,8 @@ pub mod parser;
 pub mod resolver;
 /// Selector parsing, specificity and matching.
 pub mod selector;
+/// UserCSS (`*.user.css`) matching and user-origin stylesheets.
+pub mod user_css;
 /// Value parsers (colors, shorthand expansion, opacity).
 pub mod value;
 
@@ -128,13 +132,43 @@ pub struct Stylesheet {
     rules: Vec<StyleRule>,
     /// URL the stylesheet was loaded from, when known.
     pub source_url: Option<Url>,
+    origin: StyleOrigin,
+}
+
+/// Cascade origin for a stylesheet.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum StyleOrigin {
+    /// Browser default styles.
+    UserAgent,
+    /// User-provided UserCSS.
+    User,
+    /// Page author styles.
+    #[default]
+    Author,
 }
 
 impl Stylesheet {
     /// Creates a stylesheet from rules.
     #[must_use]
     pub fn new(rules: Vec<StyleRule>, source_url: Option<Url>) -> Self {
-        Self { rules, source_url }
+        Self {
+            rules,
+            source_url,
+            origin: StyleOrigin::Author,
+        }
+    }
+
+    /// Sets the cascade origin (builder style).
+    #[must_use]
+    pub fn with_origin(mut self, origin: StyleOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    /// Cascade origin of this sheet.
+    #[must_use]
+    pub const fn origin(&self) -> StyleOrigin {
+        self.origin
     }
 
     /// Rules in source order.

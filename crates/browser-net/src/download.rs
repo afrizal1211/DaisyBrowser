@@ -120,18 +120,29 @@ pub trait StreamingHttpTransport: Send + Sync {
         &'a self,
         request: FetchRequest,
     ) -> BoxFuture<'a, Result<StreamingResponse, NetError>>;
-}
 
-impl StreamingHttpTransport for ReqwestTransport {
-    fn fetch_stream<'a>(
+    /// Like [`StreamingHttpTransport::fetch_stream`], but connects only to
+    /// the already validated addresses when supported.
+    fn fetch_stream_pinned<'a>(
         &'a self,
         request: FetchRequest,
+        _resolved: Vec<std::net::SocketAddr>,
+    ) -> BoxFuture<'a, Result<StreamingResponse, NetError>> {
+        self.fetch_stream(request)
+    }
+}
+
+impl ReqwestTransport {
+    fn fetch_stream_with_client<'a>(
+        &'a self,
+        request: FetchRequest,
+        client: reqwest::Client,
     ) -> BoxFuture<'a, Result<StreamingResponse, NetError>> {
         Box::pin(async move {
             validate_http_url(&request.url)?;
             let method = http::Method::from_bytes(request.method.as_str().as_bytes())
                 .map_err(|err| NetError::Transport(format!("invalid HTTP method: {err}")))?;
-            let mut builder = self.client().request(method, request.url.clone());
+            let mut builder = client.request(method, request.url.clone());
             for (name, value) in &request.headers {
                 let header_name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
                     NetError::Transport(format!("invalid header name {name:?}: {err}"))
@@ -188,6 +199,42 @@ impl StreamingHttpTransport for ReqwestTransport {
                 body,
             })
         })
+    }
+}
+
+impl StreamingHttpTransport for ReqwestTransport {
+    fn fetch_stream<'a>(
+        &'a self,
+        request: FetchRequest,
+    ) -> BoxFuture<'a, Result<StreamingResponse, NetError>> {
+        self.fetch_stream_with_client(request, self.client().clone())
+    }
+
+    fn fetch_stream_pinned<'a>(
+        &'a self,
+        request: FetchRequest,
+        resolved: Vec<std::net::SocketAddr>,
+    ) -> BoxFuture<'a, Result<StreamingResponse, NetError>> {
+        if resolved.is_empty() {
+            return self.fetch_stream(request);
+        }
+        let host = match request.url.host_str() {
+            Some(host) => host.to_owned(),
+            None => return self.fetch_stream(request),
+        };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(self.limits().request_timeout)
+            .resolve_to_addrs(&host, &resolved)
+            .build();
+        match client {
+            Ok(client) => self.fetch_stream_with_client(request, client),
+            Err(err) => {
+                Box::pin(
+                    async move { Err(NetError::Transport(format!("pinned HTTP client: {err}"))) },
+                )
+            }
+        }
     }
 }
 
