@@ -341,7 +341,7 @@ impl TabbedNetClient {
         tab: TabId,
         request: &FetchRequest,
     ) -> Result<FetchResponse, NetError> {
-        self.fetch_for_tab_inner(tab, request, FetchContext::UserInitiated, None)
+        self.fetch_for_tab_inner(tab, request, FetchContext::UserInitiated, None, None)
             .await
     }
 
@@ -360,7 +360,27 @@ impl TabbedNetClient {
         context: FetchContext,
         token: &CancellationToken,
     ) -> Result<FetchResponse, NetError> {
-        self.fetch_for_tab_inner(tab, request, context, Some(token))
+        self.fetch_for_tab_inner(tab, request, context, Some(token), None)
+            .await
+    }
+
+    /// Like [`TabbedNetClient::fetch_for_tab_ctx`], but every hop must stay
+    /// on `origin`'s origin. Cross-origin redirects are rejected before the
+    /// target request is sent, so target cookies and credentials are never
+    /// attached to the redirected hop.
+    ///
+    /// # Errors
+    /// Returns [`NetError::CrossOriginBlocked`] for a cross-origin hop,
+    /// plus the errors of [`TabbedNetClient::fetch_for_tab_ctx`].
+    pub async fn fetch_for_tab_ctx_same_origin(
+        &self,
+        tab: TabId,
+        request: &FetchRequest,
+        context: FetchContext,
+        token: &CancellationToken,
+        origin: &Url,
+    ) -> Result<FetchResponse, NetError> {
+        self.fetch_for_tab_inner(tab, request, context, Some(token), Some(origin))
             .await
     }
 
@@ -370,6 +390,7 @@ impl TabbedNetClient {
         request: &FetchRequest,
         context: FetchContext,
         token: Option<&CancellationToken>,
+        allowed_origin: Option<&Url>,
     ) -> Result<FetchResponse, NetError> {
         let mut current = request.clone();
         let mut followed: u32 = 0;
@@ -378,6 +399,14 @@ impl TabbedNetClient {
                 return Err(NetError::Cancelled);
             }
             validate_http_url(&current.url)?;
+            if let Some(origin) = allowed_origin {
+                if !same_origin(origin, &current.url) {
+                    return Err(NetError::CrossOriginBlocked {
+                        from: origin.to_string(),
+                        to: current.url.to_string(),
+                    });
+                }
+            }
             if context == FetchContext::PageInitiated {
                 validate_page_target(&current.url, &self.limits).await?;
             }
@@ -866,6 +895,36 @@ mod tests {
         }
         // Both fetches hit the transport for both hops.
         assert_eq!(transport.recorded().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn same_origin_fetch_blocks_cross_origin_redirect_before_second_hop() {
+        let Some(redirect) = raw(
+            302,
+            vec![("Location".to_owned(), "https://evil.test/target".to_owned())],
+            Vec::new(),
+            "https://example.com/start",
+        ) else {
+            return;
+        };
+        let transport = Arc::new(RecordingTransport::new(vec![redirect]));
+        let client = TabbedNetClient::new(transport.clone(), ResourceLimits::default());
+        let Some(start) = parse_url("https://example.com/start") else {
+            return;
+        };
+        let origin = start.clone();
+        let token = CancellationToken::new();
+        let result = client
+            .fetch_for_tab_ctx_same_origin(
+                TabId::new(1),
+                &FetchRequest::get(start),
+                FetchContext::PageInitiated,
+                &token,
+                &origin,
+            )
+            .await;
+        assert!(matches!(result, Err(NetError::CrossOriginBlocked { .. })));
+        assert_eq!(transport.recorded().len(), 1);
     }
 
     #[tokio::test]

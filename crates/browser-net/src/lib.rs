@@ -67,6 +67,13 @@ pub enum NetError {
     Cancelled,
     #[error("blocked non-public address for page-initiated fetch: {0}")]
     BlockedAddress(String),
+    #[error("blocked cross-origin redirect for page-initiated fetch: {from} -> {to}")]
+    CrossOriginBlocked {
+        /// Document origin that requested the fetch.
+        from: String,
+        /// Redirect target that was rejected before any request was sent.
+        to: String,
+    },
 }
 
 /// Validates a URL for fetching: `http`/`https`, a host, and no

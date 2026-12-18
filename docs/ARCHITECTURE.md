@@ -358,6 +358,30 @@ Phase 0 is contracts and stubs, not a working browser:
   (validation on resolved IPs, validated IP not pinned through
   connect — see Security notes).
 
+## JavaScript sandbox (Fase 7)
+
+`browser-js` owns the `rquickjs` sandbox. The QuickJS `std`/`os` modules,
+the filesystem loader, dynamic loading, process spawning, environment
+access, and raw sockets are never registered. The only host capabilities
+are the explicit methods on `JsHost`.
+
+- One `QuickJsEngine` runs on a dedicated worker thread; the public
+  contract passes the host as `Box<dyn JsHost>` for one turn.
+- `Runtime::set_memory_limit`, `set_max_stack_size`, and an interrupt
+  handler enforce `JsLimits`: heap, stack, wall-clock deadline, timers,
+  pending fetches, console bytes, and DOM mutations per turn. The
+  interrupt handler is the backstop for infinite loops, runaway promise
+  jobs, and deep recursion.
+- `fetch` is same-origin checked in the engine before it reaches the host.
+  The host must send it through `browser-net` as `PageInitiated`, where the
+  SSRF guard applies on every redirect hop and the tab cancellation token is
+  honoured. Sensitive response headers are not exposed to scripts.
+- The DOM bridge works on a bounded shadow tree. Script mutations are
+  queued and applied by the host after the JS turn, in order, with detached
+  elements resolved from temporary handles to real `NodeId`s.
+- Timers, listeners, pending fetches, and console output are capped and
+  cleared by `cancel_all`; `reset` reuses the engine after cancellation.
+
 ## Security notes
 
 - `browser-net::validate_http_url` accepts only `http` and `https` URLs with
