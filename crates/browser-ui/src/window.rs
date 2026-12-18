@@ -17,12 +17,13 @@
 //! clone instead of an owned `Window` value.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use browser_core::{PermissionKind, Size, TabId};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
@@ -107,6 +108,11 @@ pub trait WindowDelegate: Send {
         _alt: bool,
         _shift: bool,
     ) -> bool {
+        false
+    }
+
+    /// True when another frame is needed for an animation or pending work.
+    fn wants_redraw(&self) -> bool {
         false
     }
 
@@ -415,10 +421,14 @@ impl<P> WindowHandler<P> {
                 self.editor.set_text(&text);
             }
             UiShortcut::NextTab => {
-                let _ = cycle_tab(&mut self.state, true);
+                if let Ok(tab) = cycle_tab(&mut self.state, true) {
+                    self.apply_action(UiAction::ActivateTab { tab });
+                }
             }
             UiShortcut::PreviousTab => {
-                let _ = cycle_tab(&mut self.state, false);
+                if let Ok(tab) = cycle_tab(&mut self.state, false) {
+                    self.apply_action(UiAction::ActivateTab { tab });
+                }
             }
             other => {
                 if let Some(action) = shortcut_action(other, self.state.active_tab_id()) {
@@ -798,11 +808,15 @@ where
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Skeleton pump: tick the delegate and request a redraw every
-        // pass. Production code should switch the control flow to
-        // Wait/Poll with a deadline instead of redrawing continuously.
         self.delegate.tick(&mut self.state);
-        self.request_redraw();
+        if self.delegate.wants_redraw() {
+            self.request_redraw();
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(6),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
         if self.error.is_some() {
             event_loop.exit();
         }

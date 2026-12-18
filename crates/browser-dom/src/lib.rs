@@ -424,15 +424,32 @@ impl Document {
         Ok(())
     }
 
-    /// Creates a detached-from-semantic-tree element appended under the
-    /// root (script host `createElement` support; the host moves it with
-    /// [`Document::append_existing_child`] when the script attaches it).
+    /// Creates a detached element (script host `createElement` support;
+    /// the host attaches it with [`Document::append_existing_child`]).
     ///
     /// # Errors
-    /// Propagates [`Document::append_child`] limit errors.
+    /// Returns [`DomError::NodeLimitExceeded`] at the node limit.
     pub fn create_element(&mut self, tag: &str) -> Result<NodeId, DomError> {
-        let data = ElementData::new(tag.to_ascii_lowercase(), BTreeMap::new());
-        self.append_child(self.root, NodePayload::Element(data))
+        if self.nodes.len() >= self.limits.max_dom_nodes {
+            return Err(DomError::NodeLimitExceeded {
+                max: self.limits.max_dom_nodes,
+            });
+        }
+        let id = NodeId::new(self.next_id);
+        self.next_id = self.next_id.saturating_add(1).max(2);
+        self.nodes.insert(
+            id,
+            ArenaNode {
+                id,
+                payload: NodePayload::Element(ElementData::new(
+                    tag.to_ascii_lowercase(),
+                    BTreeMap::new(),
+                )),
+                parent: None,
+                children: Vec::new(),
+            },
+        );
+        Ok(id)
     }
 
     fn subtree_height(&self, node: NodeId) -> usize {
@@ -673,7 +690,7 @@ mod tests {
             _ => None,
         });
         assert_eq!(tag, Some("span".to_owned()));
-        assert_eq!(doc.parent_id(span), Some(root));
+        assert_eq!(doc.parent_id(span), None);
     }
 
     #[test]

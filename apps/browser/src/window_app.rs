@@ -740,8 +740,12 @@ impl Worker {
             if sources.len() >= MAX_SCRIPTS || token.is_cancelled() {
                 break;
             }
+            let mut inert = false;
             if let Some(node) = doc.node(id) {
                 if let browser_dom::NodePayload::Element(data) = &node.payload {
+                    if data.tag.eq_ignore_ascii_case("template") {
+                        inert = true;
+                    }
                     if data.tag.eq_ignore_ascii_case("script") {
                         let script_type = data.get_attribute("type").unwrap_or("text/javascript");
                         let is_classic = script_type.is_empty()
@@ -823,9 +827,11 @@ impl Worker {
                     }
                 }
             }
-            let mut children = doc.child_ids(id);
-            children.reverse();
-            stack.extend(children);
+            if !inert {
+                let mut children = doc.child_ids(id);
+                children.reverse();
+                stack.extend(children);
+            }
         }
         sources
     }
@@ -1450,10 +1456,11 @@ struct AppDelegate {
     private_tabs: BTreeSet<TabId>,
     last_active: BTreeMap<TabId, std::time::Instant>,
     hibernated: BTreeMap<TabId, HibernatedTab>,
-    pending_restore_scroll: Option<(TabId, f32)>,
+    pending_restore_scroll: Option<(TabId, Url, f32)>,
     pending_handoff: Option<Url>,
     handoff_policy: HandoffPolicy,
     site_prefs: BTreeMap<Origin, SitePrefs>,
+    worker_pending: BTreeSet<TabId>,
 }
 
 impl AppDelegate {
@@ -1501,6 +1508,7 @@ impl AppDelegate {
             pending_handoff: None,
             handoff_policy: HandoffPolicy::default(),
             site_prefs: BTreeMap::new(),
+            worker_pending: BTreeSet::new(),
         }
     }
 
@@ -1775,6 +1783,11 @@ impl AppDelegate {
         };
         let width = page.viewport.width.round().clamp(1.0, 8192.0) as u32;
         let height = page.viewport.height.round().clamp(1.0, 8192.0) as u32;
+        if u64::from(width).saturating_mul(u64::from(height)) > 16_000_000 {
+            state.daily_mut().download_status =
+                Some("screenshot too large (16M pixel cap)".to_owned());
+            return;
+        }
         let list = page.surface.display_list.clone();
         let dir = download_root(&self.preferences);
         let stamp = browser_net::now_unix_ms().max(0);
@@ -2153,14 +2166,23 @@ impl WindowDelegate for AppDelegate {
         let Some(url) = resolve_href(&doc_guard, node, &base_url) else {
             return;
         };
-        if is_media_url(&url) && !self.handoff_policy.commands.is_empty() {
-            self.pending_handoff = Some(url);
-            return;
-        }
         // Web content may not pivot into the local filesystem. Address-bar
         // navigation stays user-initiated and a file:// document may keep
         // navigating within file://.
         if !file_navigation_allowed(&base_url, &url) {
+            return;
+        }
+        let handoff_scheme = self
+            .handoff_policy
+            .allowed_schemes
+            .iter()
+            .any(|scheme| scheme.eq_ignore_ascii_case(url.scheme()));
+        if is_media_url(&url)
+            && handoff_scheme
+            && !self.handoff_policy.commands.is_empty()
+            && self.pending_handoff.is_none()
+        {
+            self.pending_handoff = Some(url);
             return;
         }
         if let Err(err) = self.transport.dispatch(&UiAction::Navigate { url }) {
@@ -2332,12 +2354,26 @@ impl WindowDelegate for AppDelegate {
     fn action(&mut self, state: &mut UiState, action: &UiAction) {
         match action {
             UiAction::Navigate { url } => {
+                if let Some(tab) = state.active_tab_id() {
+                    self.worker_pending.insert(tab);
+                }
                 state.set_address_bar_text(url.to_string());
+            }
+            UiAction::NavigateTab { tab, .. } => {
+                self.worker_pending.insert(*tab);
+            }
+            UiAction::NewTab { .. } => {
+                if let Some(tab) = state.active_tab_id() {
+                    self.worker_pending.insert(tab);
+                }
             }
             UiAction::ToggleTheme => {
                 self.save_prefs(state);
             }
             UiAction::Reload | UiAction::GoBack | UiAction::GoForward => {
+                if let Some(tab) = state.active_tab_id() {
+                    self.worker_pending.insert(tab);
+                }
                 self.skip_next_commit = true;
             }
             UiAction::CloseTab { tab } => {
@@ -2349,6 +2385,8 @@ impl WindowDelegate for AppDelegate {
                 self.js_client.close_tab(*tab);
                 self.storage_hub.drop_tab(*tab);
                 self.private_tabs.remove(tab);
+                self.hibernated.remove(tab);
+                self.last_active.remove(tab);
                 let _removed = self.pages.remove(tab);
                 if self.current_tab == Some(*tab) {
                     self.current_tab = None;
@@ -2370,6 +2408,7 @@ impl WindowDelegate for AppDelegate {
                 state.security_mut().blocker_enabled = !enabled;
             }
             UiAction::TogglePrivate => {
+                clear_devtools(state);
                 let active = state.active_tab().map(|tab| tab.id);
                 let current = match active {
                     Some(tab) => self.js_client.tab_mode(tab) == TabMode::Private,
@@ -2418,17 +2457,30 @@ impl WindowDelegate for AppDelegate {
             }
             UiAction::ActivateTab { tab } => {
                 self.last_active.insert(*tab, std::time::Instant::now());
+                clear_devtools(state);
+                let address = state
+                    .active_tab()
+                    .and_then(|summary| summary.url.as_ref())
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                state.set_address_bar_text(address);
+                self.current_tab = Some(*tab);
+                if let Some(page) = self.pages.get(tab) {
+                    let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
+                    self.scroller.set_max_offset(max);
+                    self.scroller.set_offset(page.surface.scroll.offset_y);
+                }
                 if let Some(meta) = self.hibernated.remove(tab) {
-                    self.pending_restore_scroll = Some((*tab, meta.scroll_y));
+                    self.pending_restore_scroll = Some((*tab, meta.url.clone(), meta.scroll_y));
                     state.set_tab_title(*tab, meta.title);
                     eprintln!(
                         "browser: restoring tab {tab} from container {}",
                         meta.container_id
                     );
-                    if let Err(err) = self
-                        .transport
-                        .dispatch(&UiAction::Navigate { url: meta.url })
-                    {
+                    if let Err(err) = self.transport.dispatch(&UiAction::NavigateTab {
+                        tab: *tab,
+                        url: meta.url,
+                    }) {
                         eprintln!("browser: hibernated tab restore failed: {err}");
                     }
                 }
@@ -2497,6 +2549,15 @@ impl WindowDelegate for AppDelegate {
         }
     }
 
+    fn wants_redraw(&self) -> bool {
+        !self.worker_pending.is_empty()
+            || self.scroller.velocity().abs() > 0.0
+            || self.pending_handoff.is_some()
+            || self
+                .current_page()
+                .is_some_and(|page| page.js_dirty || page.engine.is_some())
+    }
+
     fn tick(&mut self, state: &mut UiState) {
         self.scroller.tick(&self.clock);
         if self.pending_handoff.is_some() && state.security().permission.is_none() {
@@ -2528,7 +2589,8 @@ impl WindowDelegate for AppDelegate {
                 Ok(NavEvent::TitleChanged { tab, title }) => {
                     self.titles.insert(tab, title);
                 }
-                Ok(NavEvent::Failed { .. }) => {
+                Ok(NavEvent::Failed { tab, .. }) => {
+                    self.worker_pending.remove(&tab);
                     state.security_mut().tab_crashed = true;
                 }
                 Ok(_) => {}
@@ -2539,9 +2601,11 @@ impl WindowDelegate for AppDelegate {
             let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
             self.scroller.set_max_offset(max);
             let tab = page.surface.tab;
+            self.worker_pending.remove(&tab);
             self.last_active.insert(tab, std::time::Instant::now());
-            if let Some((pending_tab, offset)) = self.pending_restore_scroll {
-                if pending_tab == tab {
+            if let Some((pending_tab, pending_url, offset)) = &self.pending_restore_scroll {
+                if *pending_tab == tab && *pending_url == page.base_url {
+                    let offset = *offset;
                     self.pending_restore_scroll = None;
                     self.scroller.scroll_to(offset);
                 }
@@ -2634,6 +2698,15 @@ impl WindowDelegate for AppDelegate {
         self.refresh_find(state);
         self.persist_session(state);
     }
+}
+
+fn clear_devtools(state: &mut UiState) {
+    let daily = state.daily_mut();
+    daily.devtools_dom.clear();
+    daily.devtools_console.clear();
+    daily.devtools_network.clear();
+    daily.devtools_node = None;
+    daily.devtools_style = None;
 }
 
 fn push_devtools_line(lines: &mut Vec<String>, line: String) {
@@ -3018,7 +3091,7 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
             state.set_theme(theme);
             state.security_mut().blocker_enabled = prefs.blocker_enabled;
             state.daily_mut().search_engine_template = prefs.search_engine_template.clone();
-            if prefs.high_perf_gpu && options.gpu_preference == GpuPreference::LowPower {
+            if prefs.high_perf_gpu && !options.gpu_explicit {
                 state.set_gpu_preference(GpuPreference::HighPerformance);
             }
             loaded_preferences = prefs;

@@ -268,10 +268,24 @@ impl ShadowDom {
     }
 
     pub(crate) fn query_selector_all(&self, selector: &str) -> Vec<Handle> {
-        self.document_order()
-            .into_iter()
-            .filter(|handle| self.matches(*handle, selector))
-            .collect()
+        // Native selector work is not interruptible by the QuickJS deadline,
+        // so bound both the selector and the scan.
+        const MAX_SELECTOR_BYTES: usize = 1024;
+        const MAX_SCANNED_NODES: usize = 20_000;
+        const MAX_RESULTS: usize = 1_000;
+        if selector.is_empty() || selector.len() > MAX_SELECTOR_BYTES {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (scanned, handle) in self.document_order().into_iter().enumerate() {
+            if scanned >= MAX_SCANNED_NODES || out.len() >= MAX_RESULTS {
+                break;
+            }
+            if self.matches(handle, selector) {
+                out.push(handle);
+            }
+        }
+        out
     }
 
     pub(crate) fn attribute(&self, handle: Handle, name: &str) -> Option<String> {

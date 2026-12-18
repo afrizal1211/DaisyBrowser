@@ -566,6 +566,11 @@ fn parse_compound(chars: &[char], pos: &mut usize) -> Option<Compound> {
 }
 
 pub(crate) fn parse_complex(selector: &str) -> Option<ComplexSelector> {
+    const MAX_SELECTOR_BYTES: usize = 8 * 1024;
+    const MAX_COMPOUNDS: usize = 64;
+    if selector.len() > MAX_SELECTOR_BYTES {
+        return None;
+    }
     let chars: Vec<char> = selector.chars().collect();
     let mut pos: usize = 0;
     let mut compounds: Vec<Compound> = Vec::new();
@@ -595,7 +600,7 @@ pub(crate) fn parse_complex(selector: &str) -> Option<ComplexSelector> {
             }
         }
     }
-    if compounds.len() != combinators.len().saturating_add(1) {
+    if compounds.len() != combinators.len().saturating_add(1) || compounds.len() > MAX_COMPOUNDS {
         return None;
     }
     Some(ComplexSelector {

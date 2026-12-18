@@ -192,7 +192,10 @@ fn is_void_element(tag: &str) -> bool {
 }
 
 fn is_raw_text_element(tag: &str) -> bool {
-    matches!(tag, "script" | "style")
+    matches!(
+        tag,
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext"
+    )
 }
 
 fn is_rcdata_element(tag: &str) -> bool {
@@ -457,10 +460,13 @@ fn parse_document(
 
             apply_optional_close(&mut stack, &tag);
             let parent = current_parent(&stack, root);
+            let inert = stack.iter().any(|(_, ancestor)| ancestor == "template");
             let link_href = stylesheet_href(&tag, &attributes);
             let element_id = builder::append_element(&mut doc, parent, &tag, attributes)?;
             if let Some(href) = link_href {
-                doc.push_stylesheet_link(href);
+                if !inert {
+                    doc.push_stylesheet_link(href);
+                }
             }
 
             if is_raw_text_element(&tag) || is_rcdata_element(&tag) {
@@ -481,7 +487,7 @@ fn parse_document(
                 } else {
                     raw_content
                 };
-                if tag == "style" {
+                if tag == "style" && !inert {
                     doc.push_style_block(content.clone());
                 }
                 if !content.is_empty() {

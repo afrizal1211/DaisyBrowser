@@ -499,6 +499,7 @@ fn engine_thread(rx: mpsc::Receiver<EngineMsg>, limits: JsLimits) {
                     guard.cleared_timers.clear();
                     guard.listeners.clear();
                     guard.pending_fetches.clear();
+                    guard.retained_fetch_bytes = 0;
                 }
                 if let Ok(()) = reply.send(()) {}
             }
@@ -510,6 +511,7 @@ fn engine_thread(rx: mpsc::Receiver<EngineMsg>, limits: JsLimits) {
                     guard.cleared_timers.clear();
                     guard.listeners.clear();
                     guard.pending_fetches.clear();
+                    guard.retained_fetch_bytes = 0;
                     guard.shadow = None;
                     guard.current_origin = None;
                     guard.now_override_ms = None;
@@ -531,6 +533,7 @@ fn engine_thread(rx: mpsc::Receiver<EngineMsg>, limits: JsLimits) {
         guard.cleared_timers.clear();
         guard.listeners.clear();
         guard.pending_fetches.clear();
+        guard.retained_fetch_bytes = 0;
         guard.host = None;
         guard.shadow = None;
     }
@@ -763,7 +766,7 @@ fn drain_turn(
                 };
                 let call_result = match result.result {
                     Ok(response) => context.with(|ctx| -> Result<(), rquickjs::Error> {
-                        let object = crate::prelude::make_fetch_response(&ctx, &response)?;
+                        let object = crate::prelude::make_fetch_response(&ctx, shared, &response)?;
                         let resolve = resolve_fn.clone().restore(&ctx)?;
                         resolve.call::<_, ()>((object,))?;
                         Ok(())
@@ -1079,8 +1082,6 @@ mod tests {
         fn create_element(&mut self, tag: &str) -> Result<NodeId, JsError> {
             let mut guard = lock_state(&self.state);
             let handle = guard.shadow.create_element(tag);
-            let root = guard.shadow.root();
-            guard.shadow.append_child(root, handle);
             Ok(NodeId::new(handle))
         }
 

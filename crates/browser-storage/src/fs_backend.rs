@@ -22,6 +22,34 @@ pub const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+fn create_private_root(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+fn create_private_temp(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// Age after which another process's temp file is considered stale.
 const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
@@ -187,17 +215,13 @@ impl StorageBackend for FsStorageBackend {
                 "stored file for key {key} exceeds max_file_bytes"
             )));
         }
-        std::fs::create_dir_all(&self.root)
+        create_private_root(&self.root)
             .map_err(|err| backend_err("create root directory failed", err))?;
 
         let mut temp_path = self.temp_path_for(key);
         let mut file = None;
         for _attempt in 0..8 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)
-            {
+            match create_private_temp(&temp_path) {
                 Ok(opened) => {
                     file = Some(opened);
                     break;
