@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex};
 
 use browser_core::async_rt::{bounded_channel, BoundedReceiver, BoundedSender};
 use browser_core::{
-    Bookmark, CancellationToken, ContainerId, DomTree, HandoffCommand, HandoffPolicy, HistoryEntry,
-    NavEvent, NodeId, Origin, PermissionKind, Rect, ResourceLimits, SitePrefs, Size, TabId,
-    TabIdGenerator, TabMode, UiPreferences, Url,
+    Bookmark, CancellationToken, ContainerId, DomTree, GroupColor, HandoffCommand, HandoffPolicy,
+    HistoryEntry, NavEvent, NodeId, Origin, PermissionKind, Rect, ResourceId, ResourceLimits,
+    SitePrefs, Size, TabGroupId, TabId, TabIdGenerator, TabMode, UiPreferences, Url,
 };
 use browser_css::{MediaContext, StyleMap};
 use browser_dom::HtmlParser as _;
@@ -32,7 +32,7 @@ use browser_paint::DisplayCommand;
 use browser_ui::{
     build_chrome_display_list, chrome_geometry, BackendKind, FramePresenter, GpuPreference,
     NavTransport, PageSurfaceData, ScrollState, SmoothScroller, TabSummary, UiAction, UiError,
-    UiState, WindowConfig, WindowDelegate, STATUS_BAR_HEIGHT,
+    UiState, WindowConfig, WindowDelegate,
 };
 use winit::window::Window;
 
@@ -1618,6 +1618,9 @@ impl NavTransport for ChannelNavTransport {
             | UiAction::ContentClick { .. }
             | UiAction::ToggleBlocker
             | UiAction::TogglePrivate
+            | UiAction::ToggleVerticalTabs
+            | UiAction::ToggleSplitView
+            | UiAction::SwapSplitPanes
             | UiAction::PermissionDecision { .. }
             | UiAction::ReloadCrashedTab
             | UiAction::ZoomIn
@@ -1643,10 +1646,15 @@ impl NavTransport for ChannelNavTransport {
 /// widths, and shadow blur scale with the geometry; text scales
 /// by font size so shaped glyphs re-rasterize at the zoom level.
 #[allow(unreachable_patterns)]
-fn translate_commands(commands: &[DisplayCommand], dy: f32, zoom: f32) -> Vec<DisplayCommand> {
-    fn scaled_rect(rect: browser_core::Rect, dy: f32, zoom: f32) -> browser_core::Rect {
+fn translate_commands(
+    commands: &[DisplayCommand],
+    dx: f32,
+    dy: f32,
+    zoom: f32,
+) -> Vec<DisplayCommand> {
+    fn scaled_rect(rect: browser_core::Rect, dx: f32, dy: f32, zoom: f32) -> browser_core::Rect {
         browser_core::Rect::new(
-            rect.x * zoom,
+            rect.x * zoom + dx,
             rect.y * zoom + dy,
             rect.width * zoom,
             rect.height * zoom,
@@ -1660,13 +1668,13 @@ fn translate_commands(commands: &[DisplayCommand], dy: f32, zoom: f32) -> Vec<Di
                 radius,
                 color,
             } => DisplayCommand::RoundedRect {
-                rect: scaled_rect(*rect, dy, zoom),
+                rect: scaled_rect(*rect, dx, dy, zoom),
                 radius: radius * zoom,
                 color: *color,
             },
             DisplayCommand::RoundedRectRadii { rect, radii, color } => {
                 DisplayCommand::RoundedRectRadii {
-                    rect: scaled_rect(*rect, dy, zoom),
+                    rect: scaled_rect(*rect, dx, dy, zoom),
                     radii: radii.map(|r| r * zoom),
                     color: *color,
                 }
@@ -1677,7 +1685,7 @@ fn translate_commands(commands: &[DisplayCommand], dy: f32, zoom: f32) -> Vec<Di
                 colors,
                 radii,
             } => DisplayCommand::BorderSides {
-                rect: scaled_rect(*rect, dy, zoom),
+                rect: scaled_rect(*rect, dx, dy, zoom),
                 widths: widths.map(|w| w * zoom),
                 colors: *colors,
                 radii: radii.map(|r| r * zoom),
@@ -1688,7 +1696,7 @@ fn translate_commands(commands: &[DisplayCommand], dy: f32, zoom: f32) -> Vec<Di
                 blur,
                 color,
             } => DisplayCommand::BoxShadow {
-                rect: scaled_rect(*rect, dy, zoom),
+                rect: scaled_rect(*rect, dx, dy, zoom),
                 radius: radius * zoom,
                 blur: blur * zoom,
                 color: *color,
@@ -1700,7 +1708,7 @@ fn translate_commands(commands: &[DisplayCommand], dy: f32, zoom: f32) -> Vec<Di
                 color,
                 font_size,
             } => DisplayCommand::TextRun {
-                x: x * zoom,
+                x: x * zoom + dx,
                 y: y * zoom + dy,
                 text: text.clone(),
                 color: *color,
@@ -1711,12 +1719,12 @@ fn translate_commands(commands: &[DisplayCommand], dy: f32, zoom: f32) -> Vec<Di
                 resource,
                 opacity,
             } => DisplayCommand::Image {
-                dest: scaled_rect(*dest, dy, zoom),
+                dest: scaled_rect(*dest, dx, dy, zoom),
                 resource: *resource,
                 opacity: *opacity,
             },
             DisplayCommand::PushClip { rect } => DisplayCommand::PushClip {
-                rect: scaled_rect(*rect, dy, zoom),
+                rect: scaled_rect(*rect, dx, dy, zoom),
             },
             DisplayCommand::PopClip => DisplayCommand::PopClip,
             // DisplayCommand is #[non_exhaustive]: future variants
@@ -2186,6 +2194,85 @@ fn resolve_href(doc: &browser_dom::Document, node: NodeId, base: &Url) -> Option
     None
 }
 
+/// Two-pane split view (max two panes, distinct live tabs).
+/// The focused pane is always the current/active tab; clicking
+/// the other pane activates its tab. Not persisted.
+#[derive(Clone, Debug)]
+struct SplitState {
+    /// Left/top pane tab.
+    left: TabId,
+    /// Right/bottom pane tab.
+    right: TabId,
+    /// Left/top share of the page rect, bounded `0.25..=0.75`.
+    ratio: f32,
+    /// True while a divider drag is in progress.
+    divider_drag: bool,
+}
+
+impl SplitState {
+    fn tabs(&self) -> [TabId; 2] {
+        [self.left, self.right]
+    }
+    fn contains(&self, tab: TabId) -> bool {
+        tab == self.left || tab == self.right
+    }
+}
+
+/// Pane rects inside `page_rect` for `ratio`: side-by-side at
+/// 640px wide or more, stacked at 480px tall or more, else `None`
+/// (caller renders a single pane). Panes stay 160-200px on the split
+/// axis so neither collapses to zero/negative size.
+fn split_pane_rects(page_rect: Rect, ratio: f32) -> Option<(Rect, Rect, bool)> {
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.25, 0.75)
+    } else {
+        0.5
+    };
+    if page_rect.width >= 640.0 {
+        let share = ratio.clamp(200.0 / page_rect.width, 1.0 - 200.0 / page_rect.width);
+        let left_w = page_rect.width * share;
+        Some((
+            Rect::new(page_rect.x, page_rect.y, left_w, page_rect.height),
+            Rect::new(
+                page_rect.x + left_w,
+                page_rect.y,
+                page_rect.width - left_w,
+                page_rect.height,
+            ),
+            false,
+        ))
+    } else if page_rect.height >= 480.0 {
+        let share = ratio.clamp(160.0 / page_rect.height, 1.0 - 160.0 / page_rect.height);
+        let top_h = page_rect.height * share;
+        Some((
+            Rect::new(page_rect.x, page_rect.y, page_rect.width, top_h),
+            Rect::new(
+                page_rect.x,
+                page_rect.y + top_h,
+                page_rect.width,
+                page_rect.height - top_h,
+            ),
+            true,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Remaps image resource ids through `map` (pane-2 merge).
+fn remap_image_commands(
+    commands: &mut [DisplayCommand],
+    map: &std::collections::BTreeMap<ResourceId, ResourceId>,
+) {
+    for command in commands.iter_mut() {
+        if let DisplayCommand::Image { resource, .. } = command {
+            if let Some(next) = map.get(resource) {
+                *resource = *next;
+            }
+        }
+    }
+}
+
 struct AppDelegate {
     transport: Arc<dyn NavTransport>,
     event_rx: BoundedReceiver<NavEvent>,
@@ -2209,11 +2296,14 @@ struct AppDelegate {
     preferences: UiPreferences,
     last_session: Vec<String>,
     last_session_active: usize,
+    last_session_groups: Vec<browser_storage::StoredTabGroup>,
+    last_session_group_ids: Vec<Option<u64>>,
     last_synced_active: Option<TabId>,
     /// Every tab id ever closed this session (monotonic ids are
     /// never reused, so late events for these stay dropped even
     /// when the strip is otherwise empty).
     closed_tabs: std::collections::BTreeSet<TabId>,
+    split: Option<SplitState>,
     last_find_query: String,
     last_find_active: usize,
     find_matches: Vec<NodeId>,
@@ -2269,8 +2359,11 @@ impl AppDelegate {
             preferences: UiPreferences::default(),
             last_session: Vec::new(),
             last_session_active: 0,
+            last_session_groups: Vec::new(),
+            last_session_group_ids: Vec::new(),
             last_synced_active: None,
             closed_tabs: std::collections::BTreeSet::new(),
+            split: None,
             last_find_query: String::new(),
             last_find_active: 0,
             find_matches: Vec::new(),
@@ -2292,6 +2385,50 @@ impl AppDelegate {
 
     /// Hit-tests window coordinates against the current page,
     /// returning the tab and deepest node under the point.
+    /// Live split + pane rects for immutable routing helpers.
+    fn split_for(
+        &self,
+        state: &UiState,
+        page_rect: Rect,
+    ) -> Option<(SplitState, (Rect, Rect, bool))> {
+        if !self.preferences.split_view_enabled {
+            return None;
+        }
+        let split = self.split.clone()?;
+        let live = split
+            .tabs()
+            .iter()
+            .all(|tab| state.tabs().any(|summary| summary.id == *tab));
+        if !live || split.left == split.right {
+            return None;
+        }
+        split_pane_rects(page_rect, split.ratio).map(|rects| (split, rects))
+    }
+
+    /// Pane tab + pane rect containing a page point (single-pane
+    /// mode: the current tab and the full page rect).
+    fn pane_at(
+        &self,
+        state: &UiState,
+        _viewport: Size,
+        page_rect: Rect,
+        x: f32,
+        y: f32,
+    ) -> Option<(TabId, Rect)> {
+        match self.split_for(state, page_rect) {
+            Some((split, (left_rect, right_rect, _))) => {
+                if right_rect.contains(x, y) {
+                    Some((split.right, right_rect))
+                } else if left_rect.contains(x, y) {
+                    Some((split.left, left_rect))
+                } else {
+                    None
+                }
+            }
+            None => self.current_tab.map(|tab| (tab, page_rect)),
+        }
+    }
+
     fn page_hit_node(
         &self,
         state: &UiState,
@@ -2299,17 +2436,68 @@ impl AppDelegate {
         x: f32,
         y: f32,
     ) -> Option<(TabId, NodeId)> {
-        let tab = self.current_tab?;
-        let page = self.pages.get(&tab)?;
         let zoom = zoom_factor(state);
-        let doc_x = x / zoom;
-        // Same clamped dy as build_frame paints with, so clicks
-        // land on the painted content even in tiny windows.
+        // Same page rect build_frame paints into (rail-aware), so
+        // clicks land on the painted content even in tiny windows.
+        // Points over chrome/rail never reach the page hit test.
         let geometry = chrome_geometry(state, viewport);
-        let dy = geometry.tab_bar.height + geometry.toolbar.height;
-        let doc_y = (y - dy) / zoom + self.scroller.offset();
+        let page_rect = geometry.page_rect;
+        if !page_rect.contains(x, y) {
+            return None;
+        }
+        let (tab, pane_rect) = self.pane_at(state, viewport, page_rect, x, y)?;
+        let page = self.pages.get(&tab)?;
+        let scroll = if self.current_tab == Some(tab) {
+            self.scroller.offset()
+        } else {
+            page.surface.scroll.offset_y
+        };
+        let doc_x = (x - pane_rect.x) / zoom;
+        let doc_y = (y - pane_rect.y) / zoom + scroll;
         let node = page.layout_tree.hit_test(doc_x, doc_y)?;
         Some((tab, node))
+    }
+
+    /// Focuses the pane tab under a page point (clicking the
+    /// unfocused pane activates its tab). Divider proximity
+    /// starts a divider drag instead and returns true.
+    fn split_press(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) -> bool {
+        let page_rect = chrome_geometry(state, viewport).page_rect;
+        let Some((_split, (left_rect, right_rect, stacked))) = self.split_for(state, page_rect)
+        else {
+            return false;
+        };
+        let near_divider = if stacked {
+            (y - right_rect.y).abs() <= 6.0 && page_rect.contains(x, y)
+        } else {
+            (x - right_rect.x).abs() <= 6.0 && page_rect.contains(x, y)
+        };
+        if near_divider {
+            if let Some(active) = self.split.as_mut() {
+                active.divider_drag = true;
+            }
+            return true;
+        }
+        let _ = (left_rect, right_rect, stacked);
+        false
+    }
+
+    /// Updates the split ratio during a divider drag.
+    fn split_drag(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) -> bool {
+        if !self.split.as_ref().is_some_and(|split| split.divider_drag) {
+            return false;
+        }
+        let page_rect = chrome_geometry(state, viewport).page_rect;
+        if let Some((_, (_, _, stacked))) = self.split_for(state, page_rect) {
+            if let Some(split) = self.split.as_mut() {
+                split.ratio = if stacked {
+                    ((y - page_rect.y) / page_rect.height).clamp(0.25, 0.75)
+                } else {
+                    ((x - page_rect.x) / page_rect.width).clamp(0.25, 0.75)
+                };
+            }
+        }
+        true
     }
 
     fn current_page_mut(&mut self) -> Option<&mut LoadedPage> {
@@ -2491,10 +2679,13 @@ impl AppDelegate {
         prevented
     }
 
-    fn relayout_loaded(&mut self, viewport: Size) {
-        let Some(tab) = self.current_tab else {
-            return;
-        };
+    fn relayout_tab(
+        &mut self,
+        tab: TabId,
+        viewport: Size,
+        scroll_y: f32,
+        selection: std::collections::BTreeSet<NodeId>,
+    ) {
         let Some(mut page) = self.pages.remove(&tab) else {
             return;
         };
@@ -2527,8 +2718,8 @@ impl AppDelegate {
             );
             let mut input =
                 browser_layout::LayoutInput::new(doc_guard.root_id(), viewport, styles.clone());
-            input.scroll_y = self.scroller.offset();
-            input.selection = self.selection.clone();
+            input.scroll_y = scroll_y;
+            input.selection = selection;
             input.background_resources = page.images.backgrounds.clone();
             input.background_dims = page
                 .images
@@ -2548,12 +2739,17 @@ impl AppDelegate {
         match outcome {
             Ok(Some((frame, content_height, styles))) => {
                 page.styles = styles;
-                self.scroller
-                    .set_max_offset((content_height - viewport.height).max(0.0));
+                let scroll = if self.current_tab == Some(tab) {
+                    self.scroller
+                        .set_max_offset((content_height - viewport.height).max(0.0));
+                    self.scroller.to_scroll_state(viewport.height)
+                } else {
+                    ScrollState::new(scroll_y, viewport.height, content_height)
+                };
                 page.surface = PageSurfaceData {
                     tab: page.surface.tab,
                     display_list: frame.display_list,
-                    scroll: self.scroller.to_scroll_state(viewport.height),
+                    scroll,
                     images: page.images.decoded.clone(),
                 };
                 page.layout_tree = frame.tree;
@@ -2567,16 +2763,51 @@ impl AppDelegate {
     }
 
     fn ensure_layout(&mut self, viewport: Size) {
-        let needs = match self.current_page() {
+        let scroll_y = self.scroller.offset();
+        if let Some(tab) = self.current_tab {
+            self.ensure_layout_for(tab, viewport, scroll_y, true);
+        }
+    }
+
+    /// Per-tab layout check: relayout when dirty, viewport differs,
+    /// or the page's stored scroll differs from `scroll_y`. Only
+    /// the focused pane carries the shared selection/scroller.
+    fn ensure_layout_for(&mut self, tab: TabId, viewport: Size, scroll_y: f32, focused: bool) {
+        let needs = match self.pages.get(&tab) {
             Some(page) => {
                 page.js_dirty
                     || page.viewport != viewport
-                    || (page.surface.scroll.offset_y - self.scroller.offset()).abs() > 0.001
+                    || (page.surface.scroll.offset_y - scroll_y).abs() > 0.001
             }
             None => false,
         };
         if needs {
-            self.relayout_loaded(viewport);
+            let selection = if focused {
+                self.selection.clone()
+            } else {
+                std::collections::BTreeSet::new()
+            };
+            self.relayout_tab(tab, viewport, scroll_y, selection);
+        }
+    }
+
+    /// Drops split state whose pane tabs are gone (closed or in
+    /// another profile); returns the surviving pair rects.
+    fn live_split(&mut self, state: &UiState) -> Option<SplitState> {
+        if !self.preferences.split_view_enabled {
+            self.split = None;
+            return None;
+        }
+        let split = self.split.clone()?;
+        let live = split
+            .tabs()
+            .iter()
+            .all(|tab| state.tabs().any(|summary| summary.id == *tab));
+        if live && split.left != split.right {
+            Some(split)
+        } else {
+            self.split = None;
+            None
         }
     }
 
@@ -2601,7 +2832,13 @@ impl AppDelegate {
             .pages
             .keys()
             .copied()
-            .filter(|tab| Some(*tab) != self.current_tab)
+            .filter(|tab| {
+                Some(*tab) != self.current_tab
+                    && !self
+                        .split
+                        .as_ref()
+                        .is_some_and(|split| split.contains(*tab))
+            })
             .collect();
         for tab in candidates {
             let idle_enough = self
@@ -2914,6 +3151,8 @@ impl AppDelegate {
             return;
         }
         let mut urls = Vec::new();
+        let mut group_ids: Vec<Option<u64>> = Vec::new();
+        let mut persisted_tabs: Vec<TabId> = Vec::new();
         let mut active_index = 0usize;
         for tab in state.tabs() {
             if self.private_tabs.contains(&tab.id)
@@ -2926,17 +3165,44 @@ impl AppDelegate {
                     active_index = urls.len();
                 }
                 urls.push(url.to_string());
+                group_ids.push(state.tab_group_of(tab.id).map(|g| g.get()));
+                persisted_tabs.push(tab.id);
             }
         }
-        if urls == self.last_session && active_index == self.last_session_active {
+        // Group metadata only for groups with >= 1 persisted
+        // member: private-only groups never serialize (not even
+        // their name/color), so their existence cannot leak.
+        let tab_groups: Vec<browser_storage::StoredTabGroup> = state
+            .tab_groups()
+            .filter(|group| {
+                persisted_tabs
+                    .iter()
+                    .any(|tab| state.tab_group_of(*tab) == Some(group.id))
+            })
+            .map(|group| browser_storage::StoredTabGroup {
+                id: group.id.get(),
+                name: group.name.clone(),
+                color: group.color.as_str().to_owned(),
+                collapsed: group.collapsed,
+            })
+            .collect();
+        if urls == self.last_session
+            && active_index == self.last_session_active
+            && tab_groups == self.last_session_groups
+            && group_ids == self.last_session_group_ids
+        {
             return;
         }
         self.last_session = urls.clone();
         self.last_session_active = active_index;
+        self.last_session_groups = tab_groups.clone();
+        self.last_session_group_ids = group_ids.clone();
         if let Some(store) = &self.storage {
             let session = browser_storage::StoredSession {
                 open_urls: urls,
                 active_index,
+                tab_groups,
+                tab_group_ids: group_ids,
             };
             if let Err(err) = store.save_session(&session) {
                 eprintln!("browser: cannot save session: {err}");
@@ -3040,6 +3306,7 @@ impl AppDelegate {
             prefs.reduce_transparency = theme.reduce_transparency;
             prefs.blocker_enabled = state.security().blocker_enabled;
             prefs.search_engine_template = state.daily().search_engine_template.clone();
+            prefs.vertical_tabs = state.vertical_tabs();
             if let Err(err) = store.save_preferences(&prefs) {
                 eprintln!("browser: cannot save preferences: {err}");
             }
@@ -3048,50 +3315,140 @@ impl AppDelegate {
             }
         }
     }
+
+    /// Translated display commands for one pane tab at its own
+    /// viewport (focused pane uses the shared scroller/selection,
+    /// the other pane uses its stored surface scroll).
+    fn pane_commands(&mut self, tab: TabId, rect: Rect, zoom: f32) -> Vec<DisplayCommand> {
+        let focused = self.current_tab == Some(tab);
+        let scroll_y = if focused {
+            self.scroller.offset()
+        } else {
+            self.pages
+                .get(&tab)
+                .map_or(0.0, |page| page.surface.scroll.offset_y)
+        };
+        let viewport = Size::new((rect.width / zoom).max(0.0), (rect.height / zoom).max(0.0));
+        self.ensure_layout_for(tab, viewport, scroll_y, focused);
+        match self.pages.get(&tab) {
+            Some(page) => {
+                translate_commands(page.surface.display_list.commands(), rect.x, rect.y, zoom)
+            }
+            None => Vec::new(),
+        }
+    }
 }
 
 impl WindowDelegate for AppDelegate {
     fn build_frame(&mut self, state: &UiState, viewport: Size) -> PageSurfaceData {
         let geometry = chrome_geometry(state, viewport);
-        let dy = geometry.tab_bar.height + geometry.toolbar.height;
-        let page_viewport = Size::new(
-            viewport.width,
-            (viewport.height - dy - STATUS_BAR_HEIGHT).max(0.0),
-        );
+        let page_rect = geometry.page_rect;
+        let dx = page_rect.x;
+        let dy = page_rect.y;
+        let page_viewport = Size::new(page_rect.width, page_rect.height);
         let zoom = zoom_factor(state);
         let layout_viewport = Size::new(page_viewport.width / zoom, page_viewport.height / zoom);
-        self.ensure_layout(layout_viewport);
         // Page first, chrome last: the chrome bars and permission/crash
         // overlays must paint above page content.
         let mut list = browser_paint::DisplayList::new();
-        let (tab, scroll, frame_images) = match self.current_page() {
-            Some(page) => {
-                // Clip page content to the area below the chrome and
-                // above the status bar so it cannot paint over either.
-                let clipped = page_viewport.height > 0.0 && viewport.width > 0.0;
-                if clipped {
-                    list.push(DisplayCommand::PushClip {
-                        rect: Rect::new(0.0, dy, viewport.width, page_viewport.height),
-                    });
-                }
-                for command in translate_commands(page.surface.display_list.commands(), dy, zoom) {
-                    list.push(command);
-                }
-                if clipped {
+        let split_panes = self
+            .live_split(state)
+            .and_then(|split| split_pane_rects(page_rect, split.ratio).map(|rects| (split, rects)));
+        let (tab, scroll, frame_images) =
+            if let Some((split, (left_rect, right_rect, stacked))) = split_panes {
+                // Two independent panes: each lays out at its own
+                // viewport; pane-2 image ids are remapped because
+                // every page allocates ResourceIds from 1.
+                let mut images: std::collections::BTreeMap<ResourceId, browser_core::DecodedImage> =
+                    std::collections::BTreeMap::new();
+                if left_rect.width > 0.0 && left_rect.height > 0.0 {
+                    list.push(DisplayCommand::PushClip { rect: left_rect });
+                    for command in self.pane_commands(split.left, left_rect, zoom) {
+                        list.push(command);
+                    }
                     list.push(DisplayCommand::PopClip);
                 }
-                (
-                    page.surface.tab,
-                    page.surface.scroll,
-                    page.images.decoded.clone(),
-                )
-            }
-            None => (
-                state.active_tab_id().unwrap_or_else(|| TabId::new(0)),
-                self.scroller.to_scroll_state(layout_viewport.height),
-                std::collections::BTreeMap::new(),
-            ),
-        };
+                if let Some(page) = self.pages.get(&split.left) {
+                    images.extend(
+                        page.images
+                            .decoded
+                            .iter()
+                            .map(|(id, img)| (*id, img.clone())),
+                    );
+                }
+                if right_rect.width > 0.0 && right_rect.height > 0.0 {
+                    let mut commands = self.pane_commands(split.right, right_rect, zoom);
+                    let mut next_id = images.keys().map(|id| id.get()).max().unwrap_or(0) + 1;
+                    let mut remap: std::collections::BTreeMap<ResourceId, ResourceId> =
+                        std::collections::BTreeMap::new();
+                    if let Some(page) = self.pages.get(&split.right) {
+                        for (old, image) in &page.images.decoded {
+                            let fresh = ResourceId::new(next_id);
+                            next_id += 1;
+                            remap.insert(*old, fresh);
+                            images.insert(fresh, image.clone());
+                        }
+                    }
+                    remap_image_commands(&mut commands, &remap);
+                    list.push(DisplayCommand::PushClip { rect: right_rect });
+                    for command in commands {
+                        list.push(command);
+                    }
+                    list.push(DisplayCommand::PopClip);
+                }
+                // Divider.
+                let divider = if stacked {
+                    Rect::new(page_rect.x, right_rect.y - 2.0, page_rect.width, 4.0)
+                } else {
+                    Rect::new(right_rect.x - 2.0, page_rect.y, 4.0, page_rect.height)
+                };
+                let accent = state.theme().accent;
+                list.push(DisplayCommand::RoundedRect {
+                    rect: divider,
+                    radius: 2.0,
+                    color: accent,
+                });
+                // Returned surface identity follows the focused pane.
+                let focus_tab = if self.current_tab == Some(split.right) {
+                    split.right
+                } else {
+                    split.left
+                };
+                let focus_scroll = self
+                    .pages
+                    .get(&focus_tab)
+                    .map(|page| page.surface.scroll)
+                    .unwrap_or_else(|| self.scroller.to_scroll_state(layout_viewport.height));
+                (focus_tab, focus_scroll, images)
+            } else {
+                self.ensure_layout(layout_viewport);
+                match self.current_page() {
+                    Some(page) => {
+                        let clipped = page_viewport.height > 0.0 && page_viewport.width > 0.0;
+                        if clipped {
+                            list.push(DisplayCommand::PushClip { rect: page_rect });
+                        }
+                        for command in
+                            translate_commands(page.surface.display_list.commands(), dx, dy, zoom)
+                        {
+                            list.push(command);
+                        }
+                        if clipped {
+                            list.push(DisplayCommand::PopClip);
+                        }
+                        (
+                            page.surface.tab,
+                            page.surface.scroll,
+                            page.images.decoded.clone(),
+                        )
+                    }
+                    None => (
+                        state.active_tab_id().unwrap_or_else(|| TabId::new(0)),
+                        self.scroller.to_scroll_state(layout_viewport.height),
+                        std::collections::BTreeMap::new(),
+                    ),
+                }
+            };
         for command in build_chrome_display_list(state, viewport).commands() {
             list.push(command.clone());
         }
@@ -3437,6 +3794,9 @@ impl WindowDelegate for AppDelegate {
                 self.worker_pending.insert(*tab);
             }
             UiAction::NewTab { tab, url } => {
+                // A fresh tab becomes active and is never a pane
+                // member: unsplit so both panes stay displayed.
+                self.split = None;
                 if url.is_some() {
                     self.worker_pending.insert(*tab);
                 }
@@ -3455,6 +3815,15 @@ impl WindowDelegate for AppDelegate {
                 self.skip_next_commit = true;
             }
             UiAction::CloseTab { tab } => {
+                // Closing either split pane unsplits; the other
+                // pane tab stays open and intact.
+                if self
+                    .split
+                    .as_ref()
+                    .is_some_and(|split| split.contains(*tab))
+                {
+                    self.split = None;
+                }
                 self.closed_tabs.insert(*tab);
                 // Cancel first: in-flight JS fetches poll this token
                 // per hop and must not resurrect closed-tab state.
@@ -3528,6 +3897,16 @@ impl WindowDelegate for AppDelegate {
                     TabMode::Normal
                 };
                 if let Some(tab) = active {
+                    // Mode change breaks the same-mode pairing
+                    // policy: unsplit before flipping modes.
+                    if self.split.as_ref().is_some_and(|split| split.contains(tab)) {
+                        self.split = None;
+                    }
+                    if now_private {
+                        // Private tabs never carry group membership
+                        // (session persist also filters them).
+                        state.clear_tab_group(tab);
+                    }
                     self.js_client.open_tab(tab, mode);
                     self.storage_hub.drop_tab(tab);
                     if now_private {
@@ -3538,6 +3917,62 @@ impl WindowDelegate for AppDelegate {
                 }
                 state.security_mut().private = now_private;
                 self.private_next.store(now_private, Ordering::Relaxed);
+            }
+            UiAction::ToggleSplitView => {
+                if self.split.is_some() {
+                    self.split = None;
+                } else {
+                    // Enable the persisted gate on first use, then
+                    // pair the active tab with the next eligible tab
+                    // (same privacy mode; distinct; still open).
+                    self.preferences.split_view_enabled = true;
+                    self.save_prefs(state);
+                    if let Some(active) = state.active_tab_id() {
+                        // Synchronous registry: the worker-async
+                        // tab_mode defaults unregistered tabs to
+                        // Normal, so also consult private_tabs.
+                        let is_private = |tab: TabId| {
+                            self.private_tabs.contains(&tab)
+                                || self.js_client.tab_mode(tab) == TabMode::Private
+                        };
+                        let active_private = is_private(active);
+                        let tabs: Vec<TabId> = state.tabs().map(|tab| tab.id).collect();
+                        let start = tabs.iter().position(|tab| *tab == active).unwrap_or(0);
+                        let partner = (1..tabs.len())
+                            .filter_map(|offset| tabs.get((start + offset) % tabs.len()))
+                            .copied()
+                            .find(|tab| *tab != active && is_private(*tab) == active_private);
+                        if let Some(partner) = partner {
+                            self.split = Some(SplitState {
+                                left: active,
+                                right: partner,
+                                ratio: 0.5,
+                                divider_drag: false,
+                            });
+                            // Wake a hibernated secondary now so
+                            // its pane renders instead of blank.
+                            if let Some(meta) = self.hibernated.remove(&partner) {
+                                self.worker_pending.insert(partner);
+                                if let Err(err) = self.transport.dispatch(&UiAction::NavigateTab {
+                                    tab: partner,
+                                    url: meta.url,
+                                }) {
+                                    eprintln!("browser: split partner restore failed: {err}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            UiAction::SwapSplitPanes => {
+                if let Some(split) = self.split.as_mut() {
+                    std::mem::swap(&mut split.left, &mut split.right);
+                }
+            }
+            UiAction::ToggleVerticalTabs => {
+                // Orientation already flipped in the window
+                // handler; persist it here.
+                self.save_prefs(state);
             }
             UiAction::PermissionDecision { kind, allow } => {
                 if state.security().permission == Some(*kind) {
@@ -3591,6 +4026,13 @@ impl WindowDelegate for AppDelegate {
                 }
             }
             UiAction::ActivateTab { tab } => {
+                if self
+                    .split
+                    .as_ref()
+                    .is_some_and(|split| !split.contains(*tab))
+                {
+                    self.split = None;
+                }
                 self.selection.clear();
                 self.selection_anchor = None;
                 self.last_active.insert(*tab, std::time::Instant::now());
@@ -3744,7 +4186,31 @@ impl WindowDelegate for AppDelegate {
         self.clipboard_set_os(text);
     }
 
+    fn page_focus_tab(&self, state: &UiState, viewport: Size, x: f32, y: f32) -> Option<TabId> {
+        let page_rect = chrome_geometry(state, viewport).page_rect;
+        if !page_rect.contains(x, y) {
+            return None;
+        }
+        // Divider presses drag the divider, they do not focus.
+        if let Some((_, (left_rect, right_rect, stacked))) = self.split_for(state, page_rect) {
+            let near_divider = if stacked {
+                (y - right_rect.y).abs() <= 6.0
+            } else {
+                (x - right_rect.x).abs() <= 6.0
+            };
+            if near_divider {
+                return None;
+            }
+            let _ = left_rect;
+        }
+        self.pane_at(state, viewport, page_rect, x, y)
+            .map(|(tab, _)| tab)
+    }
+
     fn page_press(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) {
+        if self.split_press(state, viewport, x, y) {
+            return;
+        }
         self.selection.clear();
         self.selection_anchor = self
             .page_hit_node(state, viewport, x, y)
@@ -3753,12 +4219,19 @@ impl WindowDelegate for AppDelegate {
     }
 
     fn page_drag(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) {
+        if self.split_drag(state, viewport, x, y) {
+            return;
+        }
         let Some((anchor, _, _)) = self.selection_anchor else {
             return;
         };
-        let Some((_, focus)) = self.page_hit_node(state, viewport, x, y) else {
+        let Some((hit_tab, focus)) = self.page_hit_node(state, viewport, x, y) else {
             return;
         };
+        // Selection never crosses panes/tabs.
+        if self.current_tab != Some(hit_tab) {
+            return;
+        }
         let Some(page) = self.current_page() else {
             return;
         };
@@ -3785,6 +4258,12 @@ impl WindowDelegate for AppDelegate {
     }
 
     fn page_release(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) {
+        if self.split.as_ref().is_some_and(|split| split.divider_drag) {
+            if let Some(split) = self.split.as_mut() {
+                split.divider_drag = false;
+            }
+            return;
+        }
         let Some((_, press_x, press_y)) = self.selection_anchor.take() else {
             return;
         };
@@ -3806,6 +4285,13 @@ impl WindowDelegate for AppDelegate {
             || self
                 .current_page()
                 .is_some_and(|page| page.js_dirty || page.engine.is_some())
+            || self.split.as_ref().is_some_and(|split| {
+                split.tabs().iter().any(|tab| {
+                    self.pages
+                        .get(tab)
+                        .is_some_and(|page| page.js_dirty || page.engine.is_some())
+                })
+            })
     }
 
     fn tick(&mut self, state: &mut UiState) {
@@ -3988,68 +4474,84 @@ impl WindowDelegate for AppDelegate {
             }
         }
         // Drive timers/fetch completions for the current page.
-        let js_work = self.current_page().and_then(|page| {
-            page.engine.as_ref().map(|engine_arc| {
-                (
-                    Arc::clone(engine_arc),
-                    Arc::clone(&page.document),
-                    page.js_token.clone(),
-                    Arc::clone(&page.js_pending),
-                    Arc::clone(&page.devtools_console),
-                    Arc::clone(&page.devtools_network),
-                    page.base_url.clone(),
-                    page.surface.tab,
-                )
-            })
-        });
-        if let Some((
-            engine_arc,
-            doc_arc,
-            token,
-            pending,
-            devtools_console,
-            devtools_network,
-            base_url,
-            tab,
-        )) = js_work
-        {
-            let mutated = Arc::new(AtomicBool::new(false));
-            let nav_pending = self.pages.get(&tab).map_or_else(
-                || Arc::new(Mutex::new(VecDeque::new())),
-                |page| Arc::clone(&page.js_nav),
-            );
-            let host = AppJsHost {
-                client: Arc::clone(&self.js_client),
-                tab,
-                token,
-                runtime: self.js_runtime.clone(),
-                doc: doc_arc,
-                origin: base_url,
-                pending: Arc::clone(&pending),
-                mutated: Arc::clone(&mutated),
-                storage_hub: Arc::clone(&self.storage_hub),
-                devtools_console: Arc::clone(&devtools_console),
-                devtools_network: Arc::clone(&devtools_network),
-                nav_pending,
-            };
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Ok(mut engine) = engine_arc.lock() {
-                    return engine.tick_timers(now_ms_pub(), Box::new(host));
+        // Tick the focused pane plus the split secondary (its
+        // timers/fetches stay live; background tabs still stall
+        // as before).
+        let mut tick_tabs: Vec<TabId> = Vec::new();
+        if let Some(tab) = self.current_tab {
+            tick_tabs.push(tab);
+        }
+        if let Some(split) = &self.split {
+            for tab in split.tabs() {
+                if !tick_tabs.contains(&tab) {
+                    tick_tabs.push(tab);
                 }
-                Ok(())
-            }));
-            match outcome {
-                Ok(Ok(())) => {
-                    if mutated.load(Ordering::Relaxed) {
-                        if let Some(page) = self.pages.get_mut(&tab) {
-                            page.js_dirty = true;
+            }
+        }
+        for tick_tab in tick_tabs {
+            let js_work = self.pages.get(&tick_tab).and_then(|page| {
+                page.engine.as_ref().map(|engine_arc| {
+                    (
+                        Arc::clone(engine_arc),
+                        Arc::clone(&page.document),
+                        page.js_token.clone(),
+                        Arc::clone(&page.js_pending),
+                        Arc::clone(&page.devtools_console),
+                        Arc::clone(&page.devtools_network),
+                        page.base_url.clone(),
+                        page.surface.tab,
+                    )
+                })
+            });
+            if let Some((
+                engine_arc,
+                doc_arc,
+                token,
+                pending,
+                devtools_console,
+                devtools_network,
+                base_url,
+                tab,
+            )) = js_work
+            {
+                let mutated = Arc::new(AtomicBool::new(false));
+                let nav_pending = self.pages.get(&tab).map_or_else(
+                    || Arc::new(Mutex::new(VecDeque::new())),
+                    |page| Arc::clone(&page.js_nav),
+                );
+                let host = AppJsHost {
+                    client: Arc::clone(&self.js_client),
+                    tab,
+                    token,
+                    runtime: self.js_runtime.clone(),
+                    doc: doc_arc,
+                    origin: base_url,
+                    pending: Arc::clone(&pending),
+                    mutated: Arc::clone(&mutated),
+                    storage_hub: Arc::clone(&self.storage_hub),
+                    devtools_console: Arc::clone(&devtools_console),
+                    devtools_network: Arc::clone(&devtools_network),
+                    nav_pending,
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Ok(mut engine) = engine_arc.lock() {
+                        return engine.tick_timers(now_ms_pub(), Box::new(host));
+                    }
+                    Ok(())
+                }));
+                match outcome {
+                    Ok(Ok(())) => {
+                        if mutated.load(Ordering::Relaxed) {
+                            if let Some(page) = self.pages.get_mut(&tab) {
+                                page.js_dirty = true;
+                            }
                         }
                     }
+                    Ok(Err(err)) => eprintln!("browser: js tick error: {err}"),
+                    Err(_) => eprintln!("browser: js tick panic contained"),
                 }
-                Ok(Err(err)) => eprintln!("browser: js tick error: {err}"),
-                Err(_) => eprintln!("browser: js tick panic contained"),
+                self.drain_js_nav(tab);
             }
-            self.drain_js_nav(tab);
         }
         self.drain_devtools(state);
         self.hibernate_idle_tabs(state);
@@ -4464,6 +4966,7 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
             theme.reduce_transparency = prefs.reduce_transparency;
             state.set_theme(theme);
             state.security_mut().blocker_enabled = prefs.blocker_enabled;
+            state.set_vertical_tabs(prefs.vertical_tabs);
             state.daily_mut().search_engine_template = prefs.search_engine_template.clone();
             if prefs.high_perf_gpu && !options.gpu_explicit {
                 state.set_gpu_preference(GpuPreference::HighPerformance);
@@ -4500,14 +5003,49 @@ pub(super) fn run_window_path(options: &super::CliOptions) -> Result<(), String>
     if options.url.is_none() && loaded_preferences.restore_session {
         if let Some(store) = &storage {
             if let Ok(Some(session)) = store.load_session() {
-                for text in session.open_urls.iter().take(100) {
+                // Parse failures shift indices: remember each
+                // restored tab's original position so active_index
+                // and group membership map through the same remap.
+                let mut tab_ids: Vec<TabId> = Vec::new();
+                let mut parsed_indices: Vec<usize> = Vec::new();
+                for (index, text) in session.open_urls.iter().take(100).enumerate() {
                     if let Ok(url) = Url::parse(text) {
-                        state.open_tab(Some(url));
+                        tab_ids.push(state.open_tab(Some(url)));
+                        parsed_indices.push(index);
                     }
                 }
-                let tab_ids: Vec<TabId> = state.tabs().map(|tab| tab.id).collect();
-                if let Some(active) = tab_ids.get(session.active_index).copied() {
-                    let _ = state.activate_tab(active);
+                // Groups: create in stored order, assign members
+                // by original index, then prune groups whose
+                // members were all skipped/filtered.
+                let mut group_map: std::collections::BTreeMap<u64, TabGroupId> =
+                    std::collections::BTreeMap::new();
+                for stored in &session.tab_groups {
+                    if group_map.contains_key(&stored.id) {
+                        continue;
+                    }
+                    let created = state.create_tab_group(
+                        stored.name.clone(),
+                        GroupColor::from_name(&stored.color),
+                    );
+                    let _ = state.set_tab_group_collapsed(created, stored.collapsed);
+                    group_map.insert(stored.id, created);
+                }
+                for (position, tab) in tab_ids.iter().enumerate() {
+                    let original = parsed_indices[position];
+                    if let Some(Some(stored_id)) = session.tab_group_ids.get(original) {
+                        if let Some(group) = group_map.get(stored_id) {
+                            let _ = state.assign_tab_to_group(*tab, Some(*group));
+                        }
+                    }
+                }
+                state.prune_empty_groups();
+                if let Some(position) = parsed_indices
+                    .iter()
+                    .position(|index| *index == session.active_index)
+                {
+                    if let Some(active) = tab_ids.get(position).copied() {
+                        let _ = state.activate_tab(active);
+                    }
                 }
                 if let Some(url) = state.active_tab().and_then(|tab| tab.url.clone()) {
                     if let Some(tab) = state.active_tab_id() {
@@ -5002,6 +5540,67 @@ mod stop_regression_tests {
     }
 
     #[test]
+    fn split_pane_rects_bounded_and_never_negative() {
+        // Side-by-side at desktop widths; ratio clamped.
+        let page = Rect::new(232.0, 52.0, 800.0, 528.0);
+        let (left, right, stacked) = split_pane_rects(page, 0.5).expect("side-by-side panes");
+        assert!(!stacked);
+        assert_eq!(left.x, 232.0);
+        assert!((left.width + right.width - 800.0).abs() < 0.01);
+        assert!(left.width >= 200.0 && right.width >= 200.0);
+        assert_eq!(right.right(), page.right());
+        // Extreme ratios clamp instead of collapsing a pane.
+        let (left, right, _) = split_pane_rects(page, 0.01).expect("clamped");
+        assert!(left.width >= 199.9 && right.width >= 199.9);
+        let (left, right, _) = split_pane_rects(page, 99.0).expect("clamped");
+        assert!(left.width >= 199.9 && right.width >= 199.9);
+        // NaN ratio falls back to even split.
+        let (left, _, _) = split_pane_rects(page, f32::NAN).expect("nan ratio");
+        assert!((left.width - 400.0).abs() < 0.01);
+
+        // Narrow but tall: stacked.
+        let tall = Rect::new(0.0, 92.0, 480.0, 600.0);
+        let (top, bottom, stacked) = split_pane_rects(tall, 0.5).expect("stacked");
+        assert!(stacked);
+        assert!(top.height >= 160.0 && bottom.height >= 160.0);
+        assert!((top.height + bottom.height - 600.0).abs() < 0.01);
+
+        // Too small both ways: no split (single pane fallback).
+        let tiny = Rect::new(0.0, 92.0, 320.0, 200.0);
+        assert!(split_pane_rects(tiny, 0.5).is_none());
+    }
+
+    #[test]
+    fn remap_image_commands_rewrites_resource_ids() {
+        let mut commands = vec![
+            DisplayCommand::Image {
+                dest: Rect::new(0.0, 0.0, 10.0, 10.0),
+                resource: ResourceId::new(1),
+                opacity: 1.0,
+            },
+            DisplayCommand::Image {
+                dest: Rect::new(0.0, 0.0, 10.0, 10.0),
+                resource: ResourceId::new(2),
+                opacity: 1.0,
+            },
+        ];
+        let map = std::collections::BTreeMap::from([(ResourceId::new(1), ResourceId::new(41))]);
+        remap_image_commands(&mut commands, &map);
+        match &commands[0] {
+            DisplayCommand::Image { resource, .. } => {
+                assert_eq!(*resource, ResourceId::new(41))
+            }
+            other => panic!("expected image, got {other:?}"),
+        }
+        match &commands[1] {
+            DisplayCommand::Image { resource, .. } => {
+                assert_eq!(*resource, ResourceId::new(2), "unmapped ids pass through")
+            }
+            other => panic!("expected image, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn translate_commands_scales_every_variant() {
         let color = browser_core::Color::from_rgba(1, 2, 3, 255);
         let commands = vec![
@@ -5039,7 +5638,7 @@ mod stop_regression_tests {
             },
             DisplayCommand::PopClip,
         ];
-        let out = translate_commands(&commands, 100.0, 2.0);
+        let out = translate_commands(&commands, 0.0, 100.0, 2.0);
         assert_eq!(
             out[0],
             DisplayCommand::RoundedRect {

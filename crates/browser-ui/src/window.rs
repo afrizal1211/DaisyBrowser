@@ -28,8 +28,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use crate::chrome::{
-    build_chrome_display_list, chrome_geometry, hit_test_chrome, reveal_active_tab, tab_rects,
-    ChromeHit,
+    build_chrome_display_list, chrome_geometry, hit_test_chrome, reveal_active_tab,
+    tab_strip_rects, ChromeHit, StripEntry,
 };
 use crate::input::{
     ctrl_digit_tab_action, cycle_tab, daily_shortcut, devtools_shortcut, find_key_action,
@@ -106,6 +106,13 @@ pub trait WindowDelegate: Send {
 
     /// Pointer dragged over the page while the primary button is held.
     fn page_drag(&mut self, _state: &UiState, _viewport: Size, _x: f32, _y: f32) {}
+
+    /// Tab owning a page point, when pane routing differs from
+    /// the active tab (split view). The handler activates it
+    /// before `page_press` so focus routing stays unambiguous.
+    fn page_focus_tab(&self, _state: &UiState, _viewport: Size, _x: f32, _y: f32) -> Option<TabId> {
+        None
+    }
 
     /// Primary button released on the page after `page_press`.
     fn page_release(&mut self, _state: &UiState, _viewport: Size, _x: f32, _y: f32) {}
@@ -274,6 +281,7 @@ fn chrome_control_action(
             UiAction::Reload
         }),
         ChromeHit::Tab(tab) => Some(UiAction::ActivateTab { tab }),
+        ChromeHit::TabGroup(_) => None,
         ChromeHit::TabClose(tab) => Some(UiAction::CloseTab { tab }),
         ChromeHit::BlockerToggle => Some(UiAction::ToggleBlocker),
         ChromeHit::PrivateBadge => Some(UiAction::TogglePrivate),
@@ -554,6 +562,7 @@ impl<P> WindowHandler<P> {
                     | ChromeHit::AddressBar
                     | ChromeHit::Tab(_)
                     | ChromeHit::TabClose(_)
+                    | ChromeHit::TabGroup(_)
                     | ChromeHit::TabBarEmpty),
                 ) => Some(h),
                 _ => None,
@@ -616,6 +625,10 @@ impl<P> WindowHandler<P> {
             }
             UiAction::SetBackend { backend } => self.state.set_backend(*backend),
             UiAction::ToggleTheme => self.state.toggle_theme(),
+            UiAction::ToggleVerticalTabs => {
+                let next = !self.state.vertical_tabs();
+                self.state.set_vertical_tabs(next);
+            }
             _ => {}
         }
         self.refresh_hover();
@@ -731,22 +744,41 @@ impl<P> WindowHandler<P> {
         let Some(source) = self.drag_tab else {
             return;
         };
-        let Some((start_x, _)) = self.drag_start else {
+        let Some((start_x, start_y)) = self.drag_start else {
             return;
         };
+        let vertical = self.state.vertical_tabs();
         if !self.dragging {
-            if (x - start_x).abs() <= 6.0 {
+            let along = if vertical {
+                (y - start_y).abs()
+            } else {
+                (x - start_x).abs()
+            };
+            if along <= 6.0 {
                 return;
             }
             self.dragging = true;
         }
         let viewport = self.viewport_size();
-        // Reorder only while the pointer is over the tab strip
-        // vertically; leaving it pauses (state kept for return).
-        if y > chrome_geometry(&self.state, viewport).tab_bar.height {
+        let geometry = chrome_geometry(&self.state, viewport);
+        // Reorder only while the pointer is over the tab strip;
+        // leaving it pauses (state kept for return).
+        if vertical {
+            if x > geometry.tab_bar.width {
+                return;
+            }
+        } else if y > geometry.tab_bar.height {
             return;
         }
-        if x < 24.0 {
+        if vertical {
+            if y < 24.0 {
+                let next = self.state.tab_scroll() - 32.0;
+                self.state.set_tab_scroll(next);
+            } else if y > viewport.height - 24.0 {
+                let next = self.state.tab_scroll() + 32.0;
+                self.state.set_tab_scroll(next);
+            }
+        } else if x < 24.0 {
             let next = self.state.tab_scroll() - 32.0;
             self.state.set_tab_scroll(next);
         } else if x > viewport.width - 24.0 {
@@ -760,14 +792,37 @@ impl<P> WindowHandler<P> {
             self.state.set_drag_insert(None);
             return;
         };
-        let rects = tab_rects(&self.state, viewport);
-        let mut insert = rects.len();
-        for (index, (_, rect)) in rects.iter().enumerate() {
-            if x < rect.x + rect.width / 2.0 {
-                insert = index;
+        let slots = tab_strip_rects(&self.state, viewport);
+        let mut insert_slot = slots.len();
+        for (index, (_, rect)) in slots.iter().enumerate() {
+            let before_center = if vertical {
+                y < rect.y + rect.height / 2.0
+            } else {
+                x < rect.x + rect.width / 2.0
+            };
+            if before_center {
+                insert_slot = index;
                 break;
             }
         }
+        // Strip-slot index -> tab-order index. Chips map to their
+        // block's first member; past-the-end maps after the last
+        // slot's block. Collapsed members stay addressable.
+        let entry_order = |entry: StripEntry| match entry {
+            StripEntry::Tab(id) => self.state.tab_index(id),
+            StripEntry::Group(group) => self
+                .state
+                .group_tabs(group)
+                .next()
+                .and_then(|first| self.state.tab_index(first.id)),
+        };
+        let insert = if insert_slot < slots.len() {
+            entry_order(slots[insert_slot].0).unwrap_or(from)
+        } else if let Some((entry, _)) = slots.last() {
+            entry_order(*entry).map_or(from, |i| i + 1)
+        } else {
+            from
+        };
         let target = if insert > from { insert - 1 } else { insert };
         if target != from {
             let _ = self.state.move_tab(source, target);
@@ -997,9 +1052,19 @@ impl<P> WindowHandler<P> {
                 self.dragging = false;
                 self.apply_action(UiAction::ActivateTab { tab });
             }
+            Some(ChromeHit::TabGroup(group)) => {
+                // Chip click expands the collapsed group.
+                let _ = self.state.set_tab_group_collapsed(group, false);
+                self.request_redraw();
+            }
             Some(ChromeHit::Page) => {
                 self.state.set_focus(ChromeFocus::Page);
                 self.page_dragging = true;
+                if let Some(tab) = self.delegate.page_focus_tab(&self.state, viewport, x, y) {
+                    if self.state.active_tab_id() != Some(tab) {
+                        self.apply_action(UiAction::ActivateTab { tab });
+                    }
+                }
                 self.delegate.page_press(&self.state, viewport, x, y);
             }
             Some(ChromeHit::SecurityStatus) => self.toggle_tls_info(),
@@ -1816,6 +1881,50 @@ mod tests {
             vec![UiAction::ActivateTab { tab: second }]
         );
         assert_eq!(handler.drag_tab, None);
+    }
+
+    #[test]
+    fn vertical_tab_drag_reorders_by_y() {
+        let mut state = UiState::new();
+        let first = state.open_tab(None);
+        let second = state.open_tab(None);
+        let third = state.open_tab(None);
+        assert!(state.activate_tab(first).is_ok());
+        state.set_vertical_tabs(true);
+        let (mut handler, _transport) = test_handler(state, 800, 600);
+        let viewport = Size::new(800.0, 600.0);
+        let rects = crate::chrome::tab_rects(&handler.state, viewport);
+        let center =
+            |rect: browser_core::Rect| (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let (fx, fy) = center(rects[0].1);
+        handler.last_cursor = Some((fx as f64, fy as f64));
+        handler.handle_left_click();
+        assert_eq!(handler.state.active_tab_id(), Some(first));
+
+        // Sub-threshold vertical move: no reorder.
+        handler.update_tab_drag(fx, fy + 3.0);
+        assert!(!handler.dragging);
+        assert_eq!(
+            handler.state.tabs().map(|t| t.id).collect::<Vec<_>>(),
+            vec![first, second, third]
+        );
+
+        // Drag first tab down past the third tab's center: ends last.
+        let (tx, ty) = center(rects[2].1);
+        handler.last_cursor = Some((tx as f64, ty as f64));
+        handler.update_tab_drag(tx, ty);
+        assert!(handler.dragging);
+        assert_eq!(
+            handler.state.tabs().map(|t| t.id).collect::<Vec<_>>(),
+            vec![second, third, first]
+        );
+
+        // Horizontal movement alone does not reorder in vertical mode.
+        handler.update_tab_drag(tx + 100.0, ty);
+        assert_eq!(
+            handler.state.tabs().map(|t| t.id).collect::<Vec<_>>(),
+            vec![second, third, first]
+        );
     }
 
     #[test]

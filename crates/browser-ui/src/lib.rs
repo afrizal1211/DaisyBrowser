@@ -10,7 +10,9 @@
 
 use std::collections::BTreeMap;
 
-use browser_core::{Color, DecodedImage, NodeId, PermissionKind, ResourceId, TabId, Url};
+use browser_core::{
+    Color, DecodedImage, GroupColor, NodeId, PermissionKind, ResourceId, TabGroupId, TabId, Url,
+};
 use browser_paint::{DisplayList, FrameStatus};
 use thiserror::Error;
 
@@ -38,6 +40,8 @@ pub use window::{run_window_loop, BasicDelegate, WindowConfig, WindowDelegate};
 pub enum UiError {
     #[error("tab not found: {0}")]
     TabNotFound(TabId),
+    #[error("tab group not found: {0}")]
+    TabGroupNotFound(TabGroupId),
     #[error("no active tab")]
     NoActiveTab,
     #[error("navigation dispatch failed: {0}")]
@@ -134,6 +138,10 @@ pub struct ChromeLayout {
     pub corner_radius: f32,
     /// Inner padding.
     pub padding: f32,
+    /// Vertical tab rail on the left instead of the top strip.
+    pub vertical_tabs: bool,
+    /// Vertical rail width in logical px (clamped in geometry).
+    pub tab_bar_width: f32,
 }
 
 impl Default for ChromeLayout {
@@ -143,6 +151,8 @@ impl Default for ChromeLayout {
             toolbar_height: 52.0,
             corner_radius: 12.0,
             padding: 8.0,
+            vertical_tabs: false,
+            tab_bar_width: 232.0,
         }
     }
 }
@@ -176,6 +186,12 @@ pub enum UiShortcut {
     PreviousTab,
     /// Ctrl+Shift+P
     TogglePrivate,
+    /// Ctrl+Shift+V
+    ToggleVerticalTabs,
+    /// Ctrl+Shift+S
+    ToggleSplitView,
+    /// Ctrl+Alt+Shift+S
+    SwapSplitPanes,
 }
 
 impl UiShortcut {
@@ -197,6 +213,9 @@ impl UiShortcut {
             (true, false, false, "tab") => Some(Self::NextTab),
             (true, false, true, "tab") => Some(Self::PreviousTab),
             (true, false, true, "p") => Some(Self::TogglePrivate),
+            (true, false, true, "v") => Some(Self::ToggleVerticalTabs),
+            (true, false, true, "s") => Some(Self::ToggleSplitView),
+            (true, true, true, "s") => Some(Self::SwapSplitPanes),
             _ => None,
         }
     }
@@ -234,6 +253,39 @@ pub struct TabSummary {
     pub crashed: bool,
     /// Last load error message for this tab, when crashed.
     pub load_error: Option<String>,
+}
+
+/// A named, colored, collapsible block of tabs. Members form a
+/// contiguous block in visual tab order; ungrouped tabs stay
+/// first-class outside every block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabGroup {
+    /// Group identifier (never reused).
+    pub id: TabGroupId,
+    /// Display name (may be empty; paint falls back to a counter).
+    pub name: String,
+    /// Closed-set color token.
+    pub color: GroupColor,
+    /// Collapsed groups render as one chip; members are hidden
+    /// from paint/hit-testing until expanded or activated.
+    pub collapsed: bool,
+}
+
+impl TabGroup {
+    /// Paint color for the group's accent bar/chip.
+    #[must_use]
+    pub const fn paint_color(&self) -> Color {
+        match self.color {
+            GroupColor::Gray => Color::from_rgba(148, 163, 184, 255),
+            GroupColor::Blue => Color::from_rgba(59, 130, 246, 255),
+            GroupColor::Red => Color::from_rgba(239, 68, 68, 255),
+            GroupColor::Yellow => Color::from_rgba(234, 179, 8, 255),
+            GroupColor::Green => Color::from_rgba(34, 197, 94, 255),
+            GroupColor::Pink => Color::from_rgba(236, 72, 153, 255),
+            GroupColor::Purple => Color::from_rgba(168, 85, 247, 255),
+            GroupColor::Cyan => Color::from_rgba(6, 182, 212, 255),
+        }
+    }
 }
 
 /// Security and privacy indicators for the active tab.
@@ -492,6 +544,12 @@ pub enum UiAction {
     ToggleBlocker,
     /// Toggle private mode for a new tab.
     TogglePrivate,
+    /// Toggle the vertical tab rail (persisted preference).
+    ToggleVerticalTabs,
+    /// Toggle two-pane split view (focused pane stays active).
+    ToggleSplitView,
+    /// Swap the two split panes.
+    SwapSplitPanes,
     /// Answer a permission prompt.
     PermissionDecision {
         /// Permission being answered.
@@ -575,6 +633,13 @@ pub struct UiState {
     security: SecurityState,
     daily: DailyState,
     next_tab_id: u64,
+    /// Group metadata by id.
+    tab_groups: BTreeMap<TabGroupId, TabGroup>,
+    /// Explicit group order (paint/collapse sequence).
+    tab_group_order: Vec<TabGroupId>,
+    /// Membership: at most one group per tab.
+    tab_group_of: BTreeMap<TabId, TabGroupId>,
+    next_group_id: u64,
     hover: Option<ChromeHit>,
 }
 
@@ -603,6 +668,10 @@ impl UiState {
             security: SecurityState::default(),
             daily: DailyState::default(),
             next_tab_id: 1,
+            tab_groups: BTreeMap::new(),
+            tab_group_order: Vec::new(),
+            tab_group_of: BTreeMap::new(),
+            next_group_id: 1,
             hover: None,
         }
     }
@@ -682,6 +751,9 @@ impl UiState {
         if let Some(position) = position {
             self.tab_order.remove(position);
         }
+        if let Some(group) = self.tab_group_of.remove(&id) {
+            self.prune_group_if_empty(group);
+        }
         if self.active_tab == Some(id) {
             let replacement = match position {
                 // Successor now sits at the same index.
@@ -693,6 +765,9 @@ impl UiState {
                 None => self.tab_order.last().copied(),
             };
             self.active_tab = replacement;
+            if let Some(active) = replacement {
+                self.expand_group_of(active);
+            }
         }
         Ok(self.active_tab)
     }
@@ -703,6 +778,7 @@ impl UiState {
     /// Returns [`UiError::TabNotFound`] for unknown tabs.
     pub fn activate_tab(&mut self, id: TabId) -> Result<(), UiError> {
         if self.tabs.contains_key(&id) {
+            self.expand_group_of(id);
             self.active_tab = Some(id);
             Ok(())
         } else {
@@ -785,10 +861,414 @@ impl UiState {
         if from == index {
             return Ok(());
         }
+        let old_group = self.tab_group_of.get(&id).copied();
         self.tab_order.remove(from);
         let target = index.min(self.tab_order.len());
         self.tab_order.insert(target, id);
+        // Neighbors decide membership for every tab: landing
+        // inside/adjacent to a block joins (or stays in) that
+        // group, landing in ungrouped space clears membership.
+        // This keeps blocks contiguous under drags.
+        let before = target
+            .checked_sub(1)
+            .and_then(|i| self.tab_order.get(i))
+            .copied();
+        let after = self.tab_order.get(target + 1).copied();
+        let neighbor_group = before
+            .and_then(|n| self.tab_group_of.get(&n).copied())
+            .or_else(|| after.and_then(|n| self.tab_group_of.get(&n).copied()));
+        if neighbor_group != old_group {
+            match neighbor_group {
+                Some(group) => {
+                    self.tab_group_of.insert(id, group);
+                }
+                None => {
+                    self.tab_group_of.remove(&id);
+                }
+            }
+            if let Some(old) = old_group {
+                self.prune_group_if_empty(old);
+            }
+        }
+        if self.active_tab == Some(id) {
+            self.expand_group_of(id);
+        }
         Ok(())
+    }
+
+    // ---- Tab groups -------------------------------------------------
+    // Members of a group form one contiguous block in `tab_order`;
+    // `tab_group_order` is the explicit sequence of those blocks.
+
+    /// Allocates a fresh group id (monotonic, skips in-use ids).
+    #[must_use]
+    pub fn allocate_group_id(&mut self) -> TabGroupId {
+        loop {
+            let candidate = TabGroupId::new(self.next_group_id);
+            let next = self.next_group_id.saturating_add(1);
+            // Wrap instead of spinning at u64::MAX when it is in use.
+            self.next_group_id = if next == self.next_group_id {
+                1
+            } else {
+                next.max(1)
+            };
+            if !self.tab_groups.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Creates an empty expanded group at the end of the group
+    /// order. Empty groups persist until their last member leaves
+    /// (prune policy) or they are dissolved.
+    pub fn create_tab_group(&mut self, name: String, color: GroupColor) -> TabGroupId {
+        let id = self.allocate_group_id();
+        self.tab_groups.insert(
+            id,
+            TabGroup {
+                id,
+                name,
+                color,
+                collapsed: false,
+            },
+        );
+        self.tab_group_order.push(id);
+        id
+    }
+
+    /// All groups in explicit group order.
+    pub fn tab_groups(&self) -> impl Iterator<Item = &TabGroup> {
+        self.tab_group_order
+            .iter()
+            .filter_map(|id| self.tab_groups.get(id))
+    }
+
+    /// One group by id.
+    #[must_use]
+    pub fn tab_group(&self, id: TabGroupId) -> Option<&TabGroup> {
+        self.tab_groups.get(&id)
+    }
+
+    /// Group containing a tab, when grouped.
+    #[must_use]
+    pub fn tab_group_of(&self, tab: TabId) -> Option<TabGroupId> {
+        self.tab_group_of.get(&tab).copied()
+    }
+
+    /// Members of a group in visual (member) order.
+    pub fn group_tabs(&self, id: TabGroupId) -> impl Iterator<Item = &TabSummary> {
+        self.tabs()
+            .filter(move |summary| self.tab_group_of.get(&summary.id) == Some(&id))
+    }
+
+    /// Member count of a group (0 for unknown ids).
+    #[must_use]
+    pub fn group_len(&self, id: TabGroupId) -> usize {
+        self.tab_group_of
+            .values()
+            .filter(|group| **group == id)
+            .count()
+    }
+
+    /// Position of a group in explicit group order.
+    #[must_use]
+    pub fn group_index(&self, id: TabGroupId) -> Option<usize> {
+        self.tab_group_order.iter().position(|entry| *entry == id)
+    }
+
+    fn prune_group_if_empty(&mut self, id: TabGroupId) {
+        if self.tab_groups.contains_key(&id) && self.group_len(id) == 0 {
+            self.tab_groups.remove(&id);
+            self.tab_group_order.retain(|entry| *entry != id);
+        }
+    }
+
+    fn expand_group_of(&mut self, tab: TabId) {
+        if let Some(group) = self.tab_group_of.get(&tab).copied() {
+            if let Some(entry) = self.tab_groups.get_mut(&group) {
+                entry.collapsed = false;
+            }
+        }
+    }
+
+    /// Renames a group.
+    ///
+    /// # Errors
+    /// Returns [`UiError::TabGroupNotFound`] for unknown groups.
+    pub fn rename_tab_group(&mut self, id: TabGroupId, name: String) -> Result<(), UiError> {
+        match self.tab_groups.get_mut(&id) {
+            Some(group) => {
+                group.name = name;
+                Ok(())
+            }
+            None => Err(UiError::TabGroupNotFound(id)),
+        }
+    }
+
+    /// Sets a group's color token.
+    ///
+    /// # Errors
+    /// Returns [`UiError::TabGroupNotFound`] for unknown groups.
+    pub fn set_tab_group_color(
+        &mut self,
+        id: TabGroupId,
+        color: GroupColor,
+    ) -> Result<(), UiError> {
+        match self.tab_groups.get_mut(&id) {
+            Some(group) => {
+                group.color = color;
+                Ok(())
+            }
+            None => Err(UiError::TabGroupNotFound(id)),
+        }
+    }
+
+    /// Collapses or expands a group.
+    ///
+    /// # Errors
+    /// Returns [`UiError::TabGroupNotFound`] for unknown groups.
+    pub fn set_tab_group_collapsed(
+        &mut self,
+        id: TabGroupId,
+        collapsed: bool,
+    ) -> Result<(), UiError> {
+        match self.tab_groups.get_mut(&id) {
+            Some(group) => {
+                group.collapsed = collapsed;
+                Ok(())
+            }
+            None => Err(UiError::TabGroupNotFound(id)),
+        }
+    }
+
+    /// Group/insertion anchor for a (possibly empty) group block:
+    /// first index after the nearest preceding group's block, else
+    /// before the nearest following group's block, else the end.
+    fn group_block_anchor(&self, group: TabGroupId) -> usize {
+        let Some(gi) = self.group_index(group) else {
+            return self.tab_order.len();
+        };
+        for prev in self.tab_group_order[..gi].iter().rev() {
+            if let Some(last) = self
+                .tab_order
+                .iter()
+                .rposition(|tab| self.tab_group_of.get(tab) == Some(prev))
+            {
+                return last + 1;
+            }
+        }
+        for next in &self.tab_group_order[gi + 1..] {
+            if let Some(first) = self
+                .tab_order
+                .iter()
+                .position(|tab| self.tab_group_of.get(tab) == Some(next))
+            {
+                return first;
+            }
+        }
+        self.tab_order.len()
+    }
+
+    /// Assigns a tab to a group (`None` ungroups in place), keeping
+    /// the group block contiguous: the tab lands at the block end
+    /// (or at the group's anchor when the block is empty). Already
+    /// a member: moves to the block end. Prunes the source group
+    /// when its last member leaves.
+    ///
+    /// # Errors
+    /// Returns [`UiError::TabNotFound`] / [`UiError::TabGroupNotFound`].
+    pub fn assign_tab_to_group(
+        &mut self,
+        tab: TabId,
+        group: Option<TabGroupId>,
+    ) -> Result<(), UiError> {
+        if !self.tabs.contains_key(&tab) {
+            return Err(UiError::TabNotFound(tab));
+        }
+        if let Some(group) = group {
+            if !self.tab_groups.contains_key(&group) {
+                return Err(UiError::TabGroupNotFound(group));
+            }
+        }
+        let old_group = self.tab_group_of.get(&tab).copied();
+        if old_group == group {
+            if let Some(group) = group {
+                let count = self.group_len(group);
+                return self.move_tab_in_group(tab, count.saturating_sub(1));
+            }
+            return Ok(());
+        }
+        let Some(pos) = self.tab_order.iter().position(|entry| *entry == tab) else {
+            return Err(UiError::TabNotFound(tab));
+        };
+        self.tab_order.remove(pos);
+        match group {
+            Some(group) => {
+                let insert_at = match self
+                    .tab_order
+                    .iter()
+                    .rposition(|entry| self.tab_group_of.get(entry) == Some(&group))
+                {
+                    Some(last) => last + 1,
+                    None => self.group_block_anchor(group),
+                };
+                self.tab_order
+                    .insert(insert_at.min(self.tab_order.len()), tab);
+                self.tab_group_of.insert(tab, group);
+            }
+            None => {
+                self.tab_order.insert(pos.min(self.tab_order.len()), tab);
+                self.tab_group_of.remove(&tab);
+            }
+        }
+        if self.active_tab == Some(tab) {
+            self.expand_group_of(tab);
+        }
+        if let Some(old) = old_group {
+            self.prune_group_if_empty(old);
+        }
+        Ok(())
+    }
+
+    /// Clears a tab's group membership in place (no-op when
+    /// ungrouped); prunes the group when it becomes empty. Used
+    /// when a tab leaves the normal profile (private toggle).
+    pub fn clear_tab_group(&mut self, tab: TabId) {
+        if let Some(group) = self.tab_group_of.remove(&tab) {
+            self.prune_group_if_empty(group);
+        }
+    }
+
+    /// Moves a tab within its group block (ungrouped tabs move
+    /// within the ungrouped sequence). Index clamps to the block.
+    ///
+    /// # Errors
+    /// Returns [`UiError::TabNotFound`] for unknown tabs.
+    pub fn move_tab_in_group(&mut self, tab: TabId, index: usize) -> Result<(), UiError> {
+        let Some(from) = self.tab_order.iter().position(|entry| *entry == tab) else {
+            return Err(UiError::TabNotFound(tab));
+        };
+        let group = self.tab_group_of.get(&tab).copied();
+        let is_member = |state: &Self, entry: &TabId| match group {
+            Some(g) => state.tab_group_of.get(entry) == Some(&g),
+            None => !state.tab_group_of.contains_key(entry),
+        };
+        let members: Vec<TabId> = self
+            .tab_order
+            .iter()
+            .copied()
+            .filter(|entry| is_member(self, entry))
+            .filter(|entry| *entry != tab)
+            .collect();
+        self.tab_order.remove(from);
+        if group.is_none() {
+            // Ungrouped tabs are not a contiguous block: the index
+            // counts within the ungrouped sequence, landed before
+            // that ungrouped neighbor (or after the last one).
+            let positions: Vec<usize> = self
+                .tab_order
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !self.tab_group_of.contains_key(entry))
+                .map(|(position, _)| position)
+                .collect();
+            let target = if index < positions.len() {
+                positions[index]
+            } else if let Some(last) = positions.last() {
+                last + 1
+            } else {
+                self.tab_order.len()
+            };
+            self.tab_order.insert(target.min(self.tab_order.len()), tab);
+            return Ok(());
+        }
+        let base = members
+            .first()
+            .and_then(|first| self.tab_order.iter().position(|entry| entry == first))
+            .unwrap_or(from.min(self.tab_order.len()));
+        let target = (base + index.min(members.len())).min(self.tab_order.len());
+        self.tab_order.insert(target, tab);
+        Ok(())
+    }
+
+    /// Moves a whole group block to a new group-order index
+    /// (clamped). Member order and membership are preserved.
+    ///
+    /// # Errors
+    /// Returns [`UiError::TabGroupNotFound`] for unknown groups.
+    pub fn reorder_tab_group(&mut self, id: TabGroupId, index: usize) -> Result<(), UiError> {
+        let Some(from) = self.group_index(id) else {
+            return Err(UiError::TabGroupNotFound(id));
+        };
+        if from == index {
+            return Ok(());
+        }
+        let block: Vec<TabId> = self
+            .tab_order
+            .iter()
+            .copied()
+            .filter(|entry| self.tab_group_of.get(entry) == Some(&id))
+            .collect();
+        self.tab_order
+            .retain(|entry| self.tab_group_of.get(entry) != Some(&id));
+        self.tab_group_order.remove(from);
+        let target = index.min(self.tab_group_order.len());
+        self.tab_group_order.insert(target, id);
+        let insert_at = self.group_block_anchor(id);
+        for (offset, tab) in block.iter().enumerate() {
+            self.tab_order.insert(insert_at + offset, *tab);
+        }
+        Ok(())
+    }
+
+    /// Dissolves a group: members become ungrouped in place, the
+    /// group record is removed, tab order is untouched.
+    ///
+    /// # Errors
+    /// Returns [`UiError::TabGroupNotFound`] for unknown groups.
+    pub fn dissolve_tab_group(&mut self, id: TabGroupId) -> Result<(), UiError> {
+        if !self.tab_groups.contains_key(&id) {
+            return Err(UiError::TabGroupNotFound(id));
+        }
+        self.tab_group_of.retain(|_, group| *group != id);
+        self.tab_groups.remove(&id);
+        self.tab_group_order.retain(|entry| *entry != id);
+        Ok(())
+    }
+
+    /// Drops every group whose members are all gone (restore path
+    /// calls this after filtering unknown-tab memberships).
+    pub fn prune_empty_groups(&mut self) {
+        let groups: Vec<TabGroupId> = self.tab_group_order.clone();
+        for group in groups {
+            self.prune_group_if_empty(group);
+        }
+    }
+
+    /// Vertical-tab orientation (paint/hit read this via layout).
+    #[must_use]
+    pub const fn vertical_tabs(&self) -> bool {
+        self.layout.vertical_tabs
+    }
+
+    /// Sets vertical-tab orientation.
+    pub fn set_vertical_tabs(&mut self, vertical: bool) {
+        self.layout.vertical_tabs = vertical;
+    }
+
+    /// Preferred vertical rail width in logical px.
+    #[must_use]
+    pub const fn tab_bar_width(&self) -> f32 {
+        self.layout.tab_bar_width
+    }
+
+    /// Sets the preferred vertical rail width (geometry clamps).
+    pub fn set_tab_bar_width(&mut self, width: f32) {
+        self.layout.tab_bar_width = if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            232.0
+        };
     }
 
     /// Preferred tab-strip scroll offset in logical pixels.
@@ -1149,6 +1629,136 @@ mod tests {
         assert!(state.tab(solo).is_some_and(|t| t.loading));
         state.set_tab_loading(solo, false);
         assert!(state.tab(solo).is_some_and(|t| !t.loading));
+    }
+
+    #[test]
+    fn tab_groups_validate_and_keep_blocks_contiguous() {
+        let mut state = UiState::new();
+        let ids = |s: &UiState| s.tabs().map(|t| t.id).collect::<Vec<_>>();
+        let a = state.open_tab(None);
+        let b = state.open_tab(None);
+        let c = state.open_tab(None);
+        let d = state.open_tab(None);
+
+        let work = state.create_tab_group("Work".to_owned(), GroupColor::Blue);
+        let play = state.create_tab_group("Play".to_owned(), GroupColor::Purple);
+        assert_ne!(work, play);
+        assert_eq!(state.group_index(work), Some(0));
+        assert_eq!(state.group_index(play), Some(1));
+
+        // Assign b and c to Work: block lands contiguous at end.
+        assert!(state.assign_tab_to_group(b, Some(work)).is_ok());
+        assert!(state.assign_tab_to_group(c, Some(work)).is_ok());
+        assert_eq!(state.tab_group_of(b), Some(work));
+        assert_eq!(state.tab_group_of(c), Some(work));
+        let members: Vec<TabId> = state.group_tabs(work).map(|t| t.id).collect();
+        assert_eq!(members, vec![b, c]);
+        let order = ids(&state);
+        let work_block: Vec<TabId> = order
+            .iter()
+            .copied()
+            .filter(|id| state.tab_group_of(*id) == Some(work))
+            .collect();
+        assert_eq!(work_block, vec![b, c]);
+        let first = order.iter().position(|id| *id == b).unwrap();
+        let last = order.iter().position(|id| *id == c).unwrap();
+        assert_eq!(last, first + 1, "group block must be contiguous");
+
+        // Errors: unknown tab / group.
+        assert!(state
+            .assign_tab_to_group(TabId::new(999), Some(work))
+            .is_err());
+        assert!(state
+            .assign_tab_to_group(a, Some(TabGroupId::new(999)))
+            .is_err());
+        assert!(state
+            .rename_tab_group(TabGroupId::new(999), "x".to_owned())
+            .is_err());
+
+        // Rename/recolor/collapse round-trip.
+        assert!(state.rename_tab_group(work, "Job".to_owned()).is_ok());
+        assert!(state.set_tab_group_color(work, GroupColor::Red).is_ok());
+        assert!(state.set_tab_group_collapsed(work, true).is_ok());
+        let group = state.tab_group(work).expect("group");
+        assert_eq!(group.name, "Job");
+        assert_eq!(group.color, GroupColor::Red);
+        assert!(group.collapsed);
+
+        // Activating a member expands its collapsed group.
+        assert!(state.activate_tab(c).is_ok());
+        assert!(!state.tab_group(work).expect("group").collapsed);
+
+        // Move within group then reorder the whole block before Play.
+        assert!(state.assign_tab_to_group(a, Some(play)).is_ok());
+        assert!(state.assign_tab_to_group(d, Some(play)).is_ok());
+        assert!(state.move_tab_in_group(c, 0).is_ok());
+        let members: Vec<TabId> = state.group_tabs(work).map(|t| t.id).collect();
+        assert_eq!(members, vec![c, b]);
+        assert!(state.reorder_tab_group(work, 1).is_ok());
+        assert_eq!(state.group_index(play), Some(0));
+        assert_eq!(state.group_index(work), Some(1));
+        let order = ids(&state);
+        let play_first = order
+            .iter()
+            .position(|id| state.tab_group_of(*id) == Some(play))
+            .unwrap();
+        let work_first = order.iter().position(|id| *id == c).unwrap();
+        assert!(play_first < work_first, "Play block precedes Work block");
+
+        // move_tab across blocks reassigns membership to the
+        // landing neighbor's group (a lands after the Work block).
+        assert!(state.move_tab(a, state.tab_count() - 1).is_ok());
+        assert_eq!(state.tab_group_of(a), Some(work));
+        // Play still has d.
+        assert_eq!(state.group_len(play), 1);
+
+        // Dissolve keeps tabs, clears membership.
+        assert!(state.dissolve_tab_group(work).is_ok());
+        assert!(state.tab_group(work).is_none());
+        assert_eq!(state.tab_group_of(b), None);
+        assert_eq!(state.tab_group_of(c), None);
+        assert_eq!(state.tab_count(), 4);
+
+        // Closing the last member prunes the group.
+        assert!(state.close_tab(d).is_ok());
+        assert!(state.tab_group(play).is_none());
+        assert_eq!(state.tab_count(), 3);
+
+        // Identity/order invariant holds throughout.
+        let mut uniq = ids(&state);
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), state.tab_count());
+    }
+
+    #[test]
+    fn move_tab_joins_neighbor_group_and_expands_when_active() {
+        let mut state = UiState::new();
+        let a = state.open_tab(None);
+        let b = state.open_tab(None);
+        let c = state.open_tab(None);
+        let group = state.create_tab_group("G".to_owned(), GroupColor::Green);
+        assert!(state.assign_tab_to_group(b, Some(group)).is_ok());
+        assert!(state.assign_tab_to_group(c, Some(group)).is_ok());
+        assert!(state.set_tab_group_collapsed(group, true).is_ok());
+
+        // Ungrouped a dragged between b and c joins the group
+        // (block stays contiguous) instead of splitting it.
+        assert!(state.move_tab(a, 1).is_ok());
+        assert_eq!(state.tab_group_of(a), Some(group));
+        let members: Vec<TabId> = state.group_tabs(group).map(|t| t.id).collect();
+        assert_eq!(members.len(), 3);
+        let first = state.tab_index(*members.first().unwrap()).unwrap();
+        let last = state.tab_index(*members.last().unwrap()).unwrap();
+        assert_eq!(last, first + 2, "block remains contiguous");
+
+        // Active tab joining a collapsed group expands it (never
+        // hidden behind its own chip).
+        assert!(state.set_tab_group_collapsed(group, true).is_ok());
+        assert_eq!(state.active_tab_id(), Some(c));
+        assert!(state.move_tab(c, 0).is_ok());
+        assert_eq!(state.tab_group_of(c), Some(group));
+        assert!(!state.tab_group(group).expect("group").collapsed);
     }
 
     #[test]
