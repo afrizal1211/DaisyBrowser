@@ -2208,6 +2208,8 @@ struct AppDelegate {
     private_next: Arc<AtomicBool>,
     preferences: UiPreferences,
     last_session: Vec<String>,
+    last_session_active: usize,
+    last_synced_active: Option<TabId>,
     last_find_query: String,
     last_find_active: usize,
     find_matches: Vec<NodeId>,
@@ -2262,6 +2264,8 @@ impl AppDelegate {
             private_next: Arc::new(AtomicBool::new(false)),
             preferences: UiPreferences::default(),
             last_session: Vec::new(),
+            last_session_active: 0,
+            last_synced_active: None,
             last_find_query: String::new(),
             last_find_active: 0,
             find_matches: Vec::new(),
@@ -2283,12 +2287,22 @@ impl AppDelegate {
 
     /// Hit-tests window coordinates against the current page,
     /// returning the tab and deepest node under the point.
-    fn page_hit_node(&self, state: &UiState, x: f32, y: f32) -> Option<(TabId, NodeId)> {
+    fn page_hit_node(
+        &self,
+        state: &UiState,
+        viewport: Size,
+        x: f32,
+        y: f32,
+    ) -> Option<(TabId, NodeId)> {
         let tab = self.current_tab?;
         let page = self.pages.get(&tab)?;
         let zoom = zoom_factor(state);
         let doc_x = x / zoom;
-        let doc_y = (y - state.layout().total_height()) / zoom + self.scroller.offset();
+        // Same clamped dy as build_frame paints with, so clicks
+        // land on the painted content even in tiny windows.
+        let geometry = chrome_geometry(state, viewport);
+        let dy = geometry.tab_bar.height + geometry.toolbar.height;
+        let doc_y = (y - dy) / zoom + self.scroller.offset();
         let node = page.layout_tree.hit_test(doc_x, doc_y)?;
         Some((tab, node))
     }
@@ -2303,7 +2317,7 @@ impl AppDelegate {
         self.pages.get(&tab)
     }
 
-    fn sync_security_from_active_tab(&self, state: &mut UiState) {
+    fn sync_security_from_active_tab(&mut self, state: &mut UiState) {
         let (private, blocker) = match state.active_tab_id() {
             Some(tab) => (
                 self.js_client.tab_mode(tab) == TabMode::Private,
@@ -2314,6 +2328,26 @@ impl AppDelegate {
         state.security_mut().private = private;
         state.security_mut().blocker_enabled = blocker;
         self.private_next.store(private, Ordering::Relaxed);
+        // Indicators belong to the displayed tab: recompute secure/
+        // loading from it and drop crash/error leftovers from other
+        // tabs — but only when the active tab actually changed, so
+        // an unrelated sync never wipes this tab's own error state.
+        let active = state.active_tab_id();
+        if self.last_synced_active != active {
+            self.last_synced_active = active;
+            let (tls_secure, loading) = match state.active_tab() {
+                Some(tab) => (
+                    tab.url.as_ref().is_some_and(|u| u.scheme() == "https"),
+                    tab.loading,
+                ),
+                None => (false, false),
+            };
+            let security = state.security_mut();
+            security.tls_secure = tls_secure;
+            security.loading = loading;
+            security.tab_crashed = false;
+            security.load_error = None;
+        }
     }
 
     fn commit_control(
@@ -2643,6 +2677,8 @@ impl AppDelegate {
         let Some(page) = self.current_page() else {
             return;
         };
+        // Logical (CSS-pixel) size by design: exports render the
+        // layout viewport, not the physical HiDPI buffer.
         let width = page.viewport.width.round().clamp(1.0, 8192.0) as u32;
         let height = page.viewport.height.round().clamp(1.0, 8192.0) as u32;
         if u64::from(width).saturating_mul(u64::from(height)) > 16_000_000 {
@@ -2885,10 +2921,11 @@ impl AppDelegate {
                 urls.push(url.to_string());
             }
         }
-        if urls == self.last_session {
+        if urls == self.last_session && active_index == self.last_session_active {
             return;
         }
         self.last_session = urls.clone();
+        self.last_session_active = active_index;
         if let Some(store) = &self.storage {
             let session = browser_storage::StoredSession {
                 open_urls: urls,
@@ -3059,8 +3096,8 @@ impl WindowDelegate for AppDelegate {
         }
     }
 
-    fn content_click(&mut self, state: &UiState, x: f32, y: f32) {
-        let Some((tab, node)) = self.page_hit_node(state, x, y) else {
+    fn content_click(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) {
+        let Some((tab, node)) = self.page_hit_node(state, viewport, x, y) else {
             return;
         };
         let Some(page) = self.pages.get(&tab) else {
@@ -3392,8 +3429,10 @@ impl WindowDelegate for AppDelegate {
             UiAction::NavigateTab { tab, .. } => {
                 self.worker_pending.insert(*tab);
             }
-            UiAction::NewTab { tab, .. } => {
-                self.worker_pending.insert(*tab);
+            UiAction::NewTab { tab, url } => {
+                if url.is_some() {
+                    self.worker_pending.insert(*tab);
+                }
                 if self.private_next.load(Ordering::Relaxed) {
                     self.private_tabs.insert(*tab);
                 }
@@ -3420,8 +3459,38 @@ impl WindowDelegate for AppDelegate {
                 self.hibernated.remove(tab);
                 self.last_active.remove(tab);
                 let _removed = self.pages.remove(tab);
+                self.worker_pending.remove(tab);
+                self.titles.remove(tab);
+                if self
+                    .pending_restore_scroll
+                    .as_ref()
+                    .is_some_and(|(pending_tab, _, _)| pending_tab == tab)
+                {
+                    self.pending_restore_scroll = None;
+                }
+                if self
+                    .pending_download
+                    .as_ref()
+                    .is_some_and(|(pending_tab, _, _)| pending_tab == tab)
+                {
+                    self.pending_download = None;
+                    if state.security().permission == Some(PermissionKind::Download) {
+                        state.security_mut().permission = None;
+                    }
+                }
                 if self.current_tab == Some(*tab) {
-                    self.current_tab = None;
+                    // The window handler already picked the visual
+                    // replacement in UiState; follow it immediately
+                    // so Started/Finished guards track the right tab,
+                    // and tell the worker the same so its active-tab
+                    // fallback never diverges from the UI.
+                    self.current_tab = state.active_tab_id();
+                    if let Some(replacement) = state.active_tab_id() {
+                        let action = UiAction::ActivateTab { tab: replacement };
+                        if let Err(err) = self.transport.dispatch(&action) {
+                            eprintln!("browser: replacement activation failed: {err}");
+                        }
+                    }
                 }
                 self.sync_security_from_active_tab(state);
             }
@@ -3488,6 +3557,9 @@ impl WindowDelegate for AppDelegate {
                 state.security_mut().tab_crashed = false;
                 state.security_mut().load_error = None;
                 state.security_mut().loading = true;
+                if let Some(tab) = state.active_tab_id() {
+                    state.set_tab_loading(tab, true);
+                }
                 let crashed = state
                     .active_tab()
                     .and_then(|tab| tab.url.clone().map(|url| (tab.id, url)));
@@ -3659,19 +3731,19 @@ impl WindowDelegate for AppDelegate {
         self.clipboard_set_os(text);
     }
 
-    fn page_press(&mut self, state: &UiState, x: f32, y: f32) {
+    fn page_press(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) {
         self.selection.clear();
         self.selection_anchor = self
-            .page_hit_node(state, x, y)
+            .page_hit_node(state, viewport, x, y)
             .map(|(_, node)| (node, x, y));
         self.last_selection_relayout = None;
     }
 
-    fn page_drag(&mut self, state: &UiState, x: f32, y: f32) {
+    fn page_drag(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) {
         let Some((anchor, _, _)) = self.selection_anchor else {
             return;
         };
-        let Some((_, focus)) = self.page_hit_node(state, x, y) else {
+        let Some((_, focus)) = self.page_hit_node(state, viewport, x, y) else {
             return;
         };
         let Some(page) = self.current_page() else {
@@ -3699,7 +3771,7 @@ impl WindowDelegate for AppDelegate {
         }
     }
 
-    fn page_release(&mut self, state: &UiState, x: f32, y: f32) {
+    fn page_release(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) {
         let Some((_, press_x, press_y)) = self.selection_anchor.take() else {
             return;
         };
@@ -3710,7 +3782,7 @@ impl WindowDelegate for AppDelegate {
             }
         } else {
             self.selection.clear();
-            self.content_click(state, x, y);
+            self.content_click(state, viewport, x, y);
         }
     }
 
@@ -3732,14 +3804,22 @@ impl WindowDelegate for AppDelegate {
         loop {
             match self.event_rx.try_recv() {
                 Ok(NavEvent::Committed { tab, url, .. }) => {
+                    // Late commits for closed tabs are dropped; only
+                    // the active tab may touch security indicators or
+                    // consume the reload/back/forward skip flag.
+                    if state.tab_count() > 0 && !state.tabs().any(|summary| summary.id == tab) {
+                        continue;
+                    }
                     self.selection.clear();
                     self.selection_anchor = None;
                     state.set_tab_url(tab, url.clone());
-                    state.security_mut().tab_crashed = false;
-                    state.security_mut().tls_secure = url.scheme() == "https";
+                    if state.active_tab_id() == Some(tab) {
+                        state.security_mut().tab_crashed = false;
+                        state.security_mut().tls_secure = url.scheme() == "https";
+                    }
                     // Private navigations never persist to disk history.
                     let private = self.js_client.tab_mode(tab) == TabMode::Private;
-                    if self.skip_next_commit {
+                    if state.active_tab_id() == Some(tab) && self.skip_next_commit {
                         self.skip_next_commit = false;
                     } else if !private {
                         self.history.push(HistoryEntry {
@@ -3756,6 +3836,9 @@ impl WindowDelegate for AppDelegate {
                     }
                 }
                 Ok(NavEvent::TitleChanged { tab, title }) => {
+                    if state.tab_count() > 0 && !state.tabs().any(|summary| summary.id == tab) {
+                        continue;
+                    }
                     if !title.is_empty() {
                         state.set_tab_title(tab, title.clone());
                         if let Some(entry) =
@@ -3772,12 +3855,15 @@ impl WindowDelegate for AppDelegate {
                     self.titles.insert(tab, title);
                 }
                 Ok(NavEvent::Started { tab, .. }) => {
+                    state.set_tab_loading(tab, true);
                     if self.current_tab == Some(tab) {
                         state.security_mut().loading = true;
                         state.security_mut().load_error = None;
                     }
                 }
                 Ok(NavEvent::Finished { tab, .. }) => {
+                    self.worker_pending.remove(&tab);
+                    state.set_tab_loading(tab, false);
                     if self.current_tab == Some(tab) {
                         state.security_mut().loading = false;
                         state.security_mut().load_error = None;
@@ -3785,15 +3871,20 @@ impl WindowDelegate for AppDelegate {
                 }
                 Ok(NavEvent::Failed { tab, message, .. }) => {
                     self.worker_pending.remove(&tab);
+                    state.set_tab_loading(tab, false);
                     if self.current_tab == Some(tab) {
                         state.security_mut().loading = false;
                         state.security_mut().load_error = Some(message);
                         state.security_mut().tab_crashed = false;
-                    } else {
-                        state.security_mut().tab_crashed = true;
                     }
+                    // Background/closed-tab failures never mark the
+                    // displayed tab crashed (per-tab crash state is
+                    // not stored; the message is dropped).
                 }
                 Ok(NavEvent::DownloadRequested { tab, url, filename }) => {
+                    if state.tab_count() > 0 && !state.tabs().any(|summary| summary.id == tab) {
+                        continue;
+                    }
                     self.pending_download = Some((tab, url, filename));
                     if state.security().permission.is_none() {
                         state.security_mut().permission = Some(PermissionKind::Download);
@@ -3814,10 +3905,22 @@ impl WindowDelegate for AppDelegate {
             }
         }
         while let Ok(page) = self.frame_rx.try_recv() {
-            let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
-            self.scroller.set_max_offset(max);
             let tab = page.surface.tab;
             self.worker_pending.remove(&tab);
+            // Late frames for closed tabs are dropped BEFORE any
+            // shared-state side effects (scroller, activity times,
+            // restore-scroll): they must never resurrect the tab,
+            // steal activation, or jump the displayed scroll.
+            // Rescue exception: an empty UiState (first navigation
+            // from a fresh window) adopts the worker-allocated tab.
+            let exists = state.tabs().any(|summary| summary.id == tab);
+            let rescue = !exists && state.tab_count() == 0;
+            let is_active = rescue || state.active_tab_id() == Some(tab);
+            if !exists && !is_active {
+                continue;
+            }
+            let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
+            self.scroller.set_max_offset(max);
             self.last_active.insert(tab, std::time::Instant::now());
             if let Some((pending_tab, pending_url, offset)) = &self.pending_restore_scroll {
                 if *pending_tab == tab && *pending_url == page.base_url {
@@ -3826,11 +3929,6 @@ impl WindowDelegate for AppDelegate {
                     self.scroller.scroll_to(offset);
                 }
             }
-            // Sync UiState with the worker tab so tab switching in the
-            // chrome matches the page being shown. Worker and UI tab id
-            // spaces can diverge after Ctrl+T; the worker id wins for
-            // the loaded page's tab (documented Fase 4 limitation).
-            let exists = state.tabs().any(|summary| summary.id == tab);
             if !exists {
                 state.add_tab(TabSummary {
                     id: tab,
@@ -3840,16 +3938,20 @@ impl WindowDelegate for AppDelegate {
                     favicon: None,
                 });
             }
-            let _ = state.activate_tab(tab);
+            if is_active {
+                let _ = state.activate_tab(tab);
+                self.current_tab = Some(tab);
+            }
             state.set_tab_url(tab, page.base_url.clone());
-            self.current_tab = Some(tab);
             if self.js_client.tab_mode(tab) == TabMode::Private {
                 self.private_tabs.insert(tab);
             }
             self.pages.insert(tab, page);
-            self.sync_security_from_active_tab(state);
-            if state.daily().devtools_open {
-                self.populate_devtools(state);
+            if is_active {
+                self.sync_security_from_active_tab(state);
+                if state.daily().devtools_open {
+                    self.populate_devtools(state);
+                }
             }
         }
         // Drive timers/fetch completions for the current page.

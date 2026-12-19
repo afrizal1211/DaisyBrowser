@@ -513,12 +513,12 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     }
 }
 
-/// Per-tab rectangles in tab order.
+/// Per-tab rectangles in visual order, shifted by the strip
+/// scroll offset (clamped to the scrollable range).
 ///
-/// Tab width is the viewport width divided by the tab count, clamped
-/// to `72.0..=200.0`. With a narrow viewport the clamped width can
-/// exceed the viewport in total; callers must bounds-check points
-/// before hit testing (hit tests in this module do).
+/// Tab width is the viewport width divided by the tab count,
+/// clamped to `48.0..=200.0`; with many tabs the total exceeds
+/// the viewport and the strip scrolls instead of losing tabs.
 #[must_use]
 pub(crate) fn tab_rects(state: &UiState, viewport: Size) -> Vec<(TabId, Rect)> {
     let count = state.tab_count();
@@ -526,13 +526,52 @@ pub(crate) fn tab_rects(state: &UiState, viewport: Size) -> Vec<(TabId, Rect)> {
         return Vec::new();
     }
     let (vw, _vh, tab_h, _toolbar_h, _pad) = layout_metrics(state, viewport);
-    let tab_w = (vw / count as f32).clamp(72.0, 200.0);
+    let tab_w = (vw / count as f32).clamp(48.0, 200.0);
+    let total = tab_w * count as f32;
+    let max_scroll = (total - vw).max(0.0);
+    let preferred = state.tab_scroll();
+    let scroll = if preferred.is_finite() {
+        preferred.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
     let mut rects = Vec::with_capacity(count);
     for (index, tab) in state.tabs().enumerate() {
-        let x = index as f32 * tab_w;
+        let x = index as f32 * tab_w - scroll;
         rects.push((tab.id, Rect::new(x, 0.0, tab_w, tab_h)));
     }
     rects
+}
+
+/// Adjusts the preferred strip scroll so the active tab is
+/// visible (minimal adjustment, clamped). Called by the window
+/// handler before each frame; paint/hit geometry then matches.
+#[cfg(any(feature = "window", test))]
+pub(crate) fn reveal_active_tab(state: &mut UiState, viewport: Size) {
+    let count = state.tab_count();
+    if count == 0 {
+        return;
+    }
+    let (vw, _vh, _tab_h, _toolbar_h, _pad) = layout_metrics(state, viewport);
+    if vw <= 0.0 {
+        return;
+    }
+    let tab_w = (vw / count as f32).clamp(48.0, 200.0);
+    let total = tab_w * count as f32;
+    let max_scroll = (total - vw).max(0.0);
+    let mut scroll = state.tab_scroll().clamp(0.0, max_scroll);
+    if let Some(active) = state.active_tab_id() {
+        if let Some(index) = state.tab_index(active) {
+            let left = index as f32 * tab_w;
+            let right = left + tab_w;
+            if left < scroll {
+                scroll = left;
+            } else if right > scroll + vw {
+                scroll = right - vw;
+            }
+        }
+    }
+    state.set_tab_scroll(scroll.clamp(0.0, max_scroll));
 }
 
 /// What a point in the viewport hits.
@@ -1000,6 +1039,14 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
     let tint = Color::from_rgba(tint_r, tint_g, tint_b, glass_alpha);
     let hairline = Color::from_rgba(tint_r, tint_g, tint_b, glass_alpha / 2);
     let raised = Color::from_rgba(tint_r, tint_g, tint_b, glass_alpha.saturating_add(45));
+    let hover_fill = Color::from_rgba(
+        tint_r,
+        tint_g,
+        tint_b,
+        glass_alpha.saturating_add(90).min(235),
+    );
+    let hover = state.hover();
+    let hovered = |hit: ChromeHit| hover == Some(hit);
     let (text_r, text_g, text_b) = if theme.dark {
         (232, 234, 242)
     } else {
@@ -1020,14 +1067,29 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         push_rect(&mut list, strip, 0.0, hairline);
     }
 
-    // Tabs: active fill, then title text.
+    // Tabs: active fill, then title text. Rects and summaries are
+    // paired by id (never positionally): offscreen tabs are
+    // skipped entirely instead of painting past the strip.
     let active_id = state.active_tab_id();
-    let summaries: Vec<&crate::TabSummary> = state.tabs().collect();
     let rects = tab_rects(state, viewport);
     let next_tab_x = rects.last().map_or(0.0, |(_, rect)| rect.right());
-    for ((tab_id, rect), summary) in rects.into_iter().zip(summaries.iter()) {
+    for (tab_id, rect) in &rects {
+        let tab_id = *tab_id;
+        let rect = *rect;
+        if rect.right() <= 0.0 || rect.x >= geometry.tab_bar.right() {
+            continue;
+        }
+        let Some(summary) = state.tab(tab_id) else {
+            continue;
+        };
         if Some(tab_id) == active_id {
-            push_rect(&mut list, rect, 0.0, raised);
+            list.push(browser_paint::DisplayCommand::RoundedRectRadii {
+                rect,
+                radii: [8.0, 8.0, 0.0, 0.0],
+                color: raised,
+            });
+        } else if hovered(ChromeHit::Tab(tab_id)) {
+            push_rect(&mut list, rect, 0.0, hover_fill);
         }
         if rect.width >= 16.0 {
             let display = if !summary.title.is_empty() && !summary.title.starts_with("http") {
@@ -1048,15 +1110,39 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
                 rect.x + 8.0,
                 rect.y + rect.height / 2.0 + 5.0,
                 text,
-                text_color,
+                if Some(tab_id) == active_id {
+                    text_color
+                } else {
+                    muted
+                },
                 13.0,
+            );
+        }
+    }
+
+    // Drag insertion indicator: 2px accent bar at the drop index.
+    if let Some(index) = state.drag_insert() {
+        let x = if index < rects.len() {
+            rects[index].1.x
+        } else {
+            rects.last().map_or(0.0, |(_, rect)| rect.right())
+        };
+        if x >= 0.0 && x <= geometry.tab_bar.right() && geometry.tab_bar.height > 0.0 {
+            push_rect(
+                &mut list,
+                Rect::new(x - 1.0, geometry.tab_bar.y, 2.0, geometry.tab_bar.height),
+                0.0,
+                Color::from_rgba(theme.accent.r, theme.accent.g, theme.accent.b, 255),
             );
         }
     }
 
     // Per-tab close glyphs, centered in their close rects.
     for (id, rect) in &geometry.tab_close_rects {
-        let color = if Some(*id) == active_id {
+        if rect.right() <= 0.0 || rect.x >= geometry.tab_bar.right() {
+            continue;
+        }
+        let color = if Some(*id) == active_id || hovered(ChromeHit::TabClose(*id)) {
             text_color
         } else {
             muted
@@ -1078,7 +1164,11 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             next_tab_x + 10.0,
             geometry.tab_bar.y + geometry.tab_bar.height / 2.0 + 5.0,
             "+".to_owned(),
-            text_color,
+            if hovered(ChromeHit::TabBarEmpty) {
+                Color::from_rgba(theme.accent.r, theme.accent.g, theme.accent.b, 255)
+            } else {
+                text_color
+            },
             15.0,
         );
     }
@@ -1100,17 +1190,26 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         &mut list,
         geometry.loading_bar,
         0.0,
-        Color::from_rgba(80, 140, 255, 255),
+        Color::from_rgba(theme.accent.r, theme.accent.g, theme.accent.b, 255),
     );
 
     // Navigation buttons.
     let buttons = [
-        (geometry.back_button, "<"),
-        (geometry.forward_button, ">"),
-        (geometry.reload_button, "\u{21bb}"),
+        (geometry.back_button, "<", ChromeHit::Back),
+        (geometry.forward_button, ">", ChromeHit::Forward),
+        (
+            geometry.reload_button,
+            if state.security().loading {
+                "\u{00d7}"
+            } else {
+                "\u{21bb}"
+            },
+            ChromeHit::Reload,
+        ),
     ];
-    for (rect, label) in buttons {
-        push_rect(&mut list, rect, rect.height / 2.0, raised);
+    for (rect, label, hit) in buttons {
+        let fill = if hovered(hit) { hover_fill } else { raised };
+        push_rect(&mut list, rect, rect.height / 2.0, fill);
         if rect.width >= 8.0 && rect.height >= 8.0 {
             push_text(
                 &mut list,
@@ -1125,7 +1224,20 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
 
     // Address bar.
     let address = geometry.address_bar;
-    push_rect(&mut list, address, address.height / 2.0, raised);
+    let address_fill = if hovered(ChromeHit::AddressBar) {
+        hover_fill
+    } else {
+        raised
+    };
+    push_rect(&mut list, address, address.height / 2.0, address_fill);
+    if state.focus() == ChromeFocus::AddressBar && address.width > 0.0 && address.height > 0.0 {
+        list.push(browser_paint::DisplayCommand::BorderSides {
+            rect: address,
+            widths: [1.5; 4],
+            colors: [Color::from_rgba(theme.accent.r, theme.accent.g, theme.accent.b, 220); 4],
+            radii: [address.height / 2.0; 4],
+        });
+    }
     if address.width > 0.0 && address.height > 0.0 {
         let (display, color) = if !state.address_bar_text().is_empty() {
             (state.address_bar_text().to_owned(), text_color)
@@ -1240,7 +1352,7 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
             blocker.y + blocker.height / 2.0 + 4.0,
             "Block".to_owned(),
             color,
-            10.0,
+            11.0,
         );
     }
 
@@ -1872,6 +1984,55 @@ mod tests {
     }
 
     #[test]
+    fn tab_strip_overflow_reveals_active_and_stays_hittable() {
+        let mut state = UiState::new();
+        let mut ids = Vec::new();
+        for _ in 0..20 {
+            ids.push(state.open_tab(None));
+        }
+        let viewport = Size::new(480.0, 600.0);
+
+        // Active (last) tab reveals into the viewport.
+        reveal_active_tab(&mut state, viewport);
+        let rects = tab_rects(&state, viewport);
+        assert_eq!(rects.len(), 20);
+        for (_, rect) in &rects {
+            assert!(rect.width.is_finite() && rect.height.is_finite());
+            assert!(rect.width >= 48.0 && rect.height > 0.0);
+        }
+        let active = *ids.last().expect("last tab");
+        let active_rect = rects
+            .iter()
+            .find(|(id, _)| *id == active)
+            .map(|(_, rect)| *rect)
+            .expect("active rect");
+        assert!(
+            active_rect.x >= 0.0 && active_rect.right() <= viewport.width + 0.5,
+            "active tab must be visible: {active_rect:?}"
+        );
+        // Left-of-center hits the tab body (center may land on the
+        // close rect, which correctly wins there).
+        let cx = active_rect.x + active_rect.width / 4.0;
+        let cy = active_rect.y + active_rect.height / 2.0;
+        assert_eq!(
+            hit_test_chrome(&state, viewport, cx, cy),
+            Some(ChromeHit::Tab(active))
+        );
+
+        // Extreme preferred scroll clamps; revealing the first tab
+        // brings it back to the left edge.
+        state.set_tab_scroll(1.0e9);
+        assert!(state.activate_tab(ids[0]).is_ok());
+        reveal_active_tab(&mut state, viewport);
+        let first_rect = tab_rects(&state, viewport)[0].1;
+        assert!(
+            first_rect.x <= 0.5 && first_rect.x >= -first_rect.width,
+            "first tab revealed at left: {first_rect:?}"
+        );
+        assert_eq!(state.tab_scroll(), 0.0);
+    }
+
+    #[test]
     fn hit_tests_at_800x600() {
         let (state, tab_id) = state_with_one_tab(ChromeTheme::default());
         let viewport = Size::new(800.0, 600.0);
@@ -2082,6 +2243,70 @@ mod tests {
     }
 
     #[test]
+    fn hover_and_focus_states_paint_differently() {
+        let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+
+        let fill_of = |list: &browser_paint::DisplayList, target: browser_core::Rect| {
+            list.commands().iter().find_map(|c| match c {
+                browser_paint::DisplayCommand::RoundedRect { rect, color, .. }
+                    if *rect == target =>
+                {
+                    Some(*color)
+                }
+                _ => None,
+            })
+        };
+
+        let base_fill = fill_of(
+            &build_chrome_display_list(&state, viewport),
+            geometry.back_button,
+        );
+        state.set_hover(Some(ChromeHit::Back));
+        let hover_fill = fill_of(
+            &build_chrome_display_list(&state, viewport),
+            geometry.back_button,
+        );
+        assert!(base_fill.is_some() && hover_fill.is_some() && base_fill != hover_fill);
+
+        state.set_hover(None);
+        state.set_focus(ChromeFocus::AddressBar);
+        let focused = build_chrome_display_list(&state, viewport);
+        let has_ring = focused.commands().iter().any(|c| {
+            matches!(c, browser_paint::DisplayCommand::BorderSides { rect, colors, .. }
+                if *rect == geometry.address_bar && colors[0].a > 0)
+        });
+        assert!(has_ring, "focused omnibox should paint an accent ring");
+        let ring = focused.commands().iter().find_map(|c| match c {
+            browser_paint::DisplayCommand::BorderSides { rect, colors, .. }
+                if *rect == geometry.address_bar =>
+            {
+                Some(colors[0])
+            }
+            _ => None,
+        });
+        assert_eq!(
+            ring,
+            Some(Color::from_rgba(96, 165, 250, 220)),
+            "focus ring should be the theme accent"
+        );
+
+        // Active tab paints rounded top corners.
+        let tab_rect = geometry.tab_bar;
+        let has_tab_radii = focused.commands().iter().any(|c| {
+            matches!(c, browser_paint::DisplayCommand::RoundedRectRadii { rect, radii, .. }
+                if rect.y == tab_rect.y && *radii == [8.0, 8.0, 0.0, 0.0])
+        });
+        assert!(has_tab_radii, "active tab should paint rounded top corners");
+
+        state.set_focus(ChromeFocus::Page);
+        state.security_mut().loading = true;
+        let loading = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&loading, "\u{00d7}"));
+    }
+
+    #[test]
     fn loading_bar_present_only_when_loading() {
         let (mut state, _id) = state_with_one_tab(ChromeTheme::default());
         let viewport = Size::new(800.0, 600.0);
@@ -2100,7 +2325,7 @@ mod tests {
         let list = build_chrome_display_list(&state, viewport);
         assert_eq!(
             rect_color(&list, geometry.loading_bar),
-            Some(Color::from_rgba(80, 140, 255, 255))
+            Some(Color::from_rgba(96, 165, 250, 255))
         );
         assert!(has_text(&list, "Loading\u{2026}"));
     }
