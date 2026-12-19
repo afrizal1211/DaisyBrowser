@@ -27,7 +27,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::chrome::{build_chrome_display_list, chrome_geometry, hit_test_chrome, ChromeHit};
+use crate::chrome::{
+    build_chrome_display_list, chrome_geometry, hit_test_chrome, reveal_active_tab, tab_rects,
+    ChromeHit,
+};
 use crate::input::{
     ctrl_digit_tab_action, cycle_tab, daily_shortcut, devtools_shortcut, find_key_action,
     omnibox_target, shortcut_action, AddressBarEditor, AddressBarKeyOutcome, DailyShortcut,
@@ -91,20 +94,21 @@ pub trait WindowDelegate: Send {
     fn build_frame(&mut self, state: &UiState, viewport: Size) -> PageSurfaceData;
 
     /// Handles a click on the page surface at viewport coordinates.
-    fn content_click(&mut self, state: &UiState, x: f32, y: f32);
+    /// `viewport`, `x`, and `y` are logical pixels.
+    fn content_click(&mut self, state: &UiState, viewport: Size, x: f32, y: f32);
 
     /// Primary button pressed on the page. Default preserves the
     /// legacy press-to-click behavior; apps with text selection
     /// override to defer the click until release.
-    fn page_press(&mut self, state: &UiState, x: f32, y: f32) {
-        self.content_click(state, x, y);
+    fn page_press(&mut self, state: &UiState, viewport: Size, x: f32, y: f32) {
+        self.content_click(state, viewport, x, y);
     }
 
     /// Pointer dragged over the page while the primary button is held.
-    fn page_drag(&mut self, _state: &UiState, _x: f32, _y: f32) {}
+    fn page_drag(&mut self, _state: &UiState, _viewport: Size, _x: f32, _y: f32) {}
 
     /// Primary button released on the page after `page_press`.
-    fn page_release(&mut self, _state: &UiState, _x: f32, _y: f32) {}
+    fn page_release(&mut self, _state: &UiState, _viewport: Size, _x: f32, _y: f32) {}
 
     /// Handles a wheel scroll delta in pixels (positive scrolls down).
     fn scroll(&mut self, state: &UiState, delta: f32);
@@ -165,7 +169,7 @@ impl WindowDelegate for BasicDelegate {
         }
     }
 
-    fn content_click(&mut self, _state: &UiState, _x: f32, _y: f32) {
+    fn content_click(&mut self, _state: &UiState, _viewport: Size, _x: f32, _y: f32) {
         // No page content in the basic delegate.
     }
 
@@ -310,9 +314,10 @@ fn chrome_control_action(
 /// stored by the handler.
 ///
 /// `make_presenter` is called once, from `resumed`, with the created
-/// window (shared via `Arc`; see module docs) and the configured
-/// size. It must return the presenter that owns the surface/buffer
-/// for the lifetime of the loop.
+/// window (shared via `Arc`; see module docs) and its physical
+/// inner size (logical geometry is scaled at present time). It
+/// must return the presenter that owns the surface/buffer for the
+/// lifetime of the loop.
 ///
 /// # Errors
 /// Returns the first stored [`UiError`] (window creation, presenter
@@ -341,7 +346,11 @@ where
         modifiers: ModifiersState::default(),
         last_cursor: None,
         page_dragging: false,
+        scale_factor: 1.0,
         drag_tab: None,
+        revealed_active: None,
+        drag_start: None,
+        dragging: false,
         window_title: "Daisy".to_owned(),
         last_presented: None,
     };
@@ -389,27 +398,170 @@ struct WindowHandler<P> {
     editor: AddressBarEditor,
     /// Latest modifier state from `ModifiersChanged`.
     modifiers: ModifiersState,
-    /// Last known cursor position in physical pixels.
+    /// Last known cursor position in physical pixels (converted
+    /// to logical on use via `cursor_logical`).
     last_cursor: Option<(f64, f64)>,
     /// A page press is being tracked for drag selection.
     page_dragging: bool,
+    /// Window scale factor (DPI): geometry/input are logical,
+    /// presenter buffers stay physical.
+    scale_factor: f64,
     /// Last OS window title pushed (avoids resetting it every frame).
     window_title: String,
     /// Last presented display list; identical frames skip repaint.
     last_presented: Option<browser_paint::DisplayList>,
     /// Tab where the current left-button drag started.
     drag_tab: Option<TabId>,
+    /// Last active tab the strip was auto-revealed for.
+    revealed_active: Option<TabId>,
+    /// Logical cursor position where the tab drag started.
+    drag_start: Option<(f32, f32)>,
+    /// True once the drag passed the reorder threshold.
+    dragging: bool,
+}
+
+/// Sanitizes a DPI scale factor (non-finite/non-positive -> 1.0).
+fn sanitize_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Scales every command by `scale` (logical -> physical pixels
+/// for presentation; geometry/hit-testing stay logical).
+fn scale_display_list(list: &browser_paint::DisplayList, scale: f32) -> browser_paint::DisplayList {
+    use browser_paint::DisplayCommand;
+    fn scaled_rect(rect: browser_core::Rect, scale: f32) -> browser_core::Rect {
+        browser_core::Rect::new(
+            rect.x * scale,
+            rect.y * scale,
+            rect.width * scale,
+            rect.height * scale,
+        )
+    }
+    let commands = list
+        .commands()
+        .iter()
+        .map(|command| match command {
+            DisplayCommand::RoundedRect {
+                rect,
+                radius,
+                color,
+            } => DisplayCommand::RoundedRect {
+                rect: scaled_rect(*rect, scale),
+                radius: radius * scale,
+                color: *color,
+            },
+            DisplayCommand::RoundedRectRadii { rect, radii, color } => {
+                DisplayCommand::RoundedRectRadii {
+                    rect: scaled_rect(*rect, scale),
+                    radii: radii.map(|r| r * scale),
+                    color: *color,
+                }
+            }
+            DisplayCommand::BorderSides {
+                rect,
+                widths,
+                colors,
+                radii,
+            } => DisplayCommand::BorderSides {
+                rect: scaled_rect(*rect, scale),
+                widths: widths.map(|w| w * scale),
+                colors: *colors,
+                radii: radii.map(|r| r * scale),
+            },
+            DisplayCommand::BoxShadow {
+                rect,
+                radius,
+                blur,
+                color,
+            } => DisplayCommand::BoxShadow {
+                rect: scaled_rect(*rect, scale),
+                radius: radius * scale,
+                blur: blur * scale,
+                color: *color,
+            },
+            DisplayCommand::TextRun {
+                x,
+                y,
+                text,
+                color,
+                font_size,
+            } => DisplayCommand::TextRun {
+                x: x * scale,
+                y: y * scale,
+                text: text.clone(),
+                color: *color,
+                font_size: font_size * scale,
+            },
+            DisplayCommand::Image {
+                dest,
+                resource,
+                opacity,
+            } => DisplayCommand::Image {
+                dest: scaled_rect(*dest, scale),
+                resource: *resource,
+                opacity: *opacity,
+            },
+            DisplayCommand::PushClip { rect } => DisplayCommand::PushClip {
+                rect: scaled_rect(*rect, scale),
+            },
+            DisplayCommand::PopClip => DisplayCommand::PopClip,
+            #[allow(unreachable_patterns)]
+            other => other.clone(),
+        })
+        .collect();
+    browser_paint::DisplayList::from_commands(commands)
 }
 
 impl<P> WindowHandler<P> {
-    /// Current viewport size in CSS pixels (physical pixels here).
+    /// Sanitized DPI scale (falls back to 1.0).
+    fn dpi_scale(&self) -> f32 {
+        sanitize_scale(self.scale_factor) as f32
+    }
+
+    /// Current viewport size in logical (CSS) pixels: physical
+    /// inner size divided by the DPI scale factor.
     fn viewport_size(&self) -> Size {
         match &self.window {
             Some(window) => {
                 let size = window.inner_size();
-                Size::new(size.width as f32, size.height as f32)
+                let scale = self.dpi_scale();
+                Size::new(size.width as f32 / scale, size.height as f32 / scale)
             }
             None => Size::new(self.config.width as f32, self.config.height as f32),
+        }
+    }
+
+    /// Last cursor position converted to logical pixels.
+    fn cursor_logical(&self) -> Option<(f32, f32)> {
+        let scale = self.dpi_scale() as f64;
+        self.last_cursor
+            .map(|(x, y)| ((x / scale) as f32, (y / scale) as f32))
+    }
+
+    /// Recomputes hover from the current cursor position, keeping
+    /// only hits the chrome actually paints a hover state for.
+    fn refresh_hover(&mut self) {
+        let hit = match self.cursor_logical() {
+            Some((x, y)) => match hit_test_chrome(&self.state, self.viewport_size(), x, y) {
+                Some(
+                    h @ (ChromeHit::Back
+                    | ChromeHit::Forward
+                    | ChromeHit::Reload
+                    | ChromeHit::AddressBar
+                    | ChromeHit::Tab(_)
+                    | ChromeHit::TabClose(_)
+                    | ChromeHit::TabBarEmpty),
+                ) => Some(h),
+                _ => None,
+            },
+            None => None,
+        };
+        if hit != self.state.hover() {
+            self.state.set_hover(hit);
         }
     }
 
@@ -425,7 +577,8 @@ impl<P> WindowHandler<P> {
     /// they go straight to the delegate's page-click hook.
     fn apply_action(&mut self, action: UiAction) {
         if let UiAction::ContentClick { x, y } = action {
-            self.delegate.content_click(&self.state, x, y);
+            let viewport = self.viewport_size();
+            self.delegate.content_click(&self.state, viewport, x, y);
             return;
         }
         match &action {
@@ -442,15 +595,30 @@ impl<P> WindowHandler<P> {
             UiAction::CloseTab { tab } => {
                 let _ = self.state.close_tab(*tab);
                 self.state.sync_address_bar_to_active();
+                if self.state.focus() == ChromeFocus::AddressBar {
+                    let text = self.state.address_bar_text().to_owned();
+                    self.editor.set_text(&text);
+                }
+                if self.drag_tab == Some(*tab) {
+                    self.cancel_tab_drag();
+                }
             }
             UiAction::ActivateTab { tab } => {
                 let _ = self.state.activate_tab(*tab);
                 self.state.sync_address_bar_to_active();
+                // Keep the editor buffer in step with the newly
+                // active tab (Ctrl+Tab/Ctrl+digit while editing
+                // must not write the old tab's text back).
+                if self.state.focus() == ChromeFocus::AddressBar {
+                    let text = self.state.address_bar_text().to_owned();
+                    self.editor.set_text(&text);
+                }
             }
             UiAction::SetBackend { backend } => self.state.set_backend(*backend),
             UiAction::ToggleTheme => self.state.toggle_theme(),
             _ => {}
         }
+        self.refresh_hover();
         self.delegate.action(&mut self.state, &action);
         match self.transport.dispatch(&action) {
             Ok(()) => {}
@@ -555,17 +723,92 @@ impl<P> WindowHandler<P> {
         }
     }
 
-    /// Finishes a tab drag: with no reorder action available, the
-    /// closest existing action is activating the tab under the cursor.
+    /// Advances an in-progress tab drag: beyond the threshold the
+    /// dragged tab reorders live under the cursor (insertion
+    /// indicator painted from state); near the strip edges the
+    /// strip auto-scrolls one step per move event.
+    fn update_tab_drag(&mut self, x: f32, y: f32) {
+        let Some(source) = self.drag_tab else {
+            return;
+        };
+        let Some((start_x, _)) = self.drag_start else {
+            return;
+        };
+        if !self.dragging {
+            if (x - start_x).abs() <= 6.0 {
+                return;
+            }
+            self.dragging = true;
+        }
+        let viewport = self.viewport_size();
+        // Reorder only while the pointer is over the tab strip
+        // vertically; leaving it pauses (state kept for return).
+        if y > chrome_geometry(&self.state, viewport).tab_bar.height {
+            return;
+        }
+        if x < 24.0 {
+            let next = self.state.tab_scroll() - 32.0;
+            self.state.set_tab_scroll(next);
+        } else if x > viewport.width - 24.0 {
+            let next = self.state.tab_scroll() + 32.0;
+            self.state.set_tab_scroll(next);
+        }
+        let Some(from) = self.state.tab_index(source) else {
+            self.drag_tab = None;
+            self.dragging = false;
+            self.drag_start = None;
+            self.state.set_drag_insert(None);
+            return;
+        };
+        let rects = tab_rects(&self.state, viewport);
+        let mut insert = rects.len();
+        for (index, (_, rect)) in rects.iter().enumerate() {
+            if x < rect.x + rect.width / 2.0 {
+                insert = index;
+                break;
+            }
+        }
+        let target = if insert > from { insert - 1 } else { insert };
+        if target != from {
+            let _ = self.state.move_tab(source, target);
+        }
+        // Indicator boundary in post-move coordinates: left edge
+        // of the target slot when moving left, right edge (next
+        // slot) when moving right.
+        let boundary = if target > from { target + 1 } else { target };
+        self.state.set_drag_insert(Some(boundary));
+        self.request_redraw();
+    }
+
+    /// Clears any in-progress tab drag (cancel paths: pointer left,
+    /// resize, dragged tab closed). Order changes already applied
+    /// live stay applied.
+    fn cancel_tab_drag(&mut self) {
+        self.drag_tab = None;
+        self.drag_start = None;
+        self.dragging = false;
+        self.state.set_drag_insert(None);
+    }
+
+    /// Finishes a tab drag on release. Beyond the threshold the
+    /// live reorder already applied; below it, activates the tab
+    /// under the cursor (legacy click semantics).
     fn finish_tab_drag(&mut self) {
         let Some(source) = self.drag_tab.take() else {
             return;
         };
-        let Some((x, y)) = self.last_cursor else {
+        let was_dragging = self.dragging;
+        self.dragging = false;
+        self.drag_start = None;
+        self.state.set_drag_insert(None);
+        if was_dragging {
+            return;
+        }
+        let Some((x, y)) = self.cursor_logical() else {
             return;
         };
         let viewport = self.viewport_size();
-        let target = match hit_test_chrome(&self.state, viewport, x as f32, y as f32) {
+        let target = match hit_test_chrome(&self.state, viewport, x, y) {
             Some(ChromeHit::Tab(target)) => target,
             _ => return,
         };
@@ -592,12 +835,12 @@ impl<P> WindowHandler<P> {
 
     /// Middle-click closes a tab or opens a suggestion in a new tab.
     fn handle_middle_click(&mut self) {
-        let (x, y) = match self.last_cursor {
+        let (x, y) = match self.cursor_logical() {
             Some(position) => position,
             None => return,
         };
         let viewport = self.viewport_size();
-        match hit_test_chrome(&self.state, viewport, x as f32, y as f32) {
+        match hit_test_chrome(&self.state, viewport, x, y) {
             Some(ChromeHit::Tab(tab)) | Some(ChromeHit::TabClose(tab)) => {
                 self.apply_action(UiAction::CloseTab { tab })
             }
@@ -663,6 +906,11 @@ impl<P> WindowHandler<P> {
         }
 
         if key_str == "Escape" && !ctrl && !alt {
+            if self.dragging {
+                self.cancel_tab_drag();
+                self.request_redraw();
+                return;
+            }
             if self.state.security().loading {
                 self.apply_action(UiAction::Stop);
             }
@@ -723,13 +971,13 @@ impl<P> WindowHandler<P> {
 
     /// Routes the last cursor position through chrome hit testing.
     fn handle_left_click(&mut self) {
-        let (x, y) = match self.last_cursor {
+        let (x, y) = match self.cursor_logical() {
             Some(position) => position,
             None => return,
         };
         let viewport = self.viewport_size();
         self.drag_tab = None;
-        match hit_test_chrome(&self.state, viewport, x as f32, y as f32) {
+        match hit_test_chrome(&self.state, viewport, x, y) {
             Some(ChromeHit::AddressBar) => {
                 self.state.set_focus(ChromeFocus::AddressBar);
                 let text = self.state.address_bar_text().to_owned();
@@ -745,12 +993,14 @@ impl<P> WindowHandler<P> {
             }
             Some(ChromeHit::Tab(tab)) => {
                 self.drag_tab = Some(tab);
+                self.drag_start = Some((x, y));
+                self.dragging = false;
                 self.apply_action(UiAction::ActivateTab { tab });
             }
             Some(ChromeHit::Page) => {
                 self.state.set_focus(ChromeFocus::Page);
                 self.page_dragging = true;
-                self.delegate.page_press(&self.state, x as f32, y as f32);
+                self.delegate.page_press(&self.state, viewport, x, y);
             }
             Some(ChromeHit::SecurityStatus) => self.toggle_tls_info(),
             Some(ChromeHit::TabBarEmpty) => {
@@ -760,7 +1010,7 @@ impl<P> WindowHandler<P> {
             Some(ChromeHit::HistoryDrawer) => {
                 let geometry = chrome_geometry(&self.state, viewport);
                 let drawer = geometry.history_drawer;
-                let index = ((y as f32 - drawer.y - crate::chrome::HISTORY_ROWS_TOP)
+                let index = ((y - drawer.y - crate::chrome::HISTORY_ROWS_TOP)
                     / crate::chrome::HISTORY_ROW_HEIGHT) as i32;
                 if index >= 0 {
                     if let Some((_, url)) =
@@ -774,7 +1024,7 @@ impl<P> WindowHandler<P> {
             Some(ChromeHit::BookmarkBar) => {
                 let geometry = chrome_geometry(&self.state, viewport);
                 let bar = geometry.bookmark_bar;
-                let index = ((y as f32 - bar.y - crate::chrome::BOOKMARK_BAR_HEIGHT)
+                let index = ((y - bar.y - crate::chrome::BOOKMARK_BAR_HEIGHT)
                     / crate::chrome::BOOKMARK_ROW_HEIGHT) as i32;
                 if index >= 0 {
                     if let Some((_, url)) = self
@@ -813,6 +1063,7 @@ where
         let attributes = with_desktop_app_id(Window::default_attributes())
             .with_title(self.config.title.clone())
             .with_inner_size(LogicalSize::new(self.config.width, self.config.height))
+            .with_min_inner_size(LogicalSize::new(480.0, 320.0))
             .with_transparent(self.config.transparent);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => window,
@@ -835,7 +1086,9 @@ where
                 return;
             }
         };
-        match factory(window, self.config.width, self.config.height) {
+        self.scale_factor = sanitize_scale(window.scale_factor());
+        let physical = window.inner_size();
+        match factory(window, physical.width, physical.height) {
             Ok(presenter) => {
                 self.presenter = Some(presenter);
             }
@@ -857,6 +1110,8 @@ where
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                self.last_presented = None;
+                self.cancel_tab_drag();
                 let mut failed = false;
                 if let Some(presenter) = &self.presenter {
                     match presenter.resize(size.width, size.height) {
@@ -870,6 +1125,10 @@ where
                 if failed {
                     event_loop.exit();
                 } else {
+                    let viewport = self.viewport_size();
+                    reveal_active_tab(&mut self.state, viewport);
+                    self.revealed_active = self.state.active_tab_id();
+                    self.refresh_hover();
                     self.request_redraw();
                 }
             }
@@ -891,6 +1150,10 @@ where
                     }
                 }
                 let viewport = self.viewport_size();
+                if self.state.active_tab_id() != self.revealed_active {
+                    reveal_active_tab(&mut self.state, viewport);
+                    self.revealed_active = self.state.active_tab_id();
+                }
                 let frame = self.delegate.build_frame(&self.state, viewport);
                 let unchanged = self.last_presented.as_ref() == Some(&frame.display_list);
                 if !unchanged {
@@ -898,7 +1161,20 @@ where
                 }
                 if !unchanged {
                     if let Some(presenter) = &self.presenter {
-                        if let Err(err) = presenter.present(&frame) {
+                        let scale = self.dpi_scale();
+                        let scaled_owner;
+                        let present_frame = if (scale - 1.0).abs() > f32::EPSILON {
+                            scaled_owner = PageSurfaceData {
+                                tab: frame.tab,
+                                scroll: frame.scroll,
+                                images: frame.images.clone(),
+                                display_list: scale_display_list(&frame.display_list, scale),
+                            };
+                            &scaled_owner
+                        } else {
+                            &frame
+                        };
+                        if let Err(err) = presenter.present(present_frame) {
                             self.error = Some(err);
                             event_loop.exit();
                         }
@@ -918,9 +1194,29 @@ where
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor = Some((position.x, position.y));
+                let before = self.state.hover();
+                self.refresh_hover();
+                if self.drag_tab.is_some() {
+                    if let Some((lx, ly)) = self.cursor_logical() {
+                        self.update_tab_drag(lx, ly);
+                    }
+                }
                 if self.page_dragging {
-                    self.delegate
-                        .page_drag(&self.state, position.x as f32, position.y as f32);
+                    if let Some((lx, ly)) = self.cursor_logical() {
+                        let viewport = self.viewport_size();
+                        self.delegate.page_drag(&self.state, viewport, lx, ly);
+                    }
+                }
+                if self.state.hover() != before {
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.last_cursor = None;
+                self.cancel_tab_drag();
+                self.page_dragging = false;
+                if self.state.hover().is_some() {
+                    self.state.set_hover(None);
                     self.request_redraw();
                 }
             }
@@ -941,8 +1237,10 @@ where
             } => {
                 if self.page_dragging {
                     self.page_dragging = false;
-                    let (x, y) = self.last_cursor.unwrap_or((0.0, 0.0));
-                    self.delegate.page_release(&self.state, x as f32, y as f32);
+                    if let Some((lx, ly)) = self.cursor_logical() {
+                        let viewport = self.viewport_size();
+                        self.delegate.page_release(&self.state, viewport, lx, ly);
+                    }
                 }
                 self.finish_tab_drag();
                 self.request_redraw();
@@ -962,13 +1260,44 @@ where
                 // up, so the offset delta passed on is negated.
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 40.0,
-                    MouseScrollDelta::PixelDelta(position) => position.y as f32,
+                    MouseScrollDelta::PixelDelta(position) => position.y as f32 / self.dpi_scale(),
                 };
-                self.delegate.scroll(&self.state, -dy);
+                let over_tabs = self.cursor_logical().is_some_and(|(x, y)| {
+                    matches!(
+                        hit_test_chrome(&self.state, self.viewport_size(), x, y),
+                        Some(ChromeHit::Tab(_)) | Some(ChromeHit::TabBarEmpty)
+                    )
+                });
+                if over_tabs {
+                    let next = self.state.tab_scroll() - dy;
+                    self.state.set_tab_scroll(next);
+                } else {
+                    self.delegate.scroll(&self.state, -dy);
+                }
                 self.request_redraw();
             }
-            WindowEvent::ScaleFactorChanged { .. } => {
-                // A Resized event with the new inner size follows.
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                let logical = self.viewport_size();
+                let new_scale = sanitize_scale(scale_factor);
+                self.scale_factor = new_scale;
+                let width = (logical.width as f64 * new_scale).round().max(1.0) as u32;
+                let height = (logical.height as f64 * new_scale).round().max(1.0) as u32;
+                let _ = inner_size_writer
+                    .request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+                if let Some(presenter) = &self.presenter {
+                    if let Err(err) = presenter.resize(width, height) {
+                        self.error = Some(err);
+                        event_loop.exit();
+                    }
+                }
+                // Logical frames stay identical across scale changes;
+                // drop the present cache so the new physical buffer
+                // is repainted at the new scale.
+                self.last_presented = None;
+                self.refresh_hover();
                 self.request_redraw();
             }
             _ => {}
@@ -1022,7 +1351,11 @@ mod tests {
             modifiers: ModifiersState::default(),
             last_cursor: None,
             page_dragging: false,
+            scale_factor: 1.0,
             drag_tab: None,
+            revealed_active: None,
+            drag_start: None,
+            dragging: false,
             window_title: "Daisy".to_owned(),
             last_presented: None,
         };
@@ -1236,8 +1569,120 @@ mod tests {
     }
 
     #[test]
+    fn dpi_scale_sanitizes_and_display_list_scales() {
+        assert_eq!(sanitize_scale(1.5), 1.5);
+        assert_eq!(sanitize_scale(0.0), 1.0);
+        assert_eq!(sanitize_scale(f64::NAN), 1.0);
+        assert_eq!(sanitize_scale(-2.0), 1.0);
+
+        use browser_paint::DisplayCommand;
+        let color = browser_core::Color::from_rgba(1, 2, 3, 255);
+        let list = browser_paint::DisplayList::from_commands(vec![
+            DisplayCommand::RoundedRect {
+                rect: browser_core::Rect::new(10.0, 20.0, 30.0, 40.0),
+                radius: 4.0,
+                color,
+            },
+            DisplayCommand::RoundedRectRadii {
+                rect: browser_core::Rect::new(0.0, 0.0, 10.0, 10.0),
+                radii: [1.0, 2.0, 3.0, 4.0],
+                color,
+            },
+            DisplayCommand::BorderSides {
+                rect: browser_core::Rect::new(5.0, 5.0, 20.0, 20.0),
+                widths: [1.0, 2.0, 1.0, 2.0],
+                colors: [color; 4],
+                radii: [2.0; 4],
+            },
+            DisplayCommand::BoxShadow {
+                rect: browser_core::Rect::new(0.0, 0.0, 8.0, 8.0),
+                radius: 2.0,
+                blur: 6.0,
+                color,
+            },
+            DisplayCommand::TextRun {
+                x: 7.0,
+                y: 9.0,
+                text: "hi".to_owned(),
+                color,
+                font_size: 16.0,
+            },
+            DisplayCommand::Image {
+                dest: browser_core::Rect::new(1.0, 2.0, 3.0, 4.0),
+                resource: browser_core::ResourceId::new(7),
+                opacity: 0.5,
+            },
+            DisplayCommand::PushClip {
+                rect: browser_core::Rect::new(0.0, 0.0, 100.0, 50.0),
+            },
+            DisplayCommand::PopClip,
+        ]);
+        let scaled = scale_display_list(&list, 2.0);
+        let cmds = scaled.commands();
+        assert_eq!(
+            cmds[0],
+            DisplayCommand::RoundedRect {
+                rect: browser_core::Rect::new(20.0, 40.0, 60.0, 80.0),
+                radius: 8.0,
+                color,
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            DisplayCommand::RoundedRectRadii {
+                rect: browser_core::Rect::new(0.0, 0.0, 20.0, 20.0),
+                radii: [2.0, 4.0, 6.0, 8.0],
+                color,
+            }
+        );
+        assert_eq!(
+            cmds[2],
+            DisplayCommand::BorderSides {
+                rect: browser_core::Rect::new(10.0, 10.0, 40.0, 40.0),
+                widths: [2.0, 4.0, 2.0, 4.0],
+                colors: [color; 4],
+                radii: [4.0; 4],
+            }
+        );
+        assert_eq!(
+            cmds[3],
+            DisplayCommand::BoxShadow {
+                rect: browser_core::Rect::new(0.0, 0.0, 16.0, 16.0),
+                radius: 4.0,
+                blur: 12.0,
+                color,
+            }
+        );
+        assert_eq!(
+            cmds[4],
+            DisplayCommand::TextRun {
+                x: 14.0,
+                y: 18.0,
+                text: "hi".to_owned(),
+                color,
+                font_size: 32.0,
+            }
+        );
+        assert_eq!(
+            cmds[5],
+            DisplayCommand::Image {
+                dest: browser_core::Rect::new(2.0, 4.0, 6.0, 8.0),
+                resource: browser_core::ResourceId::new(7),
+                opacity: 0.5,
+            }
+        );
+        assert_eq!(
+            cmds[6],
+            DisplayCommand::PushClip {
+                rect: browser_core::Rect::new(0.0, 0.0, 200.0, 100.0),
+            }
+        );
+        assert_eq!(cmds[7], DisplayCommand::PopClip);
+    }
+
+    #[test]
     fn desktop_app_id_is_stable() {
-        assert_eq!(DESKTOP_APP_ID, "com.afrizal1211.Browser");
+        assert_eq!(DESKTOP_APP_ID, "com.afrizal1211.Daisy");
     }
 
     #[test]
@@ -1371,6 +1816,57 @@ mod tests {
             vec![UiAction::ActivateTab { tab: second }]
         );
         assert_eq!(handler.drag_tab, None);
+    }
+
+    #[test]
+    fn tab_drag_past_threshold_reorders_without_activation() {
+        let mut state = UiState::new();
+        let first = state.open_tab(None);
+        let second = state.open_tab(None);
+        let third = state.open_tab(None);
+        assert!(state.activate_tab(first).is_ok());
+        let (mut handler, transport) = test_handler(state, 800, 600);
+        let viewport = Size::new(800.0, 600.0);
+        let rects = crate::chrome::tab_rects(&handler.state, viewport);
+        let center =
+            |rect: browser_core::Rect| (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let (fx, fy) = center(rects[0].1);
+        handler.last_cursor = Some((fx as f64, fy as f64));
+        handler.handle_left_click();
+        // Press activated the first tab (existing behavior).
+        assert_eq!(handler.state.active_tab_id(), Some(first));
+        let actions_after_press = transport.actions().len();
+
+        // Sub-threshold move: no reorder yet.
+        handler.update_tab_drag(fx + 3.0, fy);
+        assert_eq!(
+            handler.state.tabs().map(|t| t.id).collect::<Vec<_>>(),
+            vec![first, second, third]
+        );
+        assert!(!handler.dragging);
+
+        // Drag to the third tab's center: first tab moves to the end.
+        let (tx, ty) = center(rects[2].1);
+        handler.last_cursor = Some((tx as f64, ty as f64));
+        handler.update_tab_drag(tx, ty);
+        assert!(handler.dragging);
+        assert_eq!(
+            handler.state.tabs().map(|t| t.id).collect::<Vec<_>>(),
+            vec![second, third, first]
+        );
+        assert_eq!(handler.state.active_tab_id(), Some(first));
+        assert_eq!(handler.state.drag_insert(), Some(3));
+
+        // Release after a real drag: no extra activation dispatch,
+        // drag state cleared, identity/order preserved.
+        handler.finish_tab_drag();
+        assert_eq!(transport.actions().len(), actions_after_press);
+        assert_eq!(handler.drag_tab, None);
+        assert_eq!(handler.state.drag_insert(), None);
+        assert_eq!(
+            handler.state.tabs().map(|t| t.id).collect::<Vec<_>>(),
+            vec![second, third, first]
+        );
     }
 
     #[test]

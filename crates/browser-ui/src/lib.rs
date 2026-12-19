@@ -229,6 +229,11 @@ pub struct TabSummary {
     pub loading: bool,
     /// Favicon resource, when decoded.
     pub favicon: Option<ResourceId>,
+    /// Last load failed for this tab (error panel state follows
+    /// the active tab; background failures never paint globally).
+    pub crashed: bool,
+    /// Last load error message for this tab, when crashed.
+    pub load_error: Option<String>,
 }
 
 /// Security and privacy indicators for the active tab.
@@ -552,6 +557,14 @@ pub enum UiAction {
 #[derive(Clone, Debug)]
 pub struct UiState {
     tabs: BTreeMap<TabId, TabSummary>,
+    /// Visual tab order: every open tab exactly once. Identity
+    /// stays `TabId`; position lives only here.
+    tab_order: Vec<TabId>,
+    /// Preferred tab-strip scroll offset (logical px, >= 0);
+    /// geometry clamps it and reveals the active tab.
+    tab_scroll: f32,
+    /// Drag insertion index while reordering (paint indicator).
+    drag_insert: Option<usize>,
     active_tab: Option<TabId>,
     address_bar_text: String,
     focus: ChromeFocus,
@@ -562,6 +575,7 @@ pub struct UiState {
     security: SecurityState,
     daily: DailyState,
     next_tab_id: u64,
+    hover: Option<ChromeHit>,
 }
 
 impl Default for UiState {
@@ -576,6 +590,9 @@ impl UiState {
     pub fn new() -> Self {
         Self {
             tabs: BTreeMap::new(),
+            tab_order: Vec::new(),
+            tab_scroll: 0.0,
+            drag_insert: None,
             active_tab: None,
             address_bar_text: String::new(),
             focus: ChromeFocus::None,
@@ -586,6 +603,7 @@ impl UiState {
             security: SecurityState::default(),
             daily: DailyState::default(),
             next_tab_id: 1,
+            hover: None,
         }
     }
 
@@ -627,6 +645,9 @@ impl UiState {
     pub fn add_tab(&mut self, summary: TabSummary) {
         let id = summary.id;
         self.tabs.insert(id, summary);
+        if !self.tab_order.contains(&id) {
+            self.tab_order.push(id);
+        }
         if self.active_tab.is_none() {
             self.active_tab = Some(id);
         }
@@ -641,13 +662,15 @@ impl UiState {
             url,
             loading: false,
             favicon: None,
+            crashed: false,
+            load_error: None,
         });
         self.active_tab = Some(id);
         id
     }
 
     /// Removes a tab. Returns the newly active tab when the closed tab
-    /// was active (next tab in id order, else previous).
+    /// was active (next tab in visual order, else previous).
     ///
     /// # Errors
     /// Returns [`UiError::TabNotFound`] for unknown tabs.
@@ -655,13 +678,20 @@ impl UiState {
         if self.tabs.remove(&id).is_none() {
             return Err(UiError::TabNotFound(id));
         }
+        let position = self.tab_order.iter().position(|entry| *entry == id);
+        if let Some(position) = position {
+            self.tab_order.remove(position);
+        }
         if self.active_tab == Some(id) {
-            let replacement = self
-                .tabs
-                .keys()
-                .find(|key| **key > id)
-                .copied()
-                .or_else(|| self.tabs.keys().next_back().copied());
+            let replacement = match position {
+                // Successor now sits at the same index.
+                Some(index) => self
+                    .tab_order
+                    .get(index)
+                    .copied()
+                    .or_else(|| self.tab_order.last().copied()),
+                None => self.tab_order.last().copied(),
+            };
             self.active_tab = replacement;
         }
         Ok(self.active_tab)
@@ -720,9 +750,89 @@ impl UiState {
         self.active_tab
     }
 
-    /// All tab summaries in id order.
+    /// All tab summaries in visual order.
     pub fn tabs(&self) -> impl Iterator<Item = &TabSummary> {
-        self.tabs.values()
+        self.tab_order.iter().filter_map(|id| self.tabs.get(id))
+    }
+
+    /// One tab summary by id.
+    #[must_use]
+    pub fn tab(&self, id: TabId) -> Option<&TabSummary> {
+        self.tabs.get(&id)
+    }
+
+    /// Visual index of a tab, when open.
+    #[must_use]
+    pub fn tab_index(&self, id: TabId) -> Option<usize> {
+        self.tab_order.iter().position(|entry| *entry == id)
+    }
+
+    /// Tab id at a visual index, when in range.
+    #[must_use]
+    pub fn tab_at(&self, index: usize) -> Option<TabId> {
+        self.tab_order.get(index).copied()
+    }
+
+    /// Moves a tab to a new visual index (clamped to the end).
+    /// Identity and all per-tab state are preserved.
+    ///
+    /// # Errors
+    /// Returns [`UiError::TabNotFound`] for unknown tabs.
+    pub fn move_tab(&mut self, id: TabId, index: usize) -> Result<(), UiError> {
+        let Some(from) = self.tab_order.iter().position(|entry| *entry == id) else {
+            return Err(UiError::TabNotFound(id));
+        };
+        if from == index {
+            return Ok(());
+        }
+        self.tab_order.remove(from);
+        let target = index.min(self.tab_order.len());
+        self.tab_order.insert(target, id);
+        Ok(())
+    }
+
+    /// Preferred tab-strip scroll offset in logical pixels.
+    #[must_use]
+    pub fn tab_scroll(&self) -> f32 {
+        self.tab_scroll
+    }
+
+    /// Sets the preferred tab-strip scroll offset (geometry clamps
+    /// it to the scrollable range and reveals the active tab).
+    pub fn set_tab_scroll(&mut self, offset: f32) {
+        self.tab_scroll = if offset.is_finite() && offset > 0.0 {
+            offset
+        } else {
+            0.0
+        };
+    }
+
+    /// Current drag insertion index for the reorder indicator.
+    #[must_use]
+    pub const fn drag_insert(&self) -> Option<usize> {
+        self.drag_insert
+    }
+
+    /// Sets or clears the drag insertion index.
+    pub fn set_drag_insert(&mut self, index: Option<usize>) {
+        self.drag_insert = index;
+    }
+
+    /// Records a tab's crash/error state (per-tab; the displayed
+    /// tab's security indicators mirror it on activation).
+    pub fn set_tab_crash(&mut self, id: TabId, crashed: bool, error: Option<String>) {
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.crashed = crashed;
+            tab.load_error = if crashed { error } else { None };
+        }
+    }
+
+    /// Records a tab's loading flag (per-tab, mirrors the active
+    /// tab's security loading state onto activation).
+    pub fn set_tab_loading(&mut self, id: TabId, loading: bool) {
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.loading = loading;
+        }
     }
 
     /// Number of open tabs.
@@ -752,6 +862,18 @@ impl UiState {
     #[must_use]
     pub const fn focus(&self) -> ChromeFocus {
         self.focus
+    }
+
+    /// Currently hovered chrome hit, when the pointer is over chrome.
+    #[must_use]
+    pub const fn hover(&self) -> Option<ChromeHit> {
+        self.hover
+    }
+
+    /// Records the hovered chrome hit (paint feedback only; never
+    /// affects actions).
+    pub fn set_hover(&mut self, hover: Option<ChromeHit>) {
+        self.hover = hover;
     }
 
     /// Moves focus.
@@ -972,6 +1094,61 @@ mod tests {
         assert_eq!(state.close_tab(first).ok().flatten(), Some(second));
         assert_eq!(state.active_tab_id(), Some(second));
         assert!(state.close_tab(TabId::new(999)).is_err());
+    }
+
+    #[test]
+    fn tab_order_is_explicit_visual_order() {
+        let mut state = UiState::new();
+        let a = state.open_tab(None);
+        let b = state.open_tab(None);
+        let c = state.open_tab(None);
+        let ids = |s: &UiState| s.tabs().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(&state), vec![a, b, c]);
+
+        // Reorder: c to front, then full reverse via moves.
+        assert!(state.move_tab(c, 0).is_ok());
+        assert_eq!(ids(&state), vec![c, a, b]);
+        assert_eq!(state.tab_index(a), Some(1));
+        assert_eq!(state.tab_at(0), Some(c));
+        assert!(state.move_tab(TabId::new(999), 0).is_err());
+        // Clamped index lands at the end; same-index is a no-op.
+        assert!(state.move_tab(c, 999).is_ok());
+        assert_eq!(ids(&state), vec![a, b, c]);
+        assert!(state.move_tab(c, 2).is_ok());
+        assert_eq!(ids(&state), vec![a, b, c]);
+
+        // Close replacement follows VISUAL order, not id order:
+        // order [c, b, a] after two moves; closing visual-first c
+        // must activate visual successor b (id rule would pick a).
+        assert!(state.move_tab(c, 0).is_ok());
+        assert!(state.move_tab(a, 2).is_ok());
+        assert_eq!(ids(&state), vec![c, b, a]);
+        assert!(state.activate_tab(c).is_ok());
+        assert_eq!(state.close_tab(c).ok().flatten(), Some(b));
+        // Closing the visual last tab activates its predecessor.
+        assert!(state.activate_tab(a).is_ok());
+        assert_eq!(state.close_tab(a).ok().flatten(), Some(b));
+        assert_eq!(state.tab_count(), 1);
+
+        // Duplicate add does not duplicate the order entry.
+        let solo = state.open_tab(None);
+        let before = ids(&state);
+        state.add_tab(TabSummary {
+            id: solo,
+            title: "again".to_owned(),
+            url: None,
+            loading: false,
+            favicon: None,
+            crashed: false,
+            load_error: None,
+        });
+        assert_eq!(ids(&state), before);
+
+        // Per-tab loading flag round-trips.
+        state.set_tab_loading(solo, true);
+        assert!(state.tab(solo).is_some_and(|t| t.loading));
+        state.set_tab_loading(solo, false);
+        assert!(state.tab(solo).is_some_and(|t| !t.loading));
     }
 
     #[test]
