@@ -203,7 +203,7 @@ impl<B: StorageBackend> StorageStore for JsonStore<B> {
 mod tests {
     use super::*;
     use crate::mock::{MockStorage, MockStorageBackend};
-    use crate::InMemoryStorage;
+    use crate::{InMemoryStorage, StoredTabGroup};
     use browser_core::Url;
 
     fn sample_url(text: &str) -> Option<Url> {
@@ -416,9 +416,35 @@ mod tests {
         let session = StoredSession {
             open_urls: vec!["https://example.com/".to_owned()],
             active_index: 0,
+            tab_groups: vec![StoredTabGroup {
+                id: 7,
+                name: "Work".to_owned(),
+                color: "blue".to_owned(),
+                collapsed: true,
+            }],
+            tab_group_ids: vec![Some(7)],
         };
         assert!(store.save_session(&session).is_ok());
         assert_eq!(store.load_session().ok().flatten(), Some(session));
+    }
+
+    #[test]
+    fn session_v1_payload_without_groups_loads_with_defaults() {
+        // Pre-group v1 payloads must read with empty group state.
+        let loaded: StoredSession =
+            serde_json::from_str(r#"{"open_urls":["https://example.com/"],"active_index":0}"#)
+                .expect("v1 session payload");
+        assert_eq!(loaded.open_urls, vec!["https://example.com/".to_owned()]);
+        assert!(loaded.tab_groups.is_empty());
+        assert!(loaded.tab_group_ids.is_empty());
+        // Explicit group data round-trips through the DTO.
+        let with_groups: StoredSession = serde_json::from_str(
+            r#"{"open_urls":["https://example.com/"],"active_index":0,"tab_groups":[{"id":3,"name":"W","color":"red","collapsed":true}],"tab_group_ids":[3]}"#,
+        )
+        .expect("grouped session payload");
+        assert_eq!(with_groups.tab_group_ids, vec![Some(3)]);
+        assert_eq!(with_groups.tab_groups[0].color, "red");
+        assert!(with_groups.tab_groups[0].collapsed);
     }
 
     #[test]

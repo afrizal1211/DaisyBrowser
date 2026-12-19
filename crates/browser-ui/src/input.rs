@@ -368,6 +368,9 @@ pub fn shortcut_action(shortcut: UiShortcut, active_tab: Option<TabId>) -> Optio
         UiShortcut::GoBack => Some(UiAction::GoBack),
         UiShortcut::GoForward => Some(UiAction::GoForward),
         UiShortcut::TogglePrivate => Some(UiAction::TogglePrivate),
+        UiShortcut::ToggleVerticalTabs => Some(UiAction::ToggleVerticalTabs),
+        UiShortcut::ToggleSplitView => Some(UiAction::ToggleSplitView),
+        UiShortcut::SwapSplitPanes => Some(UiAction::SwapSplitPanes),
         UiShortcut::FocusAddressBar | UiShortcut::NextTab | UiShortcut::PreviousTab => None,
     }
 }

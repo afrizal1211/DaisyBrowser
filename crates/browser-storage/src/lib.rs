@@ -381,13 +381,42 @@ impl From<StoredPreferences> for UiPreferences {
     }
 }
 
+/// One persisted tab group (plain data; the UI maps ids/colors).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StoredTabGroup {
+    /// Persisted group id (unique within the session payload).
+    #[serde(default)]
+    pub id: u64,
+    /// Display name.
+    #[serde(default)]
+    pub name: String,
+    /// Color token name (`GroupColor::as_str` vocabulary).
+    #[serde(default)]
+    pub color: String,
+    /// Collapsed state.
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
 /// Persisted session DTO: URLs open at shutdown, in tab order.
+///
+/// Group fields are additive `#[serde(default)]` fields: v1
+/// payloads written before groups existed load with empty group
+/// state, and the schema version stays 1 (no bump needed).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredSession {
     /// Open tab URLs in order.
     pub open_urls: Vec<String>,
     /// Index of the active tab (clamped to range on restore).
     pub active_index: usize,
+    /// Groups that have at least one persisted member.
+    #[serde(default)]
+    pub tab_groups: Vec<StoredTabGroup>,
+    /// Group id per `open_urls` entry (`None` = ungrouped).
+    /// Private tabs never appear here: persist filters them
+    /// before membership is recorded.
+    #[serde(default)]
+    pub tab_group_ids: Vec<Option<u64>>,
 }
 
 /// Pluggable storage backend. Object-safe.

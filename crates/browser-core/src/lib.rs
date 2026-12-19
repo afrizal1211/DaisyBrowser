@@ -72,6 +72,67 @@ macro_rules! id_type {
 }
 
 id_type!(TabId, "Identifier of a browser tab.");
+id_type!(TabGroupId, "Identifier of a tab group.");
+
+/// Color token for a tab group (closed set; serialized by name).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum GroupColor {
+    /// Neutral gray.
+    #[default]
+    Gray,
+    /// Blue.
+    Blue,
+    /// Red.
+    Red,
+    /// Yellow.
+    Yellow,
+    /// Green.
+    Green,
+    /// Pink.
+    Pink,
+    /// Purple.
+    Purple,
+    /// Cyan.
+    Cyan,
+}
+
+impl GroupColor {
+    /// All color tokens in declaration order.
+    pub const ALL: [Self; 8] = [
+        Self::Gray,
+        Self::Blue,
+        Self::Red,
+        Self::Yellow,
+        Self::Green,
+        Self::Pink,
+        Self::Purple,
+        Self::Cyan,
+    ];
+
+    /// Stable serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gray => "gray",
+            Self::Blue => "blue",
+            Self::Red => "red",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Pink => "pink",
+            Self::Purple => "purple",
+            Self::Cyan => "cyan",
+        }
+    }
+
+    /// Parses a serialized name; unknown names fall back to gray.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|color| color.as_str() == name)
+            .unwrap_or_default()
+    }
+}
 id_type!(NodeId, "Identifier of a DOM node within one document.");
 id_type!(
     ResourceId,

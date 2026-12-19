@@ -5,7 +5,7 @@
 //! dimensions become zero, and bar heights are clamped to the viewport
 //! so every produced rectangle stays finite.
 
-use browser_core::{Color, NodeId, PermissionKind, Rect, Size, TabId};
+use browser_core::{Color, NodeId, PermissionKind, Rect, Size, TabGroupId, TabId};
 use browser_paint::{DisplayCommand, DisplayList};
 
 use crate::{ChromeFocus, DevToolsTab, UiState};
@@ -114,6 +114,11 @@ pub struct ChromeGeometry {
     pub error_panel: Rect,
     /// Reload control inside the load-error panel.
     pub error_reload: Rect,
+    /// Web-content rectangle (toolbar bottom to status bar, right
+    /// of the vertical rail). App frame building must honor this.
+    pub page_rect: Rect,
+    /// True when tabs render as a left rail.
+    pub vertical: bool,
     /// Per-tab close rects, right-aligned inside each tab rect wide
     /// enough to hold one. Empty entries are omitted.
     pub tab_close_rects: Vec<(TabId, Rect)>,
@@ -142,6 +147,33 @@ fn layout_metrics(state: &UiState, viewport: Size) -> (f32, f32, f32, f32, f32) 
     (vw, vh, tab_h, toolbar_h, pad)
 }
 
+/// Breakpoint (logical px) below which the vertical rail
+/// collapses to icon width.
+pub(crate) const VERTICAL_COLLAPSED_BREAKPOINT: f32 = 720.0;
+/// Collapsed vertical rail width (logical px).
+pub(crate) const VERTICAL_COLLAPSED_WIDTH: f32 = 56.0;
+
+/// Resolved vertical rail width: collapsed/icon width on narrow
+/// windows, else the preferred width clamped to `160.0..=320.0`
+/// (and never wider than the viewport minus a 200px page floor).
+fn resolved_tab_bar_width(state: &UiState, vw: f32) -> f32 {
+    if vw <= 0.0 {
+        return 0.0;
+    }
+    if vertical_collapsed(state, Size::new(vw, 0.0)) {
+        return VERTICAL_COLLAPSED_WIDTH.min(vw);
+    }
+    let preferred = clean_dim(state.tab_bar_width());
+    let preferred = if preferred > 0.0 { preferred } else { 232.0 };
+    preferred.clamp(160.0, 320.0).min((vw - 200.0).max(0.0))
+}
+
+/// True when the vertical rail is in collapsed/icon mode.
+#[must_use]
+pub(crate) fn vertical_collapsed(state: &UiState, viewport: Size) -> bool {
+    state.vertical_tabs() && clean_dim(viewport.width) < VERTICAL_COLLAPSED_BREAKPOINT
+}
+
 /// Computes chrome rectangles for `viewport`.
 ///
 /// Layout, top to bottom: tab bar, toolbar, page area, status bar.
@@ -150,17 +182,34 @@ fn layout_metrics(state: &UiState, viewport: Size) -> (f32, f32, f32, f32, f32) 
 /// bar filling the remaining width.
 #[must_use]
 pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
+    let vertical = state.vertical_tabs();
     let (vw, vh, tab_h, toolbar_h, pad) = layout_metrics(state, viewport);
-    let tab_bar = Rect::new(0.0, 0.0, vw, tab_h);
-    let toolbar_y = tab_h;
-    let toolbar = Rect::new(0.0, toolbar_y, vw, toolbar_h);
+    let rail_w = if vertical {
+        resolved_tab_bar_width(state, vw)
+    } else {
+        0.0
+    };
+    let toolbar_h = if vertical {
+        clean_dim(state.layout().toolbar_height).min(vh)
+    } else {
+        toolbar_h
+    };
+    let tab_bar = if vertical {
+        let rail_h = (vh - STATUS_BAR_HEIGHT).max(0.0);
+        Rect::new(0.0, 0.0, rail_w, rail_h)
+    } else {
+        Rect::new(0.0, 0.0, vw, tab_h)
+    };
+    let toolbar_y = if vertical { 0.0 } else { tab_h };
+    let toolbar_w = (vw - rail_w).max(0.0);
+    let toolbar = Rect::new(rail_w, toolbar_y, toolbar_w, toolbar_h);
 
     let side = (toolbar_h - 2.0 * pad).max(0.0);
     let step = side + pad;
     let button_y = toolbar_y + pad;
-    let back_button = Rect::new(pad, button_y, side, side);
-    let forward_button = Rect::new(pad + step, button_y, side, side);
-    let reload_button = Rect::new(pad + 2.0 * step, button_y, side, side);
+    let back_button = Rect::new(rail_w + pad, button_y, side, side);
+    let forward_button = Rect::new(rail_w + pad + step, button_y, side, side);
+    let reload_button = Rect::new(rail_w + pad + 2.0 * step, button_y, side, side);
 
     let address_x = reload_button.x + side + pad;
 
@@ -168,7 +217,7 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     // then the TLS status chip. Each control takes the space it needs
     // and collapses to zero width on a viewport too narrow to hold it.
     let security = state.security();
-    let mut right = (vw - pad).max(0.0);
+    let mut right = (rail_w + toolbar_w - pad).max(rail_w);
     let private_badge = if security.private {
         let width = (side * 2.0).clamp(0.0, 72.0);
         let badge = Rect::new((right - width).max(0.0), button_y, width, side);
@@ -204,14 +253,17 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     let address_bar = Rect::new(address_x, button_y, address_w, side);
 
     let status_bar = if vh < STATUS_BAR_HEIGHT {
-        Rect::new(0.0, vh, vw, 0.0)
+        Rect::new(rail_w, vh, toolbar_w, 0.0)
     } else {
-        Rect::new(0.0, vh - STATUS_BAR_HEIGHT, vw, STATUS_BAR_HEIGHT)
+        Rect::new(rail_w, vh - STATUS_BAR_HEIGHT, toolbar_w, STATUS_BAR_HEIGHT)
     };
 
     let page_top = (toolbar_y + toolbar_h).min(vh);
     let page_bottom = status_bar.y.max(page_top);
     let page_height = (page_bottom - page_top).max(0.0);
+    let page_left = rail_w;
+    let page_width = (vw - page_left).max(0.0);
+    let page_rect = Rect::new(page_left, page_top, page_width, page_height);
 
     // Daily-driver overlays float over the page area without changing
     // the chrome heights. Each one collapses to an empty rect when its
@@ -221,7 +273,7 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     let bookmark_bar = if daily.bookmarks_open && page_height > 0.0 {
         let rows = daily.bookmark_rows.len().min(MAX_BOOKMARK_ROWS) as f32;
         let height = (BOOKMARK_BAR_HEIGHT + rows * BOOKMARK_ROW_HEIGHT).min(page_height);
-        Rect::new(0.0, page_top, vw, height)
+        Rect::new(page_left, page_top, page_width, height)
     } else {
         Rect::default()
     };
@@ -244,9 +296,9 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
 
     let find_top = (panel_top + pad).min(page_bottom);
     let find_bar = if daily.find.visible && page_height > 0.0 {
-        let width = (vw - 2.0 * pad).clamp(0.0, 380.0);
+        let width = (page_width - 2.0 * pad).clamp(0.0, 380.0);
         let height = FIND_BAR_HEIGHT.min((page_bottom - find_top).max(0.0));
-        Rect::new(pad, find_top, width, height)
+        Rect::new(page_left + pad, find_top, width, height)
     } else {
         Rect::default()
     };
@@ -289,9 +341,9 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
         panel_top
     };
     let history_drawer = if daily.history_open && page_height > 0.0 {
-        let width = (vw * 0.6).clamp(0.0, 320.0).min(vw);
+        let width = (page_width * 0.6).clamp(0.0, 320.0).min(page_width);
         Rect::new(
-            vw - width,
+            page_left + page_width - width,
             drawer_top,
             width,
             (page_bottom - drawer_top).max(0.0),
@@ -328,11 +380,11 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     };
 
     let tls_popover = if daily.tls_info.is_some() && security_status.width > 0.0 {
-        let width = (vw - 2.0 * pad).clamp(0.0, 240.0);
-        let max_x = (vw - pad - width).max(pad);
+        let width = (page_width - 2.0 * pad).clamp(0.0, 240.0);
+        let max_x = (page_left + page_width - pad - width).max(page_left + pad);
         let height = 36.0_f32.min((page_bottom - security_status.bottom() - 2.0).max(0.0));
         Rect::new(
-            (security_status.right() - width).clamp(pad, max_x),
+            (security_status.right() - width).clamp(page_left + pad, max_x),
             security_status.bottom() + 2.0,
             width,
             height,
@@ -346,7 +398,7 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     let devtools_drawer = if daily.devtools_open && page_height > 0.0 {
         let height = (page_height * 0.4).min(DEVTOOLS_MAX_HEIGHT);
         if height >= 24.0 {
-            Rect::new(0.0, page_bottom - height, vw, height)
+            Rect::new(page_left, page_bottom - height, page_width, height)
         } else {
             Rect::default()
         }
@@ -386,9 +438,9 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     let devtools_network_tab = devtools_tab(2);
 
     let (permission_panel, permission_allow, permission_deny) = if security.permission.is_some() {
-        let panel_w = (vw - 2.0 * pad).clamp(0.0, 320.0);
+        let panel_w = (page_width - 2.0 * pad).clamp(0.0, 320.0);
         let panel_h = page_height.min(112.0);
-        let panel_x = ((vw - panel_w) / 2.0).max(0.0);
+        let panel_x = page_left + ((page_width - panel_w) / 2.0).max(0.0);
         let panel_y = page_top + ((page_height - panel_h) / 2.0).max(0.0);
         let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
@@ -405,9 +457,9 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     };
 
     let (crash_panel, crash_reload) = if security.tab_crashed {
-        let panel_w = (vw - 2.0 * pad).clamp(0.0, 360.0);
+        let panel_w = (page_width - 2.0 * pad).clamp(0.0, 360.0);
         let panel_h = page_height.min(104.0);
-        let panel_x = ((vw - panel_w) / 2.0).max(0.0);
+        let panel_x = page_left + ((page_width - panel_w) / 2.0).max(0.0);
         let panel_y = page_top + ((page_height - panel_h) / 2.0).max(0.0);
         let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
@@ -428,9 +480,9 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     // Load-error panel: same centered geometry as the crash panel,
     // taller to fit title, message, and the reload control.
     let (error_panel, error_reload) = if security.load_error.is_some() {
-        let panel_w = (vw - 2.0 * pad).clamp(0.0, 360.0);
+        let panel_w = (page_width - 2.0 * pad).clamp(0.0, 360.0);
         let panel_h = page_height.min(132.0);
-        let panel_x = ((vw - panel_w) / 2.0).max(0.0);
+        let panel_x = page_left + ((page_width - panel_w) / 2.0).max(0.0);
         let panel_y = page_top + ((page_height - panel_h) / 2.0).max(0.0);
         let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
@@ -454,7 +506,7 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
     let loading_bar = if loading {
         let y = toolbar_y + toolbar_h;
         let height = 3.0_f32.min((vh - y).max(0.0));
-        Rect::new(0.0, y, vw * 0.35, height)
+        Rect::new(page_left, y, page_width * 0.35, height)
     } else {
         Rect::default()
     };
@@ -509,65 +561,151 @@ pub fn chrome_geometry(state: &UiState, viewport: Size) -> ChromeGeometry {
         loading_bar,
         error_panel,
         error_reload,
+        page_rect,
+        vertical,
         tab_close_rects,
     }
 }
 
-/// Per-tab rectangles in visual order, shifted by the strip
-/// scroll offset (clamped to the scrollable range).
-///
-/// Tab width is the viewport width divided by the tab count,
-/// clamped to `48.0..=200.0`; with many tabs the total exceeds
-/// the viewport and the strip scrolls instead of losing tabs.
+/// One slot in the tab strip: a tab, or the chip standing in for
+/// a collapsed group's hidden members.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StripEntry {
+    /// A visible tab.
+    Tab(TabId),
+    /// Collapsed-group chip (click expands the group).
+    Group(TabGroupId),
+}
+
+/// Strip slots in visual order: every visible tab, with each
+/// collapsed group represented once by its chip at the block's
+/// first position. Paint, hit-testing, and drag share this.
 #[must_use]
-pub(crate) fn tab_rects(state: &UiState, viewport: Size) -> Vec<(TabId, Rect)> {
-    let count = state.tab_count();
-    if count == 0 {
+pub(crate) fn strip_entries(state: &UiState) -> Vec<StripEntry> {
+    let mut entries = Vec::new();
+    let mut chipped: std::collections::BTreeSet<TabGroupId> = std::collections::BTreeSet::new();
+    for summary in state.tabs() {
+        match state.tab_group_of(summary.id) {
+            Some(group) if state.tab_group(group).is_some_and(|g| g.collapsed) => {
+                if chipped.insert(group) {
+                    entries.push(StripEntry::Group(group));
+                }
+            }
+            _ => entries.push(StripEntry::Tab(summary.id)),
+        }
+    }
+    entries
+}
+
+/// `(vertical, cross_size, track_span, slot_len)`: horizontal
+/// slots stretch to fill (`48..=200` px, track = viewport width,
+/// cross = tab-bar height); vertical slots are fixed-height rows
+/// (`36..=48` px, track = rail height, cross = rail width).
+fn strip_slot(state: &UiState, viewport: Size, count: usize) -> (bool, f32, f32, f32) {
+    let (vw, vh, tab_h, _toolbar_h, _pad) = layout_metrics(state, viewport);
+    if state.vertical_tabs() {
+        let rail_w = resolved_tab_bar_width(state, vw);
+        let track = (vh - STATUS_BAR_HEIGHT).max(0.0);
+        let slot = if count == 0 {
+            48.0
+        } else {
+            (track / count as f32).clamp(36.0, 48.0)
+        };
+        (true, rail_w, track, slot)
+    } else {
+        let slot = if count == 0 {
+            48.0
+        } else {
+            (vw / count as f32).clamp(48.0, 200.0)
+        };
+        (false, tab_h, vw, slot)
+    }
+}
+
+/// Strip slot rects (tabs and group chips), shifted by the strip
+/// scroll offset clamped to the scrollable range.
+#[must_use]
+pub(crate) fn tab_strip_rects(state: &UiState, viewport: Size) -> Vec<(StripEntry, Rect)> {
+    let entries = strip_entries(state);
+    if entries.is_empty() {
         return Vec::new();
     }
-    let (vw, _vh, tab_h, _toolbar_h, _pad) = layout_metrics(state, viewport);
-    let tab_w = (vw / count as f32).clamp(48.0, 200.0);
-    let total = tab_w * count as f32;
-    let max_scroll = (total - vw).max(0.0);
+    let (vertical, cross, track, slot) = strip_slot(state, viewport, entries.len());
+    let total = slot * entries.len() as f32;
+    let max_scroll = (total - track).max(0.0);
     let preferred = state.tab_scroll();
     let scroll = if preferred.is_finite() {
         preferred.clamp(0.0, max_scroll)
     } else {
         0.0
     };
-    let mut rects = Vec::with_capacity(count);
-    for (index, tab) in state.tabs().enumerate() {
-        let x = index as f32 * tab_w - scroll;
-        rects.push((tab.id, Rect::new(x, 0.0, tab_w, tab_h)));
+    let mut rects = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        let along = index as f32 * slot - scroll;
+        let rect = if vertical {
+            Rect::new(0.0, along, cross, slot)
+        } else {
+            Rect::new(along, 0.0, slot, cross)
+        };
+        rects.push((entry, rect));
     }
     rects
 }
 
-/// Adjusts the preferred strip scroll so the active tab is
-/// visible (minimal adjustment, clamped). Called by the window
-/// handler before each frame; paint/hit geometry then matches.
+/// Per-tab rectangles in visual order (visible tabs only;
+/// collapsed-group members are hidden behind their chip).
+#[must_use]
+pub(crate) fn tab_rects(state: &UiState, viewport: Size) -> Vec<(TabId, Rect)> {
+    tab_strip_rects(state, viewport)
+        .into_iter()
+        .filter_map(|(entry, rect)| match entry {
+            StripEntry::Tab(id) => Some((id, rect)),
+            StripEntry::Group(_) => None,
+        })
+        .collect()
+}
+
+/// Collapsed-group chip rectangles in strip order.
+#[must_use]
+pub(crate) fn group_chip_rects(state: &UiState, viewport: Size) -> Vec<(TabGroupId, Rect)> {
+    tab_strip_rects(state, viewport)
+        .into_iter()
+        .filter_map(|(entry, rect)| match entry {
+            StripEntry::Group(id) => Some((id, rect)),
+            StripEntry::Tab(_) => None,
+        })
+        .collect()
+}
+
+/// Adjusts the preferred strip scroll so the active tab (or its
+/// collapsed-group chip) is visible (minimal adjustment,
+/// clamped). Called by the window handler before each frame;
+/// paint/hit geometry then matches.
 #[cfg(any(feature = "window", test))]
 pub(crate) fn reveal_active_tab(state: &mut UiState, viewport: Size) {
-    let count = state.tab_count();
-    if count == 0 {
+    let entries = strip_entries(state);
+    if entries.is_empty() {
         return;
     }
-    let (vw, _vh, _tab_h, _toolbar_h, _pad) = layout_metrics(state, viewport);
-    if vw <= 0.0 {
+    let (_vertical, _cross, track, slot) = strip_slot(state, viewport, entries.len());
+    if track <= 0.0 {
         return;
     }
-    let tab_w = (vw / count as f32).clamp(48.0, 200.0);
-    let total = tab_w * count as f32;
-    let max_scroll = (total - vw).max(0.0);
+    let total = slot * entries.len() as f32;
+    let max_scroll = (total - track).max(0.0);
     let mut scroll = state.tab_scroll().clamp(0.0, max_scroll);
     if let Some(active) = state.active_tab_id() {
-        if let Some(index) = state.tab_index(active) {
-            let left = index as f32 * tab_w;
-            let right = left + tab_w;
+        let active_group = state.tab_group_of(active);
+        if let Some(index) = entries.iter().position(|entry| match entry {
+            StripEntry::Tab(id) => *id == active,
+            StripEntry::Group(g) => active_group == Some(*g),
+        }) {
+            let left = index as f32 * slot;
+            let right = left + slot;
             if left < scroll {
                 scroll = left;
-            } else if right > scroll + vw {
-                scroll = right - vw;
+            } else if right > scroll + track {
+                scroll = right - track;
             }
         }
     }
@@ -581,6 +719,8 @@ pub enum ChromeHit {
     Tab(TabId),
     /// Close control of a specific tab (carries the tab id).
     TabClose(TabId),
+    /// Collapsed tab-group chip (carries the group id).
+    TabGroup(TabGroupId),
     /// Tab strip area not covered by any tab.
     TabBarEmpty,
     /// Address bar field.
@@ -899,18 +1039,68 @@ pub fn hit_test_chrome(state: &UiState, viewport: Size, x: f32, y: f32) -> Optio
     if hittable(geometry.status_bar) && geometry.status_bar.contains(x, y) {
         return Some(ChromeHit::StatusBar);
     }
-    for (id, rect) in tab_rects(state, viewport) {
+    for (entry, rect) in tab_strip_rects(state, viewport) {
         if hittable(rect) && rect.contains(x, y) {
-            return Some(ChromeHit::Tab(id));
+            return Some(match entry {
+                StripEntry::Tab(id) => ChromeHit::Tab(id),
+                StripEntry::Group(id) => ChromeHit::TabGroup(id),
+            });
         }
     }
-    if y < geometry.tab_bar.bottom() {
-        return Some(ChromeHit::TabBarEmpty);
-    }
-    if y < geometry.toolbar.bottom() {
-        return Some(ChromeHit::ToolbarEmpty);
+    if geometry.vertical {
+        if x < geometry.tab_bar.right() {
+            return Some(ChromeHit::TabBarEmpty);
+        }
+        if geometry.toolbar.contains(x, y) {
+            return Some(ChromeHit::ToolbarEmpty);
+        }
+    } else {
+        if y < geometry.tab_bar.bottom() {
+            return Some(ChromeHit::TabBarEmpty);
+        }
+        if y < geometry.toolbar.bottom() {
+            return Some(ChromeHit::ToolbarEmpty);
+        }
     }
     Some(ChromeHit::Page)
+}
+
+/// Maps a tab-order drag boundary index to a strip coordinate:
+/// leading edge of the tab now at that order index, else the end
+/// of the last strip slot.
+fn boundary_pos(
+    state: &UiState,
+    rects: &[(TabId, Rect)],
+    strip_rects: &[(StripEntry, Rect)],
+    last_slot: Option<&(StripEntry, Rect)>,
+    index: usize,
+    vertical: bool,
+) -> f32 {
+    if let Some(tab) = state.tab_at(index) {
+        if let Some((_, rect)) = rects.iter().find(|(id, _)| *id == tab) {
+            return if vertical { rect.y } else { rect.x };
+        }
+        // Boundary tab hidden in a collapsed group: paint at its
+        // chip's leading edge instead of the strip end.
+        if let Some(group) = state.tab_group_of(tab) {
+            if let Some((_, rect)) = strip_rects
+                .iter()
+                .find(|(entry, _)| *entry == StripEntry::Group(group))
+            {
+                return if vertical { rect.y } else { rect.x };
+            }
+        }
+    }
+    match last_slot {
+        Some((_, rect)) => {
+            if vertical {
+                rect.bottom()
+            } else {
+                rect.right()
+            }
+        }
+        None => 0.0,
+    }
 }
 
 /// Truncates `text` to at most `max_chars` characters.
@@ -1057,7 +1247,35 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
 
     // Tab bar background and bottom hairline.
     push_rect(&mut list, geometry.tab_bar, 0.0, tint);
-    if geometry.tab_bar.height >= 1.0 && geometry.tab_bar.width > 0.0 {
+    if geometry.vertical {
+        // Fill the status-height strip below the rail so no
+        // unpainted presenter background shows through.
+        let below_h = geometry.status_bar.height;
+        if below_h > 0.0 && geometry.tab_bar.width > 0.0 {
+            push_rect(
+                &mut list,
+                Rect::new(
+                    geometry.tab_bar.x,
+                    geometry.tab_bar.bottom(),
+                    geometry.tab_bar.width,
+                    below_h,
+                ),
+                0.0,
+                tint,
+            );
+        }
+    }
+    if geometry.vertical {
+        if geometry.tab_bar.width >= 1.0 && geometry.tab_bar.height > 0.0 {
+            let strip = Rect::new(
+                geometry.tab_bar.x + geometry.tab_bar.width - 1.0,
+                geometry.tab_bar.y,
+                1.0,
+                geometry.tab_bar.height,
+            );
+            push_rect(&mut list, strip, 0.0, hairline);
+        }
+    } else if geometry.tab_bar.height >= 1.0 && geometry.tab_bar.width > 0.0 {
         let strip = Rect::new(
             geometry.tab_bar.x,
             geometry.tab_bar.y + geometry.tab_bar.height - 1.0,
@@ -1066,17 +1284,31 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         );
         push_rect(&mut list, strip, 0.0, hairline);
     }
+    let off_strip = |rect: Rect| {
+        if geometry.vertical {
+            rect.bottom() <= 0.0 || rect.y >= geometry.tab_bar.bottom()
+        } else {
+            rect.right() <= 0.0 || rect.x >= geometry.tab_bar.right()
+        }
+    };
 
     // Tabs: active fill, then title text. Rects and summaries are
     // paired by id (never positionally): offscreen tabs are
     // skipped entirely instead of painting past the strip.
     let active_id = state.active_tab_id();
     let rects = tab_rects(state, viewport);
-    let next_tab_x = rects.last().map_or(0.0, |(_, rect)| rect.right());
+    let strip_rects = tab_strip_rects(state, viewport);
+    let next_tab_pos = strip_rects.last().map_or(0.0, |(_, rect)| {
+        if geometry.vertical {
+            rect.bottom()
+        } else {
+            rect.right()
+        }
+    });
     for (tab_id, rect) in &rects {
         let tab_id = *tab_id;
         let rect = *rect;
-        if rect.right() <= 0.0 || rect.x >= geometry.tab_bar.right() {
+        if off_strip(rect) {
             continue;
         }
         let Some(summary) = state.tab(tab_id) else {
@@ -1085,11 +1317,26 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         if Some(tab_id) == active_id {
             list.push(browser_paint::DisplayCommand::RoundedRectRadii {
                 rect,
-                radii: [8.0, 8.0, 0.0, 0.0],
+                radii: if geometry.vertical {
+                    [8.0, 0.0, 0.0, 8.0]
+                } else {
+                    [8.0, 8.0, 0.0, 0.0]
+                },
                 color: raised,
             });
         } else if hovered(ChromeHit::Tab(tab_id)) {
             push_rect(&mut list, rect, 0.0, hover_fill);
+        }
+        if let Some(group) = state
+            .tab_group_of(tab_id)
+            .and_then(|group| state.tab_group(group))
+        {
+            let bar = if geometry.vertical {
+                Rect::new(rect.x, rect.y, 3.0, rect.height)
+            } else {
+                Rect::new(rect.x, rect.bottom() - 3.0, rect.width, 3.0)
+            };
+            push_rect(&mut list, bar, 0.0, group.paint_color());
         }
         if rect.width >= 16.0 {
             let display = if !summary.title.is_empty() && !summary.title.starts_with("http") {
@@ -1120,26 +1367,81 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
         }
     }
 
-    // Drag insertion indicator: 2px accent bar at the drop index.
-    if let Some(index) = state.drag_insert() {
-        let x = if index < rects.len() {
-            rects[index].1.x
-        } else {
-            rects.last().map_or(0.0, |(_, rect)| rect.right())
+    // Collapsed-group chips: group color fill + name/count.
+    for (group_id, rect) in group_chip_rects(state, viewport) {
+        if off_strip(rect) || rect.width < 16.0 || rect.height < 16.0 {
+            continue;
+        }
+        let Some(group) = state.tab_group(group_id) else {
+            continue;
         };
-        if x >= 0.0 && x <= geometry.tab_bar.right() && geometry.tab_bar.height > 0.0 {
-            push_rect(
-                &mut list,
-                Rect::new(x - 1.0, geometry.tab_bar.y, 2.0, geometry.tab_bar.height),
-                0.0,
-                Color::from_rgba(theme.accent.r, theme.accent.g, theme.accent.b, 255),
+        let color = if hovered(ChromeHit::TabGroup(group_id)) {
+            hover_fill
+        } else {
+            group.paint_color()
+        };
+        let label = if group.name.is_empty() {
+            format!("Group ({})", state.group_len(group_id))
+        } else {
+            format!("{} ({})", group.name, state.group_len(group_id))
+        };
+        list.push(browser_paint::DisplayCommand::RoundedRectRadii {
+            rect,
+            radii: [6.0, 6.0, 6.0, 6.0],
+            color,
+        });
+        let inset = if geometry.vertical { 20.0 } else { 12.0 };
+        let text = truncate_chars(
+            &label,
+            char_budget(rect.width.min(rect.height * 4.0), inset),
+        );
+        push_text(
+            &mut list,
+            rect.x + 8.0,
+            rect.y + rect.height / 2.0 + 5.0,
+            text,
+            text_color,
+            12.0,
+        );
+    }
+
+    // Drag insertion indicator: 2px accent bar at the drop index
+    // (index into the full tab order; mapped through strip slots).
+    if let Some(index) = state.drag_insert() {
+        let accent = Color::from_rgba(theme.accent.r, theme.accent.g, theme.accent.b, 255);
+        if geometry.vertical {
+            let y = boundary_pos(state, &rects, &strip_rects, strip_rects.last(), index, true);
+            if y >= 0.0 && y <= geometry.tab_bar.bottom() && geometry.tab_bar.width > 0.0 {
+                push_rect(
+                    &mut list,
+                    Rect::new(geometry.tab_bar.x, y - 1.0, geometry.tab_bar.width, 2.0),
+                    0.0,
+                    accent,
+                );
+            }
+        } else {
+            let x = boundary_pos(
+                state,
+                &rects,
+                &strip_rects,
+                strip_rects.last(),
+                index,
+                false,
             );
+            if x >= 0.0 && x <= geometry.tab_bar.right() && geometry.tab_bar.height > 0.0 {
+                push_rect(
+                    &mut list,
+                    Rect::new(x - 1.0, geometry.tab_bar.y, 2.0, geometry.tab_bar.height),
+                    0.0,
+                    accent,
+                );
+            }
         }
     }
 
     // Per-tab close glyphs, centered in their close rects.
     for (id, rect) in &geometry.tab_close_rects {
-        if rect.right() <= 0.0 || rect.x >= geometry.tab_bar.right() {
+        if off_strip(*rect) {
             continue;
         }
         let color = if Some(*id) == active_id || hovered(ChromeHit::TabClose(*id)) {
@@ -1158,11 +1460,24 @@ pub fn build_chrome_display_list(state: &UiState, viewport: Size) -> DisplayList
     }
 
     // New-tab "+" after the last tab, when it fits in the strip.
-    if geometry.tab_bar.height >= 1.0 && next_tab_x + 28.0 <= geometry.tab_bar.right() {
+    let plus_fits = if geometry.vertical {
+        next_tab_pos + 28.0 <= geometry.tab_bar.bottom() && geometry.tab_bar.width >= 1.0
+    } else {
+        geometry.tab_bar.height >= 1.0 && next_tab_pos + 28.0 <= geometry.tab_bar.right()
+    };
+    if plus_fits {
         push_text(
             &mut list,
-            next_tab_x + 10.0,
-            geometry.tab_bar.y + geometry.tab_bar.height / 2.0 + 5.0,
+            if geometry.vertical {
+                geometry.tab_bar.x + geometry.tab_bar.width / 2.0 - 5.0
+            } else {
+                next_tab_pos + 10.0
+            },
+            if geometry.vertical {
+                next_tab_pos + 18.0
+            } else {
+                geometry.tab_bar.y + geometry.tab_bar.height / 2.0 + 5.0
+            },
             "+".to_owned(),
             if hovered(ChromeHit::TabBarEmpty) {
                 Color::from_rgba(theme.accent.r, theme.accent.g, theme.accent.b, 255)
@@ -1981,6 +2296,146 @@ mod tests {
             first_rect_color(&list),
             Some(Color::from_rgba(18, 20, 28, 128))
         );
+    }
+
+    #[test]
+    fn vertical_rail_geometry_hit_and_page_rect() {
+        let mut state = UiState::new();
+        let a = state.open_tab(None);
+        let b = state.open_tab(None);
+        state.activate_tab(a).expect("activate a");
+        state.set_tab_title(a, "Alpha".to_owned());
+        state.set_tab_title(b, "Beta".to_owned());
+        state.set_vertical_tabs(true);
+        let viewport = Size::new(800.0, 600.0);
+        let geometry = chrome_geometry(&state, viewport);
+        // Rail at left (preferred 232 within clamp), toolbar/page right.
+        assert_eq!(geometry.tab_bar.x, 0.0);
+        assert_eq!(geometry.tab_bar.width, 232.0);
+        assert_eq!(geometry.tab_bar.bottom(), 580.0);
+        assert_eq!(geometry.toolbar.x, 232.0);
+        assert_eq!(geometry.toolbar.y, 0.0);
+        assert_eq!(geometry.page_rect.x, 232.0);
+        assert_eq!(geometry.page_rect.y, 52.0);
+        assert_eq!(geometry.page_rect.width, 568.0);
+        assert_eq!(geometry.page_rect.height, 600.0 - 52.0 - 20.0);
+        assert!(geometry.address_bar.x >= 232.0);
+
+        let rects = tab_rects(&state, viewport);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].1.x, 0.0);
+        assert_eq!(rects[0].1.width, 232.0);
+        assert!(rects[1].1.y > rects[0].1.y, "vertical order runs down");
+
+        // Hit parity: centers hit their tab; close rect inside tab.
+        for (id, rect) in &rects {
+            let (cx, _cy) = rect_center(*rect);
+            assert_eq!(
+                hit_test_chrome(&state, viewport, cx, 20.0),
+                Some(ChromeHit::Tab(a))
+            );
+            let (cx, cy) = rect_center(*rect);
+            assert_eq!(
+                hit_test_chrome(&state, viewport, cx, cy),
+                Some(ChromeHit::Tab(*id))
+            );
+        }
+        for (id, rect) in &geometry.tab_close_rects {
+            let tab = rects.iter().find(|(tid, _)| tid == id).map(|(_, r)| *r);
+            assert!(tab.is_some_and(|t| {
+                rect.x >= t.x
+                    && rect.right() <= t.right()
+                    && rect.y >= t.y
+                    && rect.bottom() <= t.bottom()
+            }));
+        }
+        // Rail empty area is TabBarEmpty; page area is Page.
+        let last_bottom = rects.last().map_or(0.0, |(_, r)| r.bottom());
+        assert_eq!(
+            hit_test_chrome(&state, viewport, 100.0, last_bottom + 40.0),
+            Some(ChromeHit::TabBarEmpty)
+        );
+        assert_eq!(
+            hit_test_chrome(&state, viewport, 400.0, 300.0),
+            Some(ChromeHit::Page)
+        );
+        // Paint includes titles in vertical mode.
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(has_text(&list, "Alpha"));
+        assert!(has_text(&list, "Beta"));
+    }
+
+    #[test]
+    fn vertical_overflow_reveals_active_and_collapses_narrow() {
+        let mut state = UiState::new();
+        let mut ids = Vec::new();
+        for _ in 0..20 {
+            ids.push(state.open_tab(None));
+        }
+        state.set_vertical_tabs(true);
+        let viewport = Size::new(800.0, 600.0);
+        reveal_active_tab(&mut state, viewport);
+        let rects = tab_rects(&state, viewport);
+        let active = *ids.last().expect("last");
+        let active_rect = rects
+            .iter()
+            .find(|(id, _)| *id == active)
+            .map(|(_, rect)| *rect)
+            .expect("active rect");
+        assert!(
+            active_rect.y >= 0.0 && active_rect.bottom() <= 580.5,
+            "active row visible: {active_rect:?}"
+        );
+        let (cx, cy) = rect_center(active_rect);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, cx, cy),
+            Some(ChromeHit::Tab(active))
+        );
+
+        // Narrow window: icon rail.
+        assert!(vertical_collapsed(&state, Size::new(600.0, 600.0)));
+        assert!(!vertical_collapsed(&state, viewport));
+        let narrow = Size::new(600.0, 600.0);
+        let geometry = chrome_geometry(&state, narrow);
+        assert_eq!(geometry.tab_bar.width, VERTICAL_COLLAPSED_WIDTH);
+        assert_eq!(geometry.page_rect.x, VERTICAL_COLLAPSED_WIDTH);
+    }
+
+    #[test]
+    fn collapsed_group_shows_chip_and_hides_members() {
+        let mut state = UiState::new();
+        let a = state.open_tab(None);
+        let b = state.open_tab(None);
+        let c = state.open_tab(None);
+        state.set_tab_title(b, "HiddenTitle".to_owned());
+        let group = state.create_tab_group("Work".to_owned(), browser_core::GroupColor::Blue);
+        assert!(state.assign_tab_to_group(b, Some(group)).is_ok());
+        assert!(state.assign_tab_to_group(c, Some(group)).is_ok());
+        assert!(state.set_tab_group_collapsed(group, true).is_ok());
+        let viewport = Size::new(800.0, 600.0);
+
+        let rects = tab_rects(&state, viewport);
+        assert_eq!(rects.len(), 1, "only the ungrouped tab renders");
+        assert_eq!(rects[0].0, a);
+        let chips = group_chip_rects(&state, viewport);
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].0, group);
+        let (cx, cy) = rect_center(chips[0].1);
+        assert_eq!(
+            hit_test_chrome(&state, viewport, cx, cy),
+            Some(ChromeHit::TabGroup(group))
+        );
+        let list = build_chrome_display_list(&state, viewport);
+        assert!(!has_text(&list, "HiddenTitle"));
+        assert!(list.commands().iter().any(|command| match command {
+            DisplayCommand::TextRun { text, .. } => text.contains("Work"),
+            _ => false,
+        }));
+
+        // Vertical mode: same hiding, chip in the rail.
+        state.set_vertical_tabs(true);
+        assert_eq!(tab_rects(&state, viewport).len(), 1);
+        assert_eq!(group_chip_rects(&state, viewport).len(), 1);
     }
 
     #[test]
