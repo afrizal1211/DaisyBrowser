@@ -229,6 +229,11 @@ pub struct TabSummary {
     pub loading: bool,
     /// Favicon resource, when decoded.
     pub favicon: Option<ResourceId>,
+    /// Last load failed for this tab (error panel state follows
+    /// the active tab; background failures never paint globally).
+    pub crashed: bool,
+    /// Last load error message for this tab, when crashed.
+    pub load_error: Option<String>,
 }
 
 /// Security and privacy indicators for the active tab.
@@ -657,6 +662,8 @@ impl UiState {
             url,
             loading: false,
             favicon: None,
+            crashed: false,
+            load_error: None,
         });
         self.active_tab = Some(id);
         id
@@ -809,6 +816,15 @@ impl UiState {
     /// Sets or clears the drag insertion index.
     pub fn set_drag_insert(&mut self, index: Option<usize>) {
         self.drag_insert = index;
+    }
+
+    /// Records a tab's crash/error state (per-tab; the displayed
+    /// tab's security indicators mirror it on activation).
+    pub fn set_tab_crash(&mut self, id: TabId, crashed: bool, error: Option<String>) {
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.crashed = crashed;
+            tab.load_error = if crashed { error } else { None };
+        }
     }
 
     /// Records a tab's loading flag (per-tab, mirrors the active
@@ -1123,6 +1139,8 @@ mod tests {
             url: None,
             loading: false,
             favicon: None,
+            crashed: false,
+            load_error: None,
         });
         assert_eq!(ids(&state), before);
 

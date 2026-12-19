@@ -595,6 +595,10 @@ impl<P> WindowHandler<P> {
             UiAction::CloseTab { tab } => {
                 let _ = self.state.close_tab(*tab);
                 self.state.sync_address_bar_to_active();
+                if self.state.focus() == ChromeFocus::AddressBar {
+                    let text = self.state.address_bar_text().to_owned();
+                    self.editor.set_text(&text);
+                }
                 if self.drag_tab == Some(*tab) {
                     self.cancel_tab_drag();
                 }
@@ -723,7 +727,7 @@ impl<P> WindowHandler<P> {
     /// dragged tab reorders live under the cursor (insertion
     /// indicator painted from state); near the strip edges the
     /// strip auto-scrolls one step per move event.
-    fn update_tab_drag(&mut self, x: f32, _y: f32) {
+    fn update_tab_drag(&mut self, x: f32, y: f32) {
         let Some(source) = self.drag_tab else {
             return;
         };
@@ -737,6 +741,11 @@ impl<P> WindowHandler<P> {
             self.dragging = true;
         }
         let viewport = self.viewport_size();
+        // Reorder only while the pointer is over the tab strip
+        // vertically; leaving it pauses (state kept for return).
+        if y > chrome_geometry(&self.state, viewport).tab_bar.height {
+            return;
+        }
         if x < 24.0 {
             let next = self.state.tab_scroll() - 32.0;
             self.state.set_tab_scroll(next);
@@ -897,6 +906,11 @@ impl<P> WindowHandler<P> {
         }
 
         if key_str == "Escape" && !ctrl && !alt {
+            if self.dragging {
+                self.cancel_tab_drag();
+                self.request_redraw();
+                return;
+            }
             if self.state.security().loading {
                 self.apply_action(UiAction::Stop);
             }

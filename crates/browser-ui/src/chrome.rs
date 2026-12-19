@@ -2111,6 +2111,8 @@ mod tests {
             url: None,
             loading: false,
             favicon: None,
+            crashed: false,
+            load_error: None,
         });
         let list = build_chrome_display_list(&state, Size::new(120.0, 600.0));
         let has_ellipsis = list.commands().iter().any(|command| match command {

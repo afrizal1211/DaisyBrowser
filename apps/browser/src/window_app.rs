@@ -2210,6 +2210,10 @@ struct AppDelegate {
     last_session: Vec<String>,
     last_session_active: usize,
     last_synced_active: Option<TabId>,
+    /// Every tab id ever closed this session (monotonic ids are
+    /// never reused, so late events for these stay dropped even
+    /// when the strip is otherwise empty).
+    closed_tabs: std::collections::BTreeSet<TabId>,
     last_find_query: String,
     last_find_active: usize,
     find_matches: Vec<NodeId>,
@@ -2266,6 +2270,7 @@ impl AppDelegate {
             last_session: Vec::new(),
             last_session_active: 0,
             last_synced_active: None,
+            closed_tabs: std::collections::BTreeSet::new(),
             last_find_query: String::new(),
             last_find_active: 0,
             find_matches: Vec::new(),
@@ -2335,18 +2340,20 @@ impl AppDelegate {
         let active = state.active_tab_id();
         if self.last_synced_active != active {
             self.last_synced_active = active;
-            let (tls_secure, loading) = match state.active_tab() {
+            let (tls_secure, loading, crashed, load_error) = match state.active_tab() {
                 Some(tab) => (
                     tab.url.as_ref().is_some_and(|u| u.scheme() == "https"),
                     tab.loading,
+                    tab.crashed,
+                    tab.load_error.clone(),
                 ),
-                None => (false, false),
+                None => (false, false, false, None),
             };
             let security = state.security_mut();
             security.tls_secure = tls_secure;
             security.loading = loading;
-            security.tab_crashed = false;
-            security.load_error = None;
+            security.tab_crashed = crashed;
+            security.load_error = load_error;
         }
     }
 
@@ -3448,6 +3455,7 @@ impl WindowDelegate for AppDelegate {
                 self.skip_next_commit = true;
             }
             UiAction::CloseTab { tab } => {
+                self.closed_tabs.insert(*tab);
                 // Cancel first: in-flight JS fetches poll this token
                 // per hop and must not resurrect closed-tab state.
                 if let Some(page) = self.pages.get(tab) {
@@ -3478,18 +3486,22 @@ impl WindowDelegate for AppDelegate {
                         state.security_mut().permission = None;
                     }
                 }
-                if self.current_tab == Some(*tab) {
+                if self.current_tab == Some(*tab) || self.current_tab != state.active_tab_id() {
                     // The window handler already picked the visual
-                    // replacement in UiState; follow it immediately
-                    // so Started/Finished guards track the right tab,
-                    // and tell the worker the same so its active-tab
-                    // fallback never diverges from the UI.
-                    self.current_tab = state.active_tab_id();
+                    // replacement in UiState. Activate it through the
+                    // normal delegate path (selection clear, scroller
+                    // restore, hibernation wake) and mirror it to the
+                    // worker so its active tab never diverges. The
+                    // second disjunct covers a stale current_tab
+                    // (fresh tab closed before its first frame).
                     if let Some(replacement) = state.active_tab_id() {
+                        self.action(state, &UiAction::ActivateTab { tab: replacement });
                         let action = UiAction::ActivateTab { tab: replacement };
                         if let Err(err) = self.transport.dispatch(&action) {
                             eprintln!("browser: replacement activation failed: {err}");
                         }
+                    } else {
+                        self.current_tab = None;
                     }
                 }
                 self.sync_security_from_active_tab(state);
@@ -3559,6 +3571,7 @@ impl WindowDelegate for AppDelegate {
                 state.security_mut().loading = true;
                 if let Some(tab) = state.active_tab_id() {
                     state.set_tab_loading(tab, true);
+                    state.set_tab_crash(tab, false, None);
                 }
                 let crashed = state
                     .active_tab()
@@ -3806,14 +3819,19 @@ impl WindowDelegate for AppDelegate {
                 Ok(NavEvent::Committed { tab, url, .. }) => {
                     // Late commits for closed tabs are dropped; only
                     // the active tab may touch security indicators or
-                    // consume the reload/back/forward skip flag.
-                    if state.tab_count() > 0 && !state.tabs().any(|summary| summary.id == tab) {
+                    // consume the reload/back/forward skip flag. The
+                    // empty-state rescue applies only to ids that
+                    // were never closed.
+                    if self.closed_tabs.contains(&tab)
+                        || (state.tab_count() > 0 && !state.tabs().any(|summary| summary.id == tab))
+                    {
                         continue;
                     }
                     self.selection.clear();
                     self.selection_anchor = None;
                     state.set_tab_url(tab, url.clone());
                     if state.active_tab_id() == Some(tab) {
+                        state.set_tab_crash(tab, false, None);
                         state.security_mut().tab_crashed = false;
                         state.security_mut().tls_secure = url.scheme() == "https";
                     }
@@ -3836,7 +3854,9 @@ impl WindowDelegate for AppDelegate {
                     }
                 }
                 Ok(NavEvent::TitleChanged { tab, title }) => {
-                    if state.tab_count() > 0 && !state.tabs().any(|summary| summary.id == tab) {
+                    if self.closed_tabs.contains(&tab)
+                        || (state.tab_count() > 0 && !state.tabs().any(|summary| summary.id == tab))
+                    {
                         continue;
                     }
                     if !title.is_empty() {
@@ -3856,6 +3876,7 @@ impl WindowDelegate for AppDelegate {
                 }
                 Ok(NavEvent::Started { tab, .. }) => {
                     state.set_tab_loading(tab, true);
+                    state.set_tab_crash(tab, false, None);
                     if self.current_tab == Some(tab) {
                         state.security_mut().loading = true;
                         state.security_mut().load_error = None;
@@ -3872,6 +3893,7 @@ impl WindowDelegate for AppDelegate {
                 Ok(NavEvent::Failed { tab, message, .. }) => {
                     self.worker_pending.remove(&tab);
                     state.set_tab_loading(tab, false);
+                    state.set_tab_crash(tab, true, Some(message.clone()));
                     if self.current_tab == Some(tab) {
                         state.security_mut().loading = false;
                         state.security_mut().load_error = Some(message);
@@ -3882,7 +3904,9 @@ impl WindowDelegate for AppDelegate {
                     // not stored; the message is dropped).
                 }
                 Ok(NavEvent::DownloadRequested { tab, url, filename }) => {
-                    if state.tab_count() > 0 && !state.tabs().any(|summary| summary.id == tab) {
+                    if self.closed_tabs.contains(&tab)
+                        || (state.tab_count() > 0 && !state.tabs().any(|summary| summary.id == tab))
+                    {
                         continue;
                     }
                     self.pending_download = Some((tab, url, filename));
@@ -3912,21 +3936,28 @@ impl WindowDelegate for AppDelegate {
             // restore-scroll): they must never resurrect the tab,
             // steal activation, or jump the displayed scroll.
             // Rescue exception: an empty UiState (first navigation
-            // from a fresh window) adopts the worker-allocated tab.
+            // from a fresh window) adopts the worker-allocated tab —
+            // unless that id was already closed this session, which
+            // distinguishes a fresh worker tab from a late frame of
+            // the sole closed tab.
             let exists = state.tabs().any(|summary| summary.id == tab);
-            let rescue = !exists && state.tab_count() == 0;
+            let rescue = !exists && state.tab_count() == 0 && !self.closed_tabs.contains(&tab);
             let is_active = rescue || state.active_tab_id() == Some(tab);
             if !exists && !is_active {
                 continue;
             }
-            let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
-            self.scroller.set_max_offset(max);
             self.last_active.insert(tab, std::time::Instant::now());
-            if let Some((pending_tab, pending_url, offset)) = &self.pending_restore_scroll {
-                if *pending_tab == tab && *pending_url == page.base_url {
-                    let offset = *offset;
-                    self.pending_restore_scroll = None;
-                    self.scroller.scroll_to(offset);
+            // Shared scroller state belongs to the displayed page:
+            // background frames must not clamp/move it.
+            if is_active {
+                let max = (page.surface.scroll.content_height - page.viewport.height).max(0.0);
+                self.scroller.set_max_offset(max);
+                if let Some((pending_tab, pending_url, offset)) = &self.pending_restore_scroll {
+                    if *pending_tab == tab && *pending_url == page.base_url {
+                        let offset = *offset;
+                        self.pending_restore_scroll = None;
+                        self.scroller.scroll_to(offset);
+                    }
                 }
             }
             if !exists {
@@ -3936,6 +3967,8 @@ impl WindowDelegate for AppDelegate {
                     url: Some(page.base_url.clone()),
                     loading: false,
                     favicon: None,
+                    crashed: false,
+                    load_error: None,
                 });
             }
             if is_active {
